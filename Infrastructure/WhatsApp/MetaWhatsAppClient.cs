@@ -5,15 +5,15 @@ using Microsoft.Extensions.Options;
 
 namespace RePay.WhatsAppPoc.Services;
 
-public sealed class MetaWhatsAppClient(HttpClient http, IOptions<RePayOptions> options)
+public sealed class MetaWhatsAppClient(HttpClient http, IOptions<RePayOptions> options) : IOutboundMessageChannel
 {
     private readonly RePayOptions _options = options.Value;
     public string PhoneNumberId => _options.MetaPhoneNumberId;
     public async Task SendReviewAsync(string to, string text, string reviewId, string language, CancellationToken ct)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Post, $"https://graph.facebook.com/{_options.MetaGraphApiVersion}/{_options.MetaPhoneNumberId}/messages");
+        using var request = new HttpRequestMessage(HttpMethod.Post, BuildMessagesUri());
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _options.MetaAccessToken);
-        var summaryUrl = $"https://wallet.repay.sa/summary?id={Uri.EscapeDataString(reviewId)}";
+        var summaryUrl = new Uri(new Uri(_options.WalletBaseUrl.TrimEnd('/') + "/"), $"summary?id={Uri.EscapeDataString(reviewId)}").ToString();
         request.Content = JsonContent.Create(new { messaging_product = "whatsapp", to, type = "interactive", interactive = new { type = "cta_url", body = new { text }, action = new { name = "cta_url", parameters = new { url = summaryUrl, display_text = language == "en" ? "Confirm operation" : "تأكيد العملية" } } } });
         // Materialize JSON so HTTP/1.1 uses Content-Length rather than chunked framing.
         await request.Content.LoadIntoBufferAsync(ct);
@@ -22,8 +22,7 @@ public sealed class MetaWhatsAppClient(HttpClient http, IOptions<RePayOptions> o
     }
     public async Task SendTextAsync(string to, string text, CancellationToken ct)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Post,
-            $"https://graph.facebook.com/{_options.MetaGraphApiVersion}/{_options.MetaPhoneNumberId}/messages");
+        using var request = new HttpRequestMessage(HttpMethod.Post, BuildMessagesUri());
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _options.MetaAccessToken);
         request.Content = JsonContent.Create(new { messaging_product = "whatsapp", to, type = "text", text = new { body = text } });
         // Materialize JSON so HTTP/1.1 uses Content-Length rather than chunked framing.
@@ -31,6 +30,7 @@ public sealed class MetaWhatsAppClient(HttpClient http, IOptions<RePayOptions> o
         using var response = await http.SendAsync(request, ct);
         await EnsureMetaSuccessAsync(response, ct);
     }
+    private Uri BuildMessagesUri() => new($"{_options.MetaGraphBaseUrl.TrimEnd('/')}/{_options.MetaGraphApiVersion}/{_options.MetaPhoneNumberId}/messages");
     private static async Task EnsureMetaSuccessAsync(HttpResponseMessage response, CancellationToken ct)
     {
         if (response.IsSuccessStatusCode) return;

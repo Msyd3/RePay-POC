@@ -1,0 +1,27 @@
+using Microsoft.Extensions.Options;
+
+namespace RePay.WhatsAppPoc.Services;
+
+// Validates only names and URL shapes. Secret values never appear in errors.
+public sealed class RePayOptionsValidator : IValidateOptions<RePayOptions>
+{
+    public ValidateOptionsResult Validate(string? name, RePayOptions options)
+    {
+        var errors = new List<string>();
+        CheckHttps(options.PublicApiBaseUrl, nameof(options.PublicApiBaseUrl), errors);
+        CheckHttps(options.WalletBaseUrl, nameof(options.WalletBaseUrl), errors);
+        CheckHttps(options.MetaGraphBaseUrl, nameof(options.MetaGraphBaseUrl), errors);
+        CheckHttps(options.GroqBaseUrl, nameof(options.GroqBaseUrl), errors);
+        CheckHttps(options.GeminiBaseUrl, nameof(options.GeminiBaseUrl), errors);
+        if (options.WalletOrigins.Length == 0 || options.WalletOrigins.Any(origin =>
+            !Uri.TryCreate(origin, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps))
+            errors.Add("WalletOrigins must contain HTTPS origins only.");
+        return errors.Count == 0 ? ValidateOptionsResult.Success : ValidateOptionsResult.Fail(errors);
+    }
+
+    private static void CheckHttps(string value, string name, List<string> errors)
+    {
+        if (!Uri.TryCreate(value, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps)
+            errors.Add($"{name} must be an absolute HTTPS URL.");
+    }
+}

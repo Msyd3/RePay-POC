@@ -49,7 +49,7 @@ public sealed class ConversationState
 
 }
 
-public sealed class ConversationStore(IOptions<RePayOptions> options, IHostEnvironment environment)
+public sealed class ConversationStore(IOptions<RePayOptions> options, IHostEnvironment environment) : IUserProfileDirectory
 {
     // Fixed stripes bound memory and serialize a user's requests on this single-instance POC.
     private readonly SemaphoreSlim[] _locks = Enumerable.Range(0, 64).Select(_ => new SemaphoreSlim(1)).ToArray();
@@ -273,9 +273,9 @@ public sealed class ConversationStore(IOptions<RePayOptions> options, IHostEnvir
         catch { gate.Release(); throw; }
     }
 
-    // Recipient display names are only trusted when they belong to an existing
-    // RePay account in the durable user store. A number alone remains valid.
-    public async Task<string?> GetRegisteredNameAsync(string phone, CancellationToken ct)
+    // Temporary Tarout adapter. The user-profile port is intentionally kept
+    // outside the chat workflow so it can be replaced with Google Cloud later.
+    public async Task<RegisteredUserProfile?> FindByMobileAsync(string phone, CancellationToken ct)
     {
         await using var db = CreateConnection();
         await db.OpenAsync(ct);
@@ -285,7 +285,7 @@ public sealed class ConversationStore(IOptions<RePayOptions> options, IHostEnvir
         var raw = await cmd.ExecuteScalarAsync(ct) as string;
         if (raw is null) return null;
         var state = JsonSerializer.Deserialize<ConversationState>(raw);
-        return string.IsNullOrWhiteSpace(state?.Name) ? null : state.Name.Trim();
+        return string.IsNullOrWhiteSpace(state?.Name) ? null : new RegisteredUserProfile(state.Name.Trim());
     }
 
     private async Task SaveAsync(string phone, ConversationState state, CancellationToken ct)

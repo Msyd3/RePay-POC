@@ -6,19 +6,10 @@ var builder = WebApplication.CreateBuilder(args);
 if (int.TryParse(Environment.GetEnvironmentVariable("PORT"), out var port) && port is > 0 and <= 65535)
     builder.WebHost.UseUrls($"http://0.0.0.0:{port}");
 builder.WebHost.ConfigureKestrel(server => server.Limits.MaxRequestBodySize = 1024 * 1024);
-builder.Services.Configure<RePayOptions>(builder.Configuration.GetSection("RePay"));
-builder.Services.AddHttpClient<MetaWhatsAppClient>();
-builder.Services.AddHttpClient<GroqAgentClient>(client => client.Timeout = TimeSpan.FromSeconds(15));
-builder.Services.AddHttpClient<GeminiAgentClient>(client => client.Timeout = TimeSpan.FromSeconds(15));
-builder.Services.AddScoped<IAgentProvider>(sp => sp.GetRequiredService<GroqAgentClient>());
-builder.Services.AddScoped<IAgentProvider>(sp => sp.GetRequiredService<GeminiAgentClient>());
-builder.Services.AddScoped<AgentRouter>();
-builder.Services.AddSingleton<ConversationStore>();
-builder.Services.AddScoped<WhatsAppOrchestrator>();
-builder.Services.AddSingleton<WebhookInboxQueue>();
-builder.Services.AddHostedService<WebhookInboxWorker>();
+builder.Services.AddRePayPlatform(builder.Configuration);
+var repay = builder.Configuration.GetSection(RePayOptions.SectionName).Get<RePayOptions>() ?? new RePayOptions();
 builder.Services.AddCors(options => options.AddPolicy("wallet-summary", policy =>
-    policy.WithOrigins("https://wallet.repay.sa").WithMethods("GET", "POST").AllowAnyHeader()));
+    policy.WithOrigins(repay.WalletOrigins).WithMethods("GET", "POST").AllowAnyHeader()));
 
 builder.Services.AddRateLimiter(options =>
 {
