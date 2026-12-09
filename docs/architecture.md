@@ -31,6 +31,16 @@ The existing C# namespace is preserved during this directory refactor to avoid c
 
 The host behind `api.repay.sa` can move from Render to Tarout, or again later, through DNS/edge routing after health checks. Meta should keep one callback URL.
 
+## Data ownership boundary
+
+| Data | Current owner | Long-term owner | Code boundary |
+| --- | --- | --- | --- |
+| Conversation context, agent memory, model traces and tool runs | Tarout | Tarout | `ConversationStore` and `Infrastructure/AI/` |
+| Customer profile, identity, permissions and financial operation records | Tarout temporarily | Google Cloud | `IUserProfileDirectory` |
+| Card details and payment credentials | Never RePay database | Certified vault/payment partner | Token-only payment adapter |
+
+`IUserProfileDirectory` is a boundary rather than a database query inside the chat flow. The existing Tarout implementation is a temporary compatibility adapter. When customer data moves to Google Cloud, add a Google implementation and replace its single registration in `ServiceRegistration`; the WhatsApp workflow and AI memory remain unchanged.
+
 ## Message path
 
 1. Meta POSTs `/webhooks/whatsapp`.

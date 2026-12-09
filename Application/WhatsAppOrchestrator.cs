@@ -3,7 +3,7 @@ using System.Text.RegularExpressions;
 
 namespace RePay.WhatsAppPoc.Services;
 
-public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, AgentRouter agent, ConversationStore store)
+public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, AgentRouter agent, ConversationStore store, IUserProfileDirectory userProfiles)
 {
     private static readonly TimeSpan MaxIncomingAge = TimeSpan.FromMinutes(5);
 
@@ -61,7 +61,7 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
                         throw new InvalidOperationException("Transfer review is missing required summary data.");
                     // Never trust a typed contact name for the wallet summary. Display it
                     // only when the recipient has a registered RePay profile in the durable store.
-                    var recipientName = await store.GetRegisteredNameAsync(draft.RecipientPhone, ct);
+                    var recipientName = (await userProfiles.FindByMobileAsync(draft.RecipientPhone, ct))?.DisplayName;
                     var review = new TransferReview(
                         reviewId,
                         "pending",

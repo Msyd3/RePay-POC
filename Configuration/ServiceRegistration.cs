@@ -18,6 +18,9 @@ public static class ServiceRegistration
         services.AddScoped<IAgentProvider>(sp => sp.GetRequiredService<GeminiAgentClient>());
         services.AddScoped<AgentRouter>();
         services.AddSingleton<ConversationStore>();
+        // Current temporary profile directory uses Tarout conversation data.
+        // Replace only this registration when the customer database moves to Google Cloud.
+        services.AddSingleton<IUserProfileDirectory>(sp => sp.GetRequiredService<ConversationStore>());
         services.AddScoped<WhatsAppOrchestrator>();
         services.AddSingleton<WebhookInboxQueue>();
         services.AddHostedService<WebhookInboxWorker>();

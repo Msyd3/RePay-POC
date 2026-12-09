@@ -32,5 +32,12 @@ public sealed class RePayOptions
     public string GeminiApiKey { get; init; } = "";
     public string GeminiModel { get; init; } = "gemini-2.5-flash";
     public string BrowserAgentBaseUrl { get; init; } = "";
+
+    // Ownership is explicit so storage can move without changing workflows.
+    // Tarout keeps AI state; Google Cloud will become the system of record for
+    // customers and financial data. These values are descriptive for now;
+    // provider selection remains in dependency registration.
+    public string AiDataOwner { get; init; } = "Tarout";
+    public string CustomerDataOwner { get; init; } = "Tarout";
 }
 
