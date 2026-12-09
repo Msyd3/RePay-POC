@@ -2,6 +2,18 @@ namespace RePay.WhatsAppPoc.Services;
 
 public sealed class RePayOptions
 {
+    public const string SectionName = "RePay";
+
+    // Product addresses remain stable while the underlying host changes.
+    public string PublicApiBaseUrl { get; init; } = "https://api.repay.sa";
+    public string WalletBaseUrl { get; init; } = "https://wallet.repay.sa";
+    public string[] WalletOrigins { get; init; } = ["https://wallet.repay.sa"];
+
+    // Endpoints are configuration. Keys are environment-only and never belong
+    // in source code, appsettings.json, logs, or client bundles.
+    public string MetaGraphBaseUrl { get; init; } = "https://graph.facebook.com";
+    public string GroqBaseUrl { get; init; } = "https://api.groq.com/openai/v1";
+    public string GeminiBaseUrl { get; init; } = "https://generativelanguage.googleapis.com/v1beta";
     public string AnalyticsPhone { get; init; } = "";
     public string AnalyticsPassword { get; init; } = "";
     public string DatabaseConnectionString { get; init; } = "";

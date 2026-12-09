@@ -5,7 +5,8 @@
 | Directory | Responsibility |
 | --- | --- |
 | `Program.cs` | Dependency registration, HTTP pipeline, routes and startup |
-| `Configuration/` | Configuration contract (`RePayOptions`) |
+| `Configuration/` | One configuration contract, startup validation and service registration |
+| `Application/Ports/` | Provider-neutral contracts used by application workflows |
 | `Endpoints/` | Meta webhook validation and authenticated aggregate API |
 | `Application/` | WhatsApp orchestration, checkpoints, retries and sequencing |
 | `Domain/Conversations/` | Language, transfer slots, edits, names, amount parsing and lifecycle |
@@ -18,6 +19,17 @@
 | `docs/` | Operational handover and migration guidance |
 
 The existing C# namespace is preserved during this directory refactor to avoid changing callers and stored model types. Some compatibility types remain referenced by persisted state; do not delete Legacy blindly.
+
+## Configuration boundary
+
+`RePayOptions` is the one place application code reads platform configuration. Public addresses, provider base URLs and CORS origins are defined once under the `RePay` section. Secrets (Meta tokens, database strings, AI keys and verification tokens) are environment-only and never belong in source code, `appsettings.json`, logs, health checks or client bundles.
+
+| Need | Stable configuration |
+| --- | --- |
+| Meta callback and public API | `https://api.repay.sa` |
+| Wallet confirmation links | `https://wallet.repay.sa` |
+
+The host behind `api.repay.sa` can move from Render to Tarout, or again later, through DNS/edge routing after health checks. Meta should keep one callback URL.
 
 ## Message path
 

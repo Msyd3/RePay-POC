@@ -16,7 +16,7 @@ public sealed class GeminiAgentClient(HttpClient http, IOptions<RePayOptions> op
 
     private async Task<string> CompleteAsync(string userText, string instructions, bool interpret, CancellationToken ct)
     {
-        var url = $"https://generativelanguage.googleapis.com/v1beta/models/{_options.GeminiModel}:generateContent?key={Uri.EscapeDataString(_options.GeminiApiKey)}";
+        var url = $"{_options.GeminiBaseUrl.TrimEnd('/')}/models/{_options.GeminiModel}:generateContent?key={Uri.EscapeDataString(_options.GeminiApiKey)}";
         var payload = new
         {
             systemInstruction = new { parts = new[] { new { text = instructions } } },

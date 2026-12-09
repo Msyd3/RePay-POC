@@ -1,0 +1,9 @@
+namespace RePay.WhatsAppPoc.Services;
+
+// Application code depends on this port, never on Meta's HTTP implementation.
+public interface IOutboundMessageChannel
+{
+    string PhoneNumberId { get; }
+    Task SendTextAsync(string to, string text, CancellationToken ct);
+    Task SendReviewAsync(string to, string text, string reviewId, string language, CancellationToken ct);
+}

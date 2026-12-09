@@ -17,7 +17,7 @@ public sealed class GroqAgentClient(HttpClient http, IOptions<RePayOptions> opti
 
     private async Task<string> CompleteAsync(string userText, string instructions, bool interpret, CancellationToken ct)
     {
-        using var request = new HttpRequestMessage(HttpMethod.Post, "https://api.groq.com/openai/v1/chat/completions");
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"{_options.GroqBaseUrl.TrimEnd('/')}/chat/completions");
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _options.GroqApiKey);
         request.Content = JsonContent.Create(new
         {

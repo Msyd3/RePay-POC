@@ -1,0 +1,26 @@
+using Microsoft.Extensions.Options;
+
+namespace RePay.WhatsAppPoc.Services;
+
+public static class ServiceRegistration
+{
+    public static IServiceCollection AddRePayPlatform(this IServiceCollection services, IConfiguration configuration)
+    {
+        services.AddOptions<RePayOptions>()
+            .Bind(configuration.GetSection(RePayOptions.SectionName))
+            .ValidateOnStart();
+        services.AddSingleton<IValidateOptions<RePayOptions>, RePayOptionsValidator>();
+        services.AddHttpClient<MetaWhatsAppClient>();
+        services.AddHttpClient<GroqAgentClient>(client => client.Timeout = TimeSpan.FromSeconds(15));
+        services.AddHttpClient<GeminiAgentClient>(client => client.Timeout = TimeSpan.FromSeconds(15));
+        services.AddScoped<IOutboundMessageChannel>(sp => sp.GetRequiredService<MetaWhatsAppClient>());
+        services.AddScoped<IAgentProvider>(sp => sp.GetRequiredService<GroqAgentClient>());
+        services.AddScoped<IAgentProvider>(sp => sp.GetRequiredService<GeminiAgentClient>());
+        services.AddScoped<AgentRouter>();
+        services.AddSingleton<ConversationStore>();
+        services.AddScoped<WhatsAppOrchestrator>();
+        services.AddSingleton<WebhookInboxQueue>();
+        services.AddHostedService<WebhookInboxWorker>();
+        return services;
+    }
+}

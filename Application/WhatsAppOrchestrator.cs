@@ -3,7 +3,7 @@ using System.Text.RegularExpressions;
 
 namespace RePay.WhatsAppPoc.Services;
 
-public sealed class WhatsAppOrchestrator(MetaWhatsAppClient whatsapp, AgentRouter agent, ConversationStore store)
+public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, AgentRouter agent, ConversationStore store)
 {
     private static readonly TimeSpan MaxIncomingAge = TimeSpan.FromMinutes(5);
 
