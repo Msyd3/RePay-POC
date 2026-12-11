@@ -13,6 +13,8 @@ public sealed class RePayOptionsValidator : IValidateOptions<RePayOptions>
         CheckHttps(options.MetaGraphBaseUrl, nameof(options.MetaGraphBaseUrl), errors);
         CheckHttps(options.GroqBaseUrl, nameof(options.GroqBaseUrl), errors);
         CheckHttps(options.GeminiBaseUrl, nameof(options.GeminiBaseUrl), errors);
+        if (!string.IsNullOrWhiteSpace(options.AgentCoreBaseUrl))
+            CheckHttps(options.AgentCoreBaseUrl, nameof(options.AgentCoreBaseUrl), errors);
         if (options.WalletOrigins.Length == 0 || options.WalletOrigins.Any(origin =>
             !Uri.TryCreate(origin, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps))
             errors.Add("WalletOrigins must contain HTTPS origins only.");

@@ -13,7 +13,11 @@ public static class ServiceRegistration
         services.AddHttpClient<MetaWhatsAppClient>();
         services.AddHttpClient<GroqAgentClient>(client => client.Timeout = TimeSpan.FromSeconds(15));
         services.AddHttpClient<GeminiAgentClient>(client => client.Timeout = TimeSpan.FromSeconds(15));
+        services.AddHttpClient<StudioAgentClient>(client => client.Timeout = TimeSpan.FromSeconds(25));
         services.AddScoped<IOutboundMessageChannel>(sp => sp.GetRequiredService<MetaWhatsAppClient>());
+        // Keep this first: when configured it is the single source of truth for
+        // style, skills, model choice and trusted search sources.
+        services.AddScoped<IAgentProvider>(sp => sp.GetRequiredService<StudioAgentClient>());
         services.AddScoped<IAgentProvider>(sp => sp.GetRequiredService<GroqAgentClient>());
         services.AddScoped<IAgentProvider>(sp => sp.GetRequiredService<GeminiAgentClient>());
         services.AddScoped<AgentRouter>();

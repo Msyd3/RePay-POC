@@ -100,8 +100,6 @@ public static class TransferConversation
         }
         var contact = input.StartsWith("contact:");
         var hasPhone = Regex.IsMatch(text, @"(?<!\d)(?:\+?966[\s-]*5(?:[\s-]*\d){8}|05(?:[\s-]*\d){8})(?!\d)");
-        if (Regex.IsMatch(text, @"\b(?:شراء|اشتري|ادفع|دفع|buy|purchase|shopping|pay)\b", RegexOptions.IgnoreCase))
-            return Say(s, "ري باي هنا للتحويل فقط. تقدر تقول: حول لمحمد 20 ريال", "You can send money with RePay here. You can say: send Mohammed 20 SAR");
         var namedRecipient = draft is null && s.Name is not null && !s.AwaitingNameChange && !question && ServiceConversation.TryGetName(input, out _);
         if (start || contact || namedRecipient || hasPhone && !question || draft is not null && !question)
         {
@@ -170,8 +168,8 @@ public static class TransferConversation
     {
         s.Welcomed = true;
         if (s.Name is null || !NameConversation.TryFullName(s.Name, out _))
-        { s.AwaitingNameChange = true; return Say(s, "يا هلا 👋🏼 وش اسمك الثنائي؟ الاسم الأول واسم العائلة", "Hi 👋🏼 What's your full name? First and last name"); }
-        return Say(s, $"يا هلا {s.Name} 👋🏼\n\nللتحويل السريع حط اسم المستفيد أو رقم جواله أو شارك جهة الاتصال", $"Hi {s.Name} 👋🏼\n\nTo send money quickly, enter the recipient's name or mobile number, or share their contact");
+            return Say(s, "يا هلا 👋🏼 كيف أقدر أساعدك؟", "Hi 👋🏼 How can I help?");
+        return Say(s, $"يا هلا {s.Name} 👋🏼 كيف أقدر أساعدك؟", $"Hi {s.Name} 👋🏼 How can I help?");
     }
     private static string ContactKey(string name) => NameConversation.Normalize(name).ToLowerInvariant();
     private static string? FindPhone(ConversationState s, string name)

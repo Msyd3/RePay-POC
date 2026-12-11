@@ -31,6 +31,10 @@ public sealed class RePayOptions
     public string GroqModel { get; init; } = "qwen/qwen3.8-27b";
     public string GeminiApiKey { get; init; } = "";
     public string GeminiModel { get; init; } = "gemini-2.5-flash";
+    // The WhatsApp channel never owns the agent instructions or model. It only
+    // sends a message to this RePay-controlled, server-to-server boundary.
+    public string AgentCoreBaseUrl { get; init; } = "";
+    public string AgentChannelToken { get; init; } = "";
     public string BrowserAgentBaseUrl { get; init; } = "";
 
     // Ownership is explicit so storage can move without changing workflows.
