@@ -35,11 +35,10 @@ public static class TransferConversation
         s.Demo = null; // Retire purchase and legacy demo state on upgrade.
         var text = ConversationLifecycle.EnglishDigits(NameConversation.Normalize(input));
         var draft = s.Transfer;
-        if (Regex.IsMatch(text, @"(?:ري\s*باي|repay|الشركة|شركتكم|company|your business|الترخيص|تراخيص|license|مقر|رسوم|fees)", RegexOptions.IgnoreCase)
-            && !NameConversation.IsRequest(input))
-            return Say(s, "لأي معلومات عن ري باي، تفضل الموقع الرسمي: https://repay.sa", "For information about RePay, please visit our official website: https://repay.sa");
-        if (ServiceConversation.IsCasualMessage(input) && Regex.IsMatch(text, @"^(?:يا\s+)?(?:هلا|اهلا|اهلين|مرحبا|السلام عليكم|hello|hi|hey)\b", RegexOptions.IgnoreCase))
-            return Welcome(s);
+        // General conversation and company questions belong to Agent Studio.  Keep
+        // the deterministic flow below exclusively for an explicit transfer.
+        // This means WhatsApp remains a normal assistant conversation instead of
+        // falling back to a static greeting or a fixed company link.
         if (input.StartsWith("review:"))
         {
             if (draft?.ReviewId != input[7..] || draft.ReviewExpiresAt <= DateTimeOffset.UtcNow)
@@ -159,8 +158,6 @@ public static class TransferConversation
             { Invalidate(draft); return Next(s); }
             else if (decision.Action is not "question") return Say(s, "تقصد تعديل اسمك، المستفيد، أو المبلغ؟", "Do you mean your name, the recipient, or the amount?");
         }
-        if (ServiceConversation.IsCasualMessage(input))
-        { return Welcome(s); }
         try { return await agent.ReplyAsync(ContextConversation.Context(s, input), ct); }
         catch (Exception) when (!ct.IsCancellationRequested) { return Say(s, "تعذّر الرد الآن، جرّب مرة ثانية", "I couldn't reply right now. Please try again"); }
     }
