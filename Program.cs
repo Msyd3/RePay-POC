@@ -49,6 +49,10 @@ app.MapGet("/api/analytics/login-mode", (Microsoft.Extensions.Options.IOptions<R
 app.MapGet("/api/analytics", AnalyticsEndpoints.GetAsync).RequireRateLimiting("analytics");
 app.MapGet("/api/transfer-reviews/{id}", TransferReviewEndpoints.GetAsync).RequireRateLimiting("transfer-review");
 app.MapPost("/api/transfer-reviews/{id}/opened", DemoEndpoints.NotifyTransferReviewOpenedAsync).RequireRateLimiting("transfer-review");
+// Tarout probes the application root by default. Keep the explicit health
+// endpoint for external monitoring and serve the same non-sensitive status at
+// the root so the hosting provider needs no product-specific configuration.
+app.MapGet("/", () => Results.Ok(new { status = "ok" }));
 app.MapGet("/health", () => Results.Ok(new { status = "ok" }));
 app.MapGet("/webhooks/whatsapp", WebhookEndpoints.VerifyAsync);
 app.MapPost("/webhooks/whatsapp", WebhookEndpoints.ReceiveAsync);
@@ -56,4 +60,3 @@ await app.Services.GetRequiredService<ConversationStore>().InitializeAsync();
 app.Logger.LogInformation("WhatsApp sender PhoneNumberId: {PhoneNumberId}",
     app.Services.GetRequiredService<Microsoft.Extensions.Options.IOptions<RePayOptions>>().Value.MetaPhoneNumberId);
 app.Run();
-
