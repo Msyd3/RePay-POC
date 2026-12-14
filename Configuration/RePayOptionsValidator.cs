@@ -15,6 +15,9 @@ public sealed class RePayOptionsValidator : IValidateOptions<RePayOptions>
         CheckHttps(options.GeminiBaseUrl, nameof(options.GeminiBaseUrl), errors);
         if (!string.IsNullOrWhiteSpace(options.AgentCoreBaseUrl))
             CheckHttps(options.AgentCoreBaseUrl, nameof(options.AgentCoreBaseUrl), errors);
+        if (!string.IsNullOrWhiteSpace(options.AgentChannelPath)
+            && (!options.AgentChannelPath.StartsWith('/') || options.AgentChannelPath.Contains("://", StringComparison.Ordinal)))
+            errors.Add($"{nameof(options.AgentChannelPath)} must be a relative path starting with '/'.");
         if (options.WalletOrigins.Length == 0 || options.WalletOrigins.Any(origin =>
             !Uri.TryCreate(origin, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps))
             errors.Add("WalletOrigins must contain HTTPS origins only.");
