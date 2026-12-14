@@ -17,7 +17,7 @@ public sealed class StudioAgentClient(HttpClient http, IOptions<RePayOptions> op
     public async Task<string> ReplyAsync(string userText, CancellationToken ct)
     {
         using var request = new HttpRequestMessage(HttpMethod.Post,
-            $"{_options.AgentCoreBaseUrl.TrimEnd('/')}/api/agent-channel/messages");
+            $"{_options.AgentCoreBaseUrl.TrimEnd('/')}/{_options.AgentChannelPath.Trim().TrimStart('/')}");
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _options.AgentChannelToken);
         request.Content = JsonContent.Create(new { messages = ConversationMessages(userText) });
         using var response = await http.SendAsync(request, ct);
