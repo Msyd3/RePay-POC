@@ -35,6 +35,8 @@ public sealed class RePayOptions
     // sends a message to this RePay-controlled, server-to-server boundary.
     public string AgentCoreBaseUrl { get; init; } = "";
     public string AgentChannelToken { get; init; } = "";
+    // Keep the WhatsApp transport independent from the chosen agent runtime.
+    public string AgentChannelPath { get; init; } = "/api/agent-channel/messages";
     public string BrowserAgentBaseUrl { get; init; } = "";
 
     // Ownership is explicit so storage can move without changing workflows.
@@ -44,4 +46,3 @@ public sealed class RePayOptions
     public string AiDataOwner { get; init; } = "Tarout";
     public string CustomerDataOwner { get; init; } = "Tarout";
 }
-
