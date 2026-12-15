@@ -6,6 +6,9 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Remove="tests/**/*.cs" />
+    <Compile Remove="tools/**/*.cs" />
+    <Content Remove="tools/**" />
+    <None Remove="tools/**" />
     <Content Remove="tests/**" />
     <None Remove="tests/**" />
     <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.3" />

@@ -68,6 +68,16 @@ public static class TransferConversation
         }
         if (Regex.IsMatch(text, @"^(?:ما ابي احول|ما ابغى احول|لا تحول|don't send|do not send|don't transfer)\b", RegexOptions.IgnoreCase))
         { s.Transfer = null; return Say(s, "تم إلغاء الطلب، ما تم تحويل أي مبلغ", "Request cancelled. No money has been sent"); }
+        // Explicit topic switches should reach the assistant even when a transfer
+        // draft is pending. Keep the draft so the user can resume it later.
+        var generalTopic = Regex.IsMatch(text,
+            @"^(?:(?:ابي|ابغى|اريد|ودي)\s+(?:اشتري|مطعم|ابحث|اسافر|اعرف)\b|(?:دور|ابحث|اقترح|رشح)\s|(?:find|search|recommend|buy|book|i want to buy)\b)",
+            RegexOptions.IgnoreCase);
+        if (generalTopic)
+        {
+            try { return await agent.ReplyAsync(ContextConversation.Context(s, input), ct); }
+            catch (Exception) when (!ct.IsCancellationRequested) { return Say(s, "تعذّر الرد الآن، جرّب مرة ثانية", "I couldn't reply right now. Please try again"); }
+        }
         if (input == "multiple_contacts") return Say(s, "شارك جهة اتصال واحدة وحدد المستفيد", "Please share one contact and specify the recipient");
         if (input.Length > 250) return Say(s, "اختصر التفاصيل إلى اسم المستفيد وجواله والمبلغ، والملاحظة اختيارية", "Keep the details to recipient, mobile number, amount, and an optional short note");
         var phoneCandidate = Regex.Match(text, @"(?<!\d)(?:\+?966[\s-]*5(?:[\s-]*\d){8}|05(?:[\s-]*\d){8})(?!\d)");

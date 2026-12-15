@@ -42,7 +42,7 @@ Check(en.Language == "en" && reply.Contains("Operation summary") && !reply.Conta
 reply = await Reply(en, "change my name to Jane Doe");
 Check(en.Name == "Jane Doe" && en.Transfer?.Amount == 20, "English account rename preserves transfer");
 reply = await Reply(en, "ابي اشتري جوال");
-Check(reply.Contains("للتحويل فقط") && en.Language == "ar", "Shopping removed and current message controls language");
+Check(reply == "Question answered" && en.Language == "ar", "General requests reach the assistant in the current language");
 var contact = new ConversationState { Name = "محمد السالم" };
 reply = await Reply(contact, "contact:Ahmed Saleh +966 50 000 0000");
 Check(contact.Transfer?.RecipientName == "Ahmed Saleh" && contact.Transfer.RecipientPhone == "966500000000" && contact.Language == "ar", "Contact card preserves names and mobile without changing chat language");
@@ -66,7 +66,7 @@ var options = Options.Create(new RePayOptions { DataDirectory = dir, MetaAccessT
 var env = new TestEnvironment { ContentRootPath = dir };
 var handler = new RecordingHandler();
 var store = new ConversationStore(options, env); await store.InitializeAsync();
-var app = new WhatsAppOrchestrator(new MetaWhatsAppClient(new HttpClient(handler), options), router, store);
+var app = new WhatsAppOrchestrator(new MetaWhatsAppClient(new HttpClient(handler), options), router, store, store);
 string Payload(string id, object body, DateTimeOffset? sentAt = null) => JsonSerializer.Serialize(new { entry = new[] { new { changes = new[] { new { value = new { metadata = new { phone_number_id = "test" }, messages = new[] { new { id, from = "966500000001", timestamp = (sentAt ?? DateTimeOffset.UtcNow).ToUnixTimeSeconds().ToString(), text = body } } } } } } } });
 await app.HandleAsync(Payload("a", new { body = "send Mohammed 20 SAR" }), default);
 await app.HandleAsync(Payload("b", new { body = "0500000000" }), default);
@@ -119,15 +119,15 @@ await Reply(invalid, "رقم جوال 0500000000");
 Check(invalid.Transfer is { RecipientName: null } && invalid.Transfer.RecipientPhone == "966500000000", "Phone label cannot become recipient name");
 var welcome = new ConversationState();
 reply = await Reply(welcome, "مرحبا");
-Check(reply.Contains("الثنائي") && !reply.Contains("للتحويل"), "Unknown customer greeted and asked for full name first");
-reply = await Reply(welcome, "محمد السالم");
-Check(reply.Contains("يا هلا محمد السالم") && reply.Contains("\n\nللتحويل السريع") && welcome.Name == "محمد السالم", "Saved name produces personalized welcome on separate line");
+Check(reply == "Question answered", "Greeting reaches the assistant without forcing registration");
+reply = await Reply(welcome, "اسمي محمد السالم");
+Check(welcome.Name == "محمد السالم", "Explicit name is preserved");
 reply = await Reply(welcome, "hello");
-Check(reply.Contains("Hi محمد السالم") && reply.Contains("To send money quickly"), "Known customer greeted in current message language");
+Check(reply == "Question answered" && welcome.Language == "en", "Greeting uses current language");
 reply = await Reply(welcome, "وش هي ري باي؟");
-Check(reply.Contains("الموقع الرسمي: https://repay.sa") && welcome.Language == "ar", "Arabic RePay definition is exact requested copy");
+Check(reply == "Question answered" && welcome.Language == "ar", "Arabic company questions reach the assistant");
 reply = await Reply(welcome, "what is RePay?");
-Check(reply.StartsWith("For information about RePay") && welcome.Language == "en", "English RePay question gets English definition");
+Check(reply == "Question answered" && welcome.Language == "en", "English company questions reach the assistant");
 await Reply(welcome, "contact:محمد العلي ٠٥١٢٣٤٥٦٧٨");
 await Reply(welcome, "الغاء");
 reply = await Reply(welcome, "حول لمحمد ٢٠ ريال");
@@ -236,7 +236,7 @@ await Reply(arabicIdentity, "عدل المبلغ");
 reply = await Reply(arabicIdentity, "30 SAR");
 Check(arabicIdentity.Language == "ar" && reply.Contains("ملخص العملية"), "Currency abbreviation cannot switch numeric reply language");
 reply = await Reply(arabicIdentity, "هل الشركة مرخصة؟");
-Check(reply.Contains("https://repay.sa") && arabicIdentity.Transfer?.Amount == 30, "Company question routes to website without mutating send");
+Check(reply == "Question answered" && arabicIdentity.Transfer?.Amount == 30, "Company question reaches assistant without mutating send");
 using(var cta = JsonDocument.Parse(handler.Bodies.First(body=>body.Contains("cta_url"))))
  Check(System.Text.RegularExpressions.Regex.IsMatch(cta.RootElement.GetProperty("interactive").GetProperty("action").GetProperty("parameters").GetProperty("url").GetString() ?? "", @"^https://wallet\.repay\.sa/summary\?id=[a-f0-9]{32}$"), "CTA opens wallet summary using only an opaque review ID");
 // Security regressions: identifiers cannot authenticate, blank tokens fail closed.

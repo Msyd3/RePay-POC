@@ -13,6 +13,13 @@ public sealed class RePayOptionsValidator : IValidateOptions<RePayOptions>
         CheckHttps(options.MetaGraphBaseUrl, nameof(options.MetaGraphBaseUrl), errors);
         CheckHttps(options.GroqBaseUrl, nameof(options.GroqBaseUrl), errors);
         CheckHttps(options.GeminiBaseUrl, nameof(options.GeminiBaseUrl), errors);
+        if (options.RequireDurableDatabase && string.IsNullOrWhiteSpace(options.DatabaseConnectionString))
+            errors.Add("A durable database connection is required.");
+        if (!string.IsNullOrEmpty(options.DatabaseSchema)
+            && !System.Text.RegularExpressions.Regex.IsMatch(options.DatabaseSchema, @"\A[a-z][a-z0-9_]{0,62}\z"))
+            errors.Add("DatabaseSchema must be a valid lowercase PostgreSQL identifier.");
+        if (!string.IsNullOrEmpty(options.DatabaseSchema) && string.IsNullOrWhiteSpace(options.DatabaseConnectionString))
+            errors.Add("DatabaseSchema requires a PostgreSQL connection.");
         if (!string.IsNullOrWhiteSpace(options.AgentCoreBaseUrl))
             CheckHttps(options.AgentCoreBaseUrl, nameof(options.AgentCoreBaseUrl), errors);
         if (!string.IsNullOrWhiteSpace(options.AgentChannelPath)
