@@ -236,7 +236,7 @@ await Reply(arabicIdentity, "عدل المبلغ");
 reply = await Reply(arabicIdentity, "30 SAR");
 Check(arabicIdentity.Language == "ar" && reply.Contains("ملخص العملية"), "Currency abbreviation cannot switch numeric reply language");
 reply = await Reply(arabicIdentity, "هل الشركة مرخصة؟");
-Check(reply.Contains("https://repay.sa") && arabicIdentity.Transfer?.Amount == 30, "Company question routes to website without mutating send");
+Check(reply == "Question answered" && arabicIdentity.Transfer?.Amount == 30, "Company question reaches assistant without mutating send");
 using(var cta = JsonDocument.Parse(handler.Bodies.First(body=>body.Contains("cta_url"))))
  Check(System.Text.RegularExpressions.Regex.IsMatch(cta.RootElement.GetProperty("interactive").GetProperty("action").GetProperty("parameters").GetProperty("url").GetString() ?? "", @"^https://wallet\.repay\.sa/summary\?id=[a-f0-9]{32}$"), "CTA opens wallet summary using only an opaque review ID");
 // Security regressions: identifiers cannot authenticate, blank tokens fail closed.
