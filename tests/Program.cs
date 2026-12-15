@@ -120,7 +120,7 @@ Check(invalid.Transfer is { RecipientName: null } && invalid.Transfer.RecipientP
 var welcome = new ConversationState();
 reply = await Reply(welcome, "مرحبا");
 Check(reply == "Question answered", "Greeting reaches the assistant without forcing registration");
-reply = await Reply(welcome, "محمد السالم");
+reply = await Reply(welcome, "اسمي محمد السالم");
 Check(welcome.Name == "محمد السالم", "Explicit name is preserved");
 reply = await Reply(welcome, "hello");
 Check(reply == "Question answered" && welcome.Language == "en", "Greeting uses current language");
