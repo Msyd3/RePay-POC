@@ -61,7 +61,7 @@ public sealed class ConversationStore(IOptions<RePayOptions> options, IHostEnvir
     {
         if (!string.IsNullOrWhiteSpace(options.Value.DatabaseConnectionString))
         {
-            var connection = new NpgsqlConnectionStringBuilder(options.Value.DatabaseConnectionString);
+            var connection = PostgresConnectionStrings.Parse(options.Value.DatabaseConnectionString);
             if (!string.IsNullOrWhiteSpace(options.Value.DatabaseSchema))
                 connection.SearchPath = options.Value.DatabaseSchema;
             return new NpgsqlConnection(connection.ConnectionString);
