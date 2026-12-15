@@ -17,6 +17,8 @@ public sealed class RePayOptions
     public string AnalyticsPhone { get; init; } = "";
     public string AnalyticsPassword { get; init; } = "";
     public string DatabaseConnectionString { get; init; } = "";
+    public string DatabaseSchema { get; init; } = "";
+    public bool RequireDurableDatabase { get; init; }
     public string DataDirectory { get; init; } = "App_Data";
     public string WhatsAppVerifyToken { get; init; } = "";
     public string MetaAppSecret { get; init; } = "";
