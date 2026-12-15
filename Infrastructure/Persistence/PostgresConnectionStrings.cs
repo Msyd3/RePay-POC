@@ -25,7 +25,7 @@ public static class PostgresConnectionStrings
             var result = new NpgsqlConnectionStringBuilder
             {
                 Host = uri.Host,
-                Port = uri.IsDefaultPort ? 5432 : uri.Port,
+                Port = uri.Port <= 0 ? 5432 : uri.Port,
                 Username = Uri.UnescapeDataString(credentials[0]),
                 Password = Uri.UnescapeDataString(credentials[1]),
                 Database = Uri.UnescapeDataString(uri.AbsolutePath[1..]),
