@@ -60,7 +60,12 @@ public sealed class ConversationStore(IOptions<RePayOptions> options, IHostEnvir
     private DbConnection CreateConnection()
     {
         if (!string.IsNullOrWhiteSpace(options.Value.DatabaseConnectionString))
-            return new NpgsqlConnection(options.Value.DatabaseConnectionString);
+        {
+            var connection = new NpgsqlConnectionStringBuilder(options.Value.DatabaseConnectionString);
+            if (!string.IsNullOrWhiteSpace(options.Value.DatabaseSchema))
+                connection.SearchPath = options.Value.DatabaseSchema;
+            return new NpgsqlConnection(connection.ConnectionString);
+        }
         if (!string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("K_SERVICE")))
             throw new InvalidOperationException("Cloud Run requires durable PostgreSQL configuration; SQLite is ephemeral.");
         Directory.CreateDirectory(DirectoryPath);
@@ -72,6 +77,12 @@ public sealed class ConversationStore(IOptions<RePayOptions> options, IHostEnvir
         await using var db = CreateConnection();
         await db.OpenAsync();
         await using var cmd = db.CreateCommand();
+        if (!string.IsNullOrWhiteSpace(options.Value.DatabaseSchema))
+        {
+            cmd.CommandText = "SELECT current_schema()";
+            if (!string.Equals(await cmd.ExecuteScalarAsync() as string, options.Value.DatabaseSchema, StringComparison.Ordinal))
+                throw new InvalidOperationException("Configured chat schema is missing or inaccessible.");
+        }
         cmd.CommandText = "CREATE TABLE IF NOT EXISTS repay_conversations (phone TEXT PRIMARY KEY, state TEXT NOT NULL)";
         await cmd.ExecuteNonQueryAsync();
         cmd.CommandText = """
