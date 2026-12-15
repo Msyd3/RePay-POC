@@ -36,6 +36,7 @@ public static class PostgresConnectionStrings
                 var key = pair.Key.ToLowerInvariant() switch
                 {
                     "sslmode" => "SSL Mode",
+                    "ssl_mode" => "SSL Mode",
                     "channel_binding" => "Channel Binding",
                     "sslrootcert" => "Root Certificate",
                     "connect_timeout" => "Timeout",
