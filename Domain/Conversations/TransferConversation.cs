@@ -71,7 +71,7 @@ public static class TransferConversation
         // Explicit topic switches should reach the assistant even when a transfer
         // draft is pending. Keep the draft so the user can resume it later.
         var generalTopic = Regex.IsMatch(text,
-            @"^(?:(?:ابي|ابغى|اريد|ودي)\s+(?:اشتري|مطعم|ابحث|اسافر|اعرف)|(?:دور|ابحث|اقترح|رشح)\s|(?:find|search|recommend|buy|book|i want to buy)\b)",
+            @"^(?:(?:ابي|ابغى|اريد|ودي)\s+(?:اشتري|مطعم|ابحث|اسافر|اعرف)\b|(?:دور|ابحث|اقترح|رشح)\s|(?:find|search|recommend|buy|book|i want to buy)\b)",
             RegexOptions.IgnoreCase);
         if (generalTopic)
         {
