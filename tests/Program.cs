@@ -66,7 +66,7 @@ var options = Options.Create(new RePayOptions { DataDirectory = dir, MetaAccessT
 var env = new TestEnvironment { ContentRootPath = dir };
 var handler = new RecordingHandler();
 var store = new ConversationStore(options, env); await store.InitializeAsync();
-var app = new WhatsAppOrchestrator(new MetaWhatsAppClient(new HttpClient(handler), options), router, store);
+var app = new WhatsAppOrchestrator(new MetaWhatsAppClient(new HttpClient(handler), options), router, store, store);
 string Payload(string id, object body, DateTimeOffset? sentAt = null) => JsonSerializer.Serialize(new { entry = new[] { new { changes = new[] { new { value = new { metadata = new { phone_number_id = "test" }, messages = new[] { new { id, from = "966500000001", timestamp = (sentAt ?? DateTimeOffset.UtcNow).ToUnixTimeSeconds().ToString(), text = body } } } } } } } });
 await app.HandleAsync(Payload("a", new { body = "send Mohammed 20 SAR" }), default);
 await app.HandleAsync(Payload("b", new { body = "0500000000" }), default);
