@@ -7,6 +7,12 @@ using Microsoft.Extensions.Logging.Abstractions;
 using RePay.WhatsAppPoc.Services;
 
 void Check(bool ok, string label) { if (!ok) throw new Exception(label); Console.WriteLine("PASS " + label); }
+var pgUri = PostgresConnectionStrings.Parse("postgresql://test:p%40ss@localhost:5433/chat?sslmode=require");
+Check(pgUri.Host == "localhost" && pgUri.Port == 5433 && pgUri.Username == "test"
+    && pgUri.Password == "p@ss" && pgUri.Database == "chat" && pgUri.SslMode == Npgsql.SslMode.Require,
+    "Hosted PostgreSQL URI is normalized");
+var pgNative = PostgresConnectionStrings.Parse("Host=localhost;Database=chat;Username=test;Password=test");
+Check(pgNative.Database == "chat", "Native PostgreSQL connection string remains supported");
 var provider = new TestProvider();
 var router = new AgentRouter([provider], NullLogger<AgentRouter>.Instance);
 Task<string> Reply(ConversationState s, string text) => TransferConversation.ReplyAsync(s, text, router, default);
