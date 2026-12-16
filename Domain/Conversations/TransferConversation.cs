@@ -45,13 +45,35 @@ public static class TransferConversation
                 return Say(s, "زر المراجعة انتهى أو تغيّرت التفاصيل، قل «كمل» لعرضها مجددًا", "This review expired or the details changed. Say 'continue' to review again");
             return Say(s, "بياناتك جاهزة للمراجعة. صفحة التأكيد بنضيفها لاحقًا؛ ما تم تحويل أي مبلغ", "Your details are ready for review. The confirmation page is coming later; no money has been sent");
         }
-        if (Regex.IsMatch(text, @"^(?:الغاء|الغها|كنسل|وقف|توقف|خلاص|cancel|stop|no)$", RegexOptions.IgnoreCase))
+        var contact = input.StartsWith("contact:", StringComparison.Ordinal);
+        if (input == "multiple_contacts") return Say(s, "شارك جهة اتصال واحدة وحدد المستفيد", "Please share one contact and specify the recipient");
+        var start = !input.TrimEnd().EndsWith('?') && !input.TrimEnd().EndsWith('؟') &&
+            Regex.IsMatch(text, @"^(?:(?:لو سمحت|ممكن|ابي|ابغى|اريد|ودي|please|i want to)\s+)*(?:(?:حول|حوله|احول|transfer)(?:$|\s+(?:\d|فلوس\b|مبلغ\b|money\b|cash\b|ل(?!ي\b)\S+|الى\s+|to\s+))|(?:ابي|ابغى|اريد|ودي)\s+تحويل$|تحويل\s+(?:مالي|مبلغ|فلوس|\d|ل\S+)|(?:ارسل|ابعث|send)\s+(?:فلوس\b|مبلغ\b|money\b|cash\b|\d+\s*(?:ريال|sar|to\b|ل\S+)|.{1,50}\s+\d+\s*(?:ريال|sar)\b))", RegexOptions.IgnoreCase);
+        var cancel = Regex.IsMatch(text, @"^(?:الغاء|الغها|كنسل|وقف|توقف|خلاص|cancel|stop|no|ما ابي احول|ما ابغى احول|لا تحول|don't send|do not send|don't transfer)$", RegexOptions.IgnoreCase);
+        var profile = NameConversation.IsRequest(input) || Regex.IsMatch(text, @"^(?:(?:please|i want to)\s+)?(?:change|edit|update)\s+my name\b|^my name is\s", RegexOptions.IgnoreCase);
+        var nameAnswer = !cancel && !numericReply && (s.AwaitingNameChange || draft?.RequestedField is "sender" or "recipientName") &&
+            !Regex.IsMatch(text, @"^(?:هلا|السلام|مرحبا|كيفك|وش|كيف|ايش|ليش|كم|ابي|ابغى|خلنا|غير|دور|ابحث|ذكرني|صباح|مساء|hi|hello|how|what|why|find|search)\b", RegexOptions.IgnoreCase) &&
+            !Regex.IsMatch(input, @"[?؟]") && ServiceConversation.TryGetName(input, out _);
+        var followUp = draft is not null && (cancel ||
+            (numericReply && draft.RequestedField == "amount") ||
+            (draft.RequestedField is "recipientPhone" or "recipientName" && Regex.IsMatch(text, @"^(?:\+?966|05)[\d -]+$")) ||
+            Regex.IsMatch(text, @"^(?:كمل|نكمل|continue|resume|تاكيد|اكد|confirm)$|^(?:عدل|غير|edit|change)\s+(?:المبلغ|المستفيد|amount|recipient)\b|^(?:المبلغ|amount)\s+\d", RegexOptions.IgnoreCase));
+        if (!contact && !start && !profile && !nameAnswer && !followUp && !(s.AwaitingNameChange && cancel))
         {
-            s.Transfer = null; s.AwaitingNameChange = false;
-            return Say(s, "تم إلغاء الطلب، ما تم تحويل أي مبلغ", "Request cancelled. No money has been sent");
+            // A topic switch must not leave the next unrelated number attached to an old transfer.
+            s.Transfer = null;
+            s.AwaitingNameChange = false;
+            s.Focus = null;
+            try { return await agent.ReplyAsync(ContextConversation.Context(s, input), ct); }
+            catch (Exception) when (!ct.IsCancellationRequested) { return Say(s, "تعذّر الرد الآن، جرّب مرة ثانية", "I couldn't reply right now. Please try again"); }
         }
-        var rename = NameConversation.IsRequest(input) || Regex.IsMatch(text, @"^(?:(?:please|i want to)\s+)?(?:change|edit|update)\s+(?:my\s+)?name\b|^(?:my name is|i am|I'm)\s", RegexOptions.IgnoreCase);
-        if (rename)
+        if (contact || start)
+        {
+            s.AwaitingNameChange = false;
+            if (start || draft is null || (draft.RequestedField != "recipientPhone" && draft.RequestedField != "recipientName"))
+                draft = s.Transfer = null;
+        }
+        if (profile && !contact)
         {
             var candidate = Regex.Replace(text, @"^(?:(?:please|i want to)\s+)?(?:change|edit|update)\s+(?:my\s+)?name\s*(?:to\s+)?|^(?:my name is|i am|I'm)\s+|^(?:(?:ابي|ابغى|اريد|ممكن|لو سمحت)\s+)?(?:اغير|غير|اعدل|عدل|تعديل)\s+(?:اسمي|اسم الحساب)\s*(?:الى\s+)?|^اسمي\s+", "", RegexOptions.IgnoreCase);
             Invalidate(draft);
@@ -60,26 +82,19 @@ public static class TransferConversation
             { s.Name = name; s.AwaitingNameChange = false; return draft is null ? Welcome(s) : Next(s); }
             return Say(s, "وش اسمك الثنائي؟ الاسم الأول واسم العائلة", "What's your full name? First and last name");
         }
-        if (s.AwaitingNameChange || draft?.RequestedField == "sender")
+        if (cancel)
+        {
+            s.Transfer = null;
+            s.AwaitingNameChange = false;
+            s.Focus = null;
+            return Say(s, "تم إلغاء الطلب، ما تم تحويل أي مبلغ", "Request cancelled. No money has been sent");
+        }
+        if (!contact && !start && nameAnswer && (s.AwaitingNameChange || draft?.RequestedField == "sender"))
         {
             if (NameConversation.TryFullName(input, out var name))
             { s.Name = name; s.AwaitingNameChange = false; Invalidate(draft); return draft is null ? Welcome(s) : Next(s); }
             if (ServiceConversation.TryGetName(input, out _)) return Say(s, "اكتب اسمك الأول واسم العائلة عشان نكمل", "Please enter your first and last name to continue");
         }
-        if (Regex.IsMatch(text, @"^(?:ما ابي احول|ما ابغى احول|لا تحول|don't send|do not send|don't transfer)\b", RegexOptions.IgnoreCase))
-        { s.Transfer = null; return Say(s, "تم إلغاء الطلب، ما تم تحويل أي مبلغ", "Request cancelled. No money has been sent"); }
-        // Explicit topic switches should reach the assistant even when a transfer
-        // draft is pending. Keep the draft so the user can resume it later.
-        var generalTopic = Regex.IsMatch(text,
-            @"^(?:(?:ابي|ابغى|اريد|ودي)\s+(?:اشتري|مطعم|ابحث|اسافر|اعرف)\b|(?:دور|ابحث|اقترح|رشح)\s|(?:find|search|recommend|buy|book|i want to buy)\b)",
-            RegexOptions.IgnoreCase);
-        if (generalTopic)
-        {
-            try { return await agent.ReplyAsync(ContextConversation.Context(s, input), ct); }
-            catch (Exception) when (!ct.IsCancellationRequested) { return Say(s, "تعذّر الرد الآن، جرّب مرة ثانية", "I couldn't reply right now. Please try again"); }
-        }
-        if (input == "multiple_contacts") return Say(s, "شارك جهة اتصال واحدة وحدد المستفيد", "Please share one contact and specify the recipient");
-        if (input.Length > 250) return Say(s, "اختصر التفاصيل إلى اسم المستفيد وجواله والمبلغ، والملاحظة اختيارية", "Keep the details to recipient, mobile number, amount, and an optional short note");
         var phoneCandidate = Regex.Match(text, @"(?<!\d)(?:\+?966[\s-]*5(?:[\s-]*\d){8}|05(?:[\s-]*\d){8})(?!\d)");
         if (!phoneCandidate.Success) phoneCandidate = Regex.Match(text, @"(?<!\d)(?:\+?966|05)[0-9 \-]*[0-9](?!\d)");
         if (!phoneCandidate.Success && Regex.IsMatch(text, @"^\d{8,}$")) phoneCandidate = Regex.Match(text, @"^\d+$");
@@ -94,10 +109,9 @@ public static class TransferConversation
         }
         var withoutPhone = phoneCandidate.Success ? text.Remove(phoneCandidate.Index, phoneCandidate.Length) : text;
         var allowBareAmount = draft?.RequestedField == "amount" || Regex.IsMatch(text, @"\b(?:حول|احول|حوله|send|transfer|المبلغ|amount)\b", RegexOptions.IgnoreCase);
-        if (SendAmount.TryExtract(withoutPhone, allowBareAmount, out var suppliedAmount, out _) && !SendAmount.Valid(suppliedAmount))
+        if (!contact && SendAmount.TryExtract(withoutPhone, allowBareAmount, out var suppliedAmount, out _) && !SendAmount.Valid(suppliedAmount))
             return Say(s, "الحد الأدنى للتحويل 1 ريال. اكتب مبلغًا من ريال واحد وبحد أقصى منزلتين عشريتين", "The minimum send amount is 1 SAR. Enter at least 1 SAR with at most two decimal places");
         var question = Regex.IsMatch(text, @"^(?:كيف|وش|ايش|هل|متى|ليش|كم رسوم|how|what|when|why|can you)\b", RegexOptions.IgnoreCase);
-        var start = !question && Regex.IsMatch(text, @"\b(?:حول|احول|حوله|تحويل|send|transfer)\b", RegexOptions.IgnoreCase);
         var editAmount = !question && Regex.IsMatch(text, @"^(?:(?:ابي|ابغى|اريد|ممكن|please|i want to)\s+)?(?:عدل|اعدل|غير|اغير|change|edit|update)\s+(?:المبلغ|مبلغ|(?:the\s+)?amount)\b", RegexOptions.IgnoreCase);
         if (editAmount && draft is not null)
         {
@@ -107,10 +121,8 @@ public static class TransferConversation
             Extract(draft, text, false);
             return Next(s);
         }
-        var contact = input.StartsWith("contact:");
         var hasPhone = Regex.IsMatch(text, @"(?<!\d)(?:\+?966[\s-]*5(?:[\s-]*\d){8}|05(?:[\s-]*\d){8})(?!\d)");
-        var namedRecipient = draft is null && s.Name is not null && !s.AwaitingNameChange && !question && ServiceConversation.TryGetName(input, out _);
-        if (start || contact || namedRecipient || hasPhone && !question || draft is not null && !question)
+        if (start || contact || draft is not null)
         {
             // A completed draft is a separate request from a fresh recipient/number/start.
             // Pronoun + amount while still collecting fields continues the current request.
@@ -203,11 +215,18 @@ public static class TransferConversation
         var phone = Regex.Match(text, @"(?<!\d)(?:\+?966[\s-]*5(?:[\s-]*\d){8}|05(?:[\s-]*\d){8})(?!\d)");
         if (phone.Success)
         { var digits = Regex.Replace(phone.Value, @"\D", ""); draft.RecipientPhone = digits.StartsWith("05") ? "966" + digits[1..] : digits; text = text.Remove(phone.Index, phone.Length); changed = true; }
+        if (contact)
+        {
+            // Contact labels are metadata, never amounts or payment instructions.
+            draft.RecipientName = ServiceConversation.TryGetName(text.Trim(), out var label) ? label : null;
+            if (!phone.Success) draft.RecipientPhone = null;
+            return true;
+        }
         var note = Regex.Match(text, @"(?:\b(?:ملاحظة|ملاحظه|note|for)\s*[:：]?\s*)(.+)$", RegexOptions.IgnoreCase);
         if (note.Success) { draft.Note = Regex.Replace(note.Groups[1].Value.Trim(), @"[*_~`\r\n]", " "); text = text[..note.Index]; changed = true; }
         if (SendAmount.TryExtract(text, draft.RequestedField == "amount" || Regex.IsMatch(text, @"\b(?:حول|حوله|احول|send|transfer|المبلغ|amount)\b", RegexOptions.IgnoreCase), out var value, out var remaining) && SendAmount.Valid(value))
         { draft.Amount = value; text = remaining; changed = true; }
-        text = Regex.Replace(text.Trim(), @"^(?:(?:ابي|ابغى|اريد|جرب|نجرب|please|i want to)\s+)*(?:حول|حوله|احول|تحويل|send|transfer)\s*(?:(?:الى|to)\s+|ل)?|^(?:غير|عدل|change|edit)\s+(?:المستفيد|مستفيد|recipient|المبلغ|amount)\s*(?:الى|to)?\s*", "", RegexOptions.IgnoreCase).Trim();
+        text = Regex.Replace(text.Trim(), @"^(?:(?:ابي|ابغى|اريد|جرب|نجرب|please|i want to)\s+)*(?:حول|حوله|احول|تحويل|ارسل|ابعث|send|transfer)\s*(?:(?:الى|to)\s+|ل)?|^(?:غير|عدل|change|edit)\s+(?:المستفيد|مستفيد|recipient|المبلغ|amount)\s*(?:الى|to)?\s*", "", RegexOptions.IgnoreCase).Trim();
         text = Regex.Replace(text, @"^(?:رقم(?: جوال)?|جوال|mobile(?: number)?|phone(?: number)?)\s*[:：]?\s*$", "", RegexOptions.IgnoreCase);
         text = Regex.Replace(text, @"^(?:الى|to)\s+", "", RegexOptions.IgnoreCase).Trim();
         if (mayName && !Regex.IsMatch(text, @"\b(?:قصدي|اقصد|اسمي|الاسم|اعدله|اعدلها|غيره|غيرها|بدل|instead|change|edit|my|name)\b", RegexOptions.IgnoreCase) && ServiceConversation.TryGetName(text, out var name) && !Regex.IsMatch(text, @"^(?:له|لها|him|her|it|money|ريال|SAR)$", RegexOptions.IgnoreCase))
