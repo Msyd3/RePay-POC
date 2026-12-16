@@ -1,12 +1,10 @@
 using Npgsql;
-using Microsoft.AspNetCore.WebUtilities;
 
 namespace RePay.WhatsAppPoc.Services;
 
 public static class PostgresConnectionStrings
 {
-    // Accept the PostgreSQL URI supplied by hosting providers and the native
-    // Npgsql format. Never include the input in errors or logs.
+    // Accept provider PostgreSQL URIs and native Npgsql strings. Never log inputs.
     public static NpgsqlConnectionStringBuilder Parse(string value)
     {
         if (!value.StartsWith("postgres://", StringComparison.OrdinalIgnoreCase)
@@ -31,20 +29,20 @@ public static class PostgresConnectionStrings
                 Database = Uri.UnescapeDataString(uri.AbsolutePath[1..]),
                 SslMode = SslMode.Require
             };
-            foreach (var pair in QueryHelpers.ParseQuery(uri.Query))
+            foreach (var segment in uri.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
             {
-                var key = pair.Key.ToLowerInvariant() switch
+                var pair = segment.Split('=', 2);
+                var name = Decode(pair[0]).ToLowerInvariant();
+                var setting = name switch
                 {
-                    "sslmode" => "SSL Mode",
-                    "ssl_mode" => "SSL Mode",
+                    "sslmode" or "ssl_mode" => "SSL Mode",
                     "channel_binding" => "Channel Binding",
                     "sslrootcert" => "Root Certificate",
                     "connect_timeout" => "Timeout",
                     "application_name" => "Application Name",
                     _ => throw new FormatException()
                 };
-                if (pair.Value.Count != 1) throw new FormatException();
-                result[key] = pair.Value[0];
+                result[setting] = pair.Length == 2 ? Decode(pair[1]) : "";
             }
             return result;
         }
@@ -53,4 +51,7 @@ public static class PostgresConnectionStrings
             throw new InvalidOperationException("Invalid PostgreSQL URI configuration.");
         }
     }
+
+    private static string Decode(string value) =>
+        Uri.UnescapeDataString(value.Replace("+", " ", StringComparison.Ordinal));
 }
