@@ -14,8 +14,8 @@ public static class ReminderConversation
         var english=state.PreferredReplyLanguage=="en"||(state.PreferredReplyLanguage!="ar"&&!Regex.IsMatch(raw,@"[ء-ي]"));
         if(Regex.IsMatch(normalized,@"^(?:الغ (?:كل )?تذكيراتي|الغي (?:كل )?تذكيراتي|cancel all (?:my )?reminders)[.!؟?]?$",RegexOptions.IgnoreCase))
         {
-            var n=await store.CancelRemindersAsync(phone,ct);
-            return english?$"Cancelled {n} pending reminders.":$"تم إلغاء {n} تذكير من التذكيرات المعلقة.";
+            var cancelled=await store.CancelRemindersAsync(phone,ct);
+            return english?$"Cancelled {cancelled} pending reminders.":$"تم إلغاء {cancelled} تذكير من التذكيرات المعلقة.";
         }
         var start=Request.Match(normalized);
         if(!start.Success)return null;
