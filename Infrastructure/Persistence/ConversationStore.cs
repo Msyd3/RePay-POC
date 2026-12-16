@@ -57,13 +57,17 @@ public sealed class ConversationStore(IOptions<RePayOptions> options, IHostEnvir
     private readonly SemaphoreSlim _waitlistLock = new(1, 1);
     public bool HasDurableWebhookInbox => !string.IsNullOrWhiteSpace(options.Value.DatabaseConnectionString);
     private string DirectoryPath => Path.GetFullPath(options.Value.DataDirectory, environment.ContentRootPath);
+    // Poolers can reject search_path at startup. Qualify every table explicitly.
+    private string SchemaPrefix => string.IsNullOrEmpty(options.Value.DatabaseSchema)
+        ? "" : new NpgsqlCommandBuilder().QuoteIdentifier(options.Value.DatabaseSchema) + ".";
+
     private DbConnection CreateConnection()
     {
         if (!string.IsNullOrWhiteSpace(options.Value.DatabaseConnectionString))
         {
             var connection = PostgresConnectionStrings.Parse(options.Value.DatabaseConnectionString);
             if (!string.IsNullOrWhiteSpace(options.Value.DatabaseSchema))
-                connection.SearchPath = options.Value.DatabaseSchema;
+                connection.Remove("Search Path");
             return new NpgsqlConnection(connection.ConnectionString);
         }
         if (!string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("K_SERVICE")))
@@ -79,14 +83,16 @@ public sealed class ConversationStore(IOptions<RePayOptions> options, IHostEnvir
         await using var cmd = db.CreateCommand();
         if (!string.IsNullOrWhiteSpace(options.Value.DatabaseSchema))
         {
-            cmd.CommandText = "SELECT current_schema()";
+            cmd.CommandText = "SELECT schema_name FROM information_schema.schemata WHERE schema_name = @schema";
+            Add(cmd, "@schema", options.Value.DatabaseSchema);
             if (!string.Equals(await cmd.ExecuteScalarAsync() as string, options.Value.DatabaseSchema, StringComparison.Ordinal))
                 throw new InvalidOperationException("Configured chat schema is missing or inaccessible.");
+            cmd.Parameters.Clear();
         }
-        cmd.CommandText = "CREATE TABLE IF NOT EXISTS repay_conversations (phone TEXT PRIMARY KEY, state TEXT NOT NULL)";
+        cmd.CommandText = $"CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_conversations (phone TEXT PRIMARY KEY, state TEXT NOT NULL)";
         await cmd.ExecuteNonQueryAsync();
-        cmd.CommandText = """
-            CREATE TABLE IF NOT EXISTS repay_webhook_inbox (
+        cmd.CommandText = $"""
+            CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_webhook_inbox (
                 id TEXT PRIMARY KEY,
                 payload TEXT,
                 status TEXT NOT NULL,
@@ -98,13 +104,13 @@ public sealed class ConversationStore(IOptions<RePayOptions> options, IHostEnvir
             )
             """;
         await cmd.ExecuteNonQueryAsync();
-        cmd.CommandText = "CREATE INDEX IF NOT EXISTS repay_webhook_inbox_due ON repay_webhook_inbox(status,available_at,created_at)";
+        cmd.CommandText = $"CREATE INDEX IF NOT EXISTS repay_webhook_inbox_due ON {SchemaPrefix}repay_webhook_inbox(status,available_at,created_at)";
         await cmd.ExecuteNonQueryAsync();
-        cmd.CommandText = "CREATE TABLE IF NOT EXISTS repay_transfer_reviews (id TEXT PRIMARY KEY, payload TEXT NOT NULL, expires_at TEXT NOT NULL)";
+        cmd.CommandText = $"CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_transfer_reviews (id TEXT PRIMARY KEY, payload TEXT NOT NULL, expires_at TEXT NOT NULL)";
         await cmd.ExecuteNonQueryAsync();
-        cmd.CommandText = "CREATE INDEX IF NOT EXISTS repay_transfer_reviews_expiry ON repay_transfer_reviews(expires_at)";
+        cmd.CommandText = $"CREATE INDEX IF NOT EXISTS repay_transfer_reviews_expiry ON {SchemaPrefix}repay_transfer_reviews(expires_at)";
         await cmd.ExecuteNonQueryAsync();
-        cmd.CommandText = "CREATE TABLE IF NOT EXISTS repay_transfer_demo_notifications (id TEXT PRIMARY KEY)";
+        cmd.CommandText = $"CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_transfer_demo_notifications (id TEXT PRIMARY KEY)";
         await cmd.ExecuteNonQueryAsync();
         // Preserve legacy names on upgrades when the original file is still available.
         var legacy = Path.Combine(environment.ContentRootPath, "App_Data", "users.json");
@@ -113,7 +119,7 @@ public sealed class ConversationStore(IOptions<RePayOptions> options, IHostEnvir
         foreach (var user in users.RootElement.EnumerateArray())
         {
             cmd.Parameters.Clear();
-            cmd.CommandText = "INSERT INTO repay_conversations(phone,state) VALUES (@phone,@state) ON CONFLICT(phone) DO NOTHING";
+            cmd.CommandText = $"INSERT INTO {SchemaPrefix}repay_conversations(phone,state) VALUES (@phone,@state) ON CONFLICT(phone) DO NOTHING";
             Add(cmd, "phone", user.GetProperty("Phone").GetString()!);
             Add(cmd, "state", JsonSerializer.Serialize(new ConversationState { Name = user.GetProperty("Name").GetString(), Welcomed = true }));
             await cmd.ExecuteNonQueryAsync();
@@ -127,8 +133,8 @@ public sealed class ConversationStore(IOptions<RePayOptions> options, IHostEnvir
         await using var db = CreateConnection();
         await db.OpenAsync(ct);
         await using var cmd = db.CreateCommand();
-        cmd.CommandText = """
-            INSERT INTO repay_webhook_inbox(id,payload,status,attempts,available_at,created_at,lease_until,last_error)
+        cmd.CommandText = $"""
+            INSERT INTO {SchemaPrefix}repay_webhook_inbox(id,payload,status,attempts,available_at,created_at,lease_until,last_error)
             VALUES (@id,@payload,'pending',0,@now,@now,NULL,NULL)
             ON CONFLICT(id) DO NOTHING
             """;
@@ -150,8 +156,8 @@ public sealed class ConversationStore(IOptions<RePayOptions> options, IHostEnvir
             await using var db = CreateConnection();
             await db.OpenAsync(ct);
             await using var select = db.CreateCommand();
-            select.CommandText = """
-                SELECT id,payload,attempts FROM repay_webhook_inbox
+            select.CommandText = $"""
+                SELECT id,payload,attempts FROM {SchemaPrefix}repay_webhook_inbox
                 WHERE payload IS NOT NULL AND (
                     (status='pending' AND available_at <= @now)
                     OR (status='processing' AND lease_until <= @now)
@@ -167,7 +173,7 @@ public sealed class ConversationStore(IOptions<RePayOptions> options, IHostEnvir
             await reader.DisposeAsync();
 
             await using var update = db.CreateCommand();
-            update.CommandText = "UPDATE repay_webhook_inbox SET status='processing',attempts=@attempts,lease_until=@lease WHERE id=@id";
+            update.CommandText = $"UPDATE {SchemaPrefix}repay_webhook_inbox SET status='processing',attempts=@attempts,lease_until=@lease WHERE id=@id";
             Add(update, "attempts", attempts);
             Add(update, "lease", leaseText);
             Add(update, "id", id);
@@ -182,7 +188,7 @@ public sealed class ConversationStore(IOptions<RePayOptions> options, IHostEnvir
         await using var db = CreateConnection();
         await db.OpenAsync(ct);
         await using var cmd = db.CreateCommand();
-        cmd.CommandText = "DELETE FROM repay_webhook_inbox WHERE id=@id";
+        cmd.CommandText = $"DELETE FROM {SchemaPrefix}repay_webhook_inbox WHERE id=@id";
         Add(cmd, "id", id);
         await cmd.ExecuteNonQueryAsync(ct);
     }
@@ -197,8 +203,8 @@ public sealed class ConversationStore(IOptions<RePayOptions> options, IHostEnvir
         await db.OpenAsync(ct);
         await using var cmd = db.CreateCommand();
         cmd.CommandText = isDeadLetter
-            ? "UPDATE repay_webhook_inbox SET status='failed',payload=NULL,lease_until=NULL,last_error=@error WHERE id=@id"
-            : "UPDATE repay_webhook_inbox SET status='pending',available_at=@available,lease_until=NULL,last_error=@error WHERE id=@id";
+            ? $"UPDATE {SchemaPrefix}repay_webhook_inbox SET status='failed',payload=NULL,lease_until=NULL,last_error=@error WHERE id=@id"
+            : $"UPDATE {SchemaPrefix}repay_webhook_inbox SET status='pending',available_at=@available,lease_until=NULL,last_error=@error WHERE id=@id";
         Add(cmd, "id", item.Id);
         Add(cmd, "error", errorType);
         if (!isDeadLetter) Add(cmd, "available", availableAt);
@@ -219,7 +225,7 @@ public sealed class ConversationStore(IOptions<RePayOptions> options, IHostEnvir
             await using var db = CreateConnection();
             await db.OpenAsync(ct);
             await using var select = db.CreateCommand();
-            select.CommandText = "SELECT phone,state FROM repay_conversations";
+            select.CommandText = $"SELECT phone,state FROM {SchemaPrefix}repay_conversations";
             var rows = new List<(string Phone, ConversationState State)>();
             await using (var reader = await select.ExecuteReaderAsync(ct))
                 while (await reader.ReadAsync(ct))
@@ -235,7 +241,7 @@ public sealed class ConversationStore(IOptions<RePayOptions> options, IHostEnvir
             foreach (var row in changed)
             {
                 await using var update = db.CreateCommand();
-                update.CommandText = "UPDATE repay_conversations SET state=@state WHERE phone=@phone";
+                update.CommandText = $"UPDATE {SchemaPrefix}repay_conversations SET state=@state WHERE phone=@phone";
                 Add(update, "phone", row.Phone);
                 Add(update, "state", JsonSerializer.Serialize(row.State));
                 await update.ExecuteNonQueryAsync(ct);
@@ -250,7 +256,7 @@ public sealed class ConversationStore(IOptions<RePayOptions> options, IHostEnvir
         await using var db = CreateConnection();
         await db.OpenAsync(ct);
         await using var cmd = db.CreateCommand();
-        cmd.CommandText = "INSERT INTO repay_transfer_demo_notifications(id) VALUES (@id) ON CONFLICT(id) DO NOTHING";
+        cmd.CommandText = $"INSERT INTO {SchemaPrefix}repay_transfer_demo_notifications(id) VALUES (@id) ON CONFLICT(id) DO NOTHING";
         Add(cmd, "id", id);
         return await cmd.ExecuteNonQueryAsync(ct) == 1;
     }
@@ -260,7 +266,7 @@ public sealed class ConversationStore(IOptions<RePayOptions> options, IHostEnvir
         await using var db = CreateConnection();
         await db.OpenAsync(ct);
         await using var cmd = db.CreateCommand();
-        cmd.CommandText = "DELETE FROM repay_transfer_demo_notifications WHERE id=@id";
+        cmd.CommandText = $"DELETE FROM {SchemaPrefix}repay_transfer_demo_notifications WHERE id=@id";
         Add(cmd, "id", id);
         await cmd.ExecuteNonQueryAsync(ct);
     }
@@ -274,7 +280,7 @@ public sealed class ConversationStore(IOptions<RePayOptions> options, IHostEnvir
             await using var db = CreateConnection();
             await db.OpenAsync(ct);
             await using var cmd = db.CreateCommand();
-            cmd.CommandText = "SELECT state FROM repay_conversations WHERE phone=@phone";
+            cmd.CommandText = $"SELECT state FROM {SchemaPrefix}repay_conversations WHERE phone=@phone";
             Add(cmd, "phone", phone);
             var raw = await cmd.ExecuteScalarAsync(ct) as string;
             var state = raw is null ? new ConversationState() : JsonSerializer.Deserialize<ConversationState>(raw) ?? throw new InvalidDataException("Invalid conversation state");
@@ -291,7 +297,7 @@ public sealed class ConversationStore(IOptions<RePayOptions> options, IHostEnvir
         await using var db = CreateConnection();
         await db.OpenAsync(ct);
         await using var cmd = db.CreateCommand();
-        cmd.CommandText = "SELECT state FROM repay_conversations WHERE phone=@phone";
+        cmd.CommandText = $"SELECT state FROM {SchemaPrefix}repay_conversations WHERE phone=@phone";
         Add(cmd, "phone", phone);
         var raw = await cmd.ExecuteScalarAsync(ct) as string;
         if (raw is null) return null;
@@ -304,7 +310,7 @@ public sealed class ConversationStore(IOptions<RePayOptions> options, IHostEnvir
         await using var db = CreateConnection();
         await db.OpenAsync(ct);
         await using var cmd = db.CreateCommand();
-        cmd.CommandText = "INSERT INTO repay_conversations(phone,state) VALUES (@phone,@state) ON CONFLICT(phone) DO UPDATE SET state=excluded.state";
+        cmd.CommandText = $"INSERT INTO {SchemaPrefix}repay_conversations(phone,state) VALUES (@phone,@state) ON CONFLICT(phone) DO UPDATE SET state=excluded.state";
         Add(cmd, "phone", phone);
         Add(cmd, "state", JsonSerializer.Serialize(state));
         await cmd.ExecuteNonQueryAsync(ct);
@@ -316,11 +322,11 @@ public sealed class ConversationStore(IOptions<RePayOptions> options, IHostEnvir
         await using var db = CreateConnection();
         await db.OpenAsync(ct);
         await using var cmd = db.CreateCommand();
-        cmd.CommandText = "DELETE FROM repay_transfer_reviews WHERE expires_at <= @now";
+        cmd.CommandText = $"DELETE FROM {SchemaPrefix}repay_transfer_reviews WHERE expires_at <= @now";
         Add(cmd, "now", DateTimeOffset.UtcNow.ToString("O"));
         await cmd.ExecuteNonQueryAsync(ct);
         cmd.Parameters.Clear();
-        cmd.CommandText = "INSERT INTO repay_transfer_reviews(id,payload,expires_at) VALUES (@id,@payload,@expires) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,expires_at=excluded.expires_at";
+        cmd.CommandText = $"INSERT INTO {SchemaPrefix}repay_transfer_reviews(id,payload,expires_at) VALUES (@id,@payload,@expires) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,expires_at=excluded.expires_at";
         Add(cmd, "id", review.Id);
         Add(cmd, "payload", JsonSerializer.Serialize(review));
         Add(cmd, "expires", expiresText);
@@ -335,7 +341,7 @@ public sealed class ConversationStore(IOptions<RePayOptions> options, IHostEnvir
         await using var cmd = db.CreateCommand();
         // Compare parsed timestamps rather than database text values. This is
         // consistent across SQLite and PostgreSQL and ensures old links expire.
-        cmd.CommandText = "SELECT payload,expires_at FROM repay_transfer_reviews WHERE id=@id";
+        cmd.CommandText = $"SELECT payload,expires_at FROM {SchemaPrefix}repay_transfer_reviews WHERE id=@id";
         Add(cmd, "id", id);
         await using var reader = await cmd.ExecuteReaderAsync(ct);
         if (!await reader.ReadAsync(ct)) return null;
@@ -355,7 +361,7 @@ public sealed class ConversationStore(IOptions<RePayOptions> options, IHostEnvir
         await using var db = CreateConnection();
         await db.OpenAsync(ct);
         await using var cmd = db.CreateCommand();
-        cmd.CommandText = "SELECT phone,state FROM repay_conversations";
+        cmd.CommandText = $"SELECT phone,state FROM {SchemaPrefix}repay_conversations";
         await using var rows = await cmd.ExecuteReaderAsync(ct);
         var userList = new List<object>();
         long users = 0, conversations = 0, transfers = 0, repeats = 0, recordedAmounts = 0;
