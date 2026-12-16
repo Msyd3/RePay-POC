@@ -21,7 +21,7 @@ public sealed class ServiceTaskConversation(StudioAgentClient core)
         var en=state.PreferredReplyLanguage=="en"||(!Regex.IsMatch(input,@"[ء-ي]")&&state.Language=="en");
         if(n>task.Options.Count){reply=en?"That option isn't available. Pick one of the displayed options.":"هذا الخيار غير موجود، اختر من الخيارات المعروضة.";return true;}
         var chosen=task.Options[n-1];
-        reply=en?$"{chosen.Title}\n{chosen.Url}\nContinue directly with the provider. Check the current price and terms. No booking, order, or payment has been made.":$"{chosen.Title}\n{chosen.Url}\nهنا تقدر تراجع السعر وتكمل من المتجر أو جهة الحجز. ما تم أي دفع أو حجز.";
+        reply=en?$"{chosen.Title}\n{chosen.Url}\nContinue directly with the provider. Check the current price and terms. No booking, order, or payment has been made.":$"{chosen.Title}\n{chosen.Url}\nتابع من رابط الجهة وراجع السعر والشروط الحالية. ما تم حجز أو طلب أو دفع.";
         return true;
     }
     public async Task<string?> TryReplyAsync(ConversationState state,string input,CancellationToken ct)
