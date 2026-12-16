@@ -1,0 +1,18 @@
+# Shared RePay agent capabilities and release gates
+
+The RePay core owns conversation policy, model orchestration and grounded read-only research. WhatsApp is a channel adapter; a mobile application must resolve the same authenticated RePay customer identity and may later use its own notification adapter. Never resolve a customer from a phone number typed into an unauthenticated conversation.
+
+## Shipped implementation
+
+- Search: return direct answers supported by retrieved public pages/snippets and code-selected source URLs. Ask for an ambiguous match or location. Do not report an unverified time.
+- WhatsApp reminders: registered user issues an explicit request with a relative time (1 minute–23 hours) and short non-sensitive text. PostgreSQL or development SQLite persists the request with a deterministic inbound-message id. A hosted worker claims one due item atomically; the provider acknowledgement and authenticated delivery receipt are distinct. Unknown delivery is not automatically retried. Reminder text is cleared after dispatch, cancellation, expiry or an abandoned claim; terminal metadata is retained for up to seven days. Explicit cancellation applies only to the requesting authenticated customer.
+- A long-window WhatsApp reminder requires an approved notification template and consent before enabling it. A template/provider response does not prove delivery. The live two-minute delivery can be validated by issuing a reminder from the customer's WhatsApp and observing it arrive or checking its delivery receipt.
+
+## Next release gates — not enabled yet
+
+1. Choose one booking provider. Implement read-only availability, option ID, verified price/currency, conditions and expiry. Display those before action.
+2. Store approval server-side for the same authenticated customer and exact option/price/currency/provider/terms. Reject confirmation when absent, expired, already consumed or materially changed. Use provider idempotency and reconciliation to avoid duplicate bookings.
+3. Merchant-hosted secure checkout first; RePay prepares the URL only. Do not store card PAN, CVV or bank verification codes, and never accept them in chat. No payment on the user's behalf until a supported delegated-payment provider exists. Bind authorization to the exact merchant, amount, currency and transaction, preserve provider idempotency, and reconcile ambiguous outcomes. Test denial, expiry, mismatch, and replay before activating.
+4. MCP client only to explicitly configured, authenticated servers with scoped tool allowlists; MCP server only with explicitly approved functions, separate identity/access controls and read-only tools initially. Do not expose general customer lookup or payment tools. Validate discovery/tool inputs and results as untrusted data. Use the official MCP specification for implementation and conformance tests.
+
+The instructions are safeguards, not proof that external integrations work. Verified provider operations are the only source of success confirmations.
