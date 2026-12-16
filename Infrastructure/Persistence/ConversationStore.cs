@@ -14,6 +14,9 @@ public sealed record WebhookInboxItem(string Id, string Payload, int Attempts);
 public sealed class ConversationState
 {
     public string? Name { get; set; }
+    public bool ProfileNameRequested { get; set; }
+    public bool PendingRegistrationReply { get; set; }
+    public DateTimeOffset? RegisteredAt { get; set; }
     public List<SharedContact> Contacts { get; set; } = [];
     public string Language { get; set; } = "ar";
     public TransferDraft? Transfer { get; set; }
@@ -378,7 +381,7 @@ public sealed class ConversationStore(IOptions<RePayOptions> options, IHostEnvir
             var repeat = s.RecordedTransferAmounts;
             userList.Add(new { waitlistNumber = waitlistNumbers[phone], phoneAvatarKey = Convert.ToHexString(
                 HMACSHA256.HashData(Encoding.UTF8.GetBytes(options.Value.AnalyticsPassword ?? ""),
-                    Encoding.UTF8.GetBytes("repay-avatar-phone:" + phone))).ToLowerInvariant(), name = s.Name ?? "لم يحدد الاسم", mobile = ConversationLifecycle.MaskPhone(phone), operations = s.RecordedTransferAmounts, averageOperations = s.ConversationCount == 0 ? 0 : (decimal)s.RecordedTransferAmounts / s.ConversationCount, conversations = s.ConversationCount, registeredAt = s.FirstMessageAt });
+                    Encoding.UTF8.GetBytes("repay-avatar-phone:" + phone))).ToLowerInvariant(), name = s.Name ?? "لم يحدد الاسم", mobile = ConversationLifecycle.MaskPhone(phone), operations = s.RecordedTransferAmounts, averageOperations = s.ConversationCount == 0 ? 0 : (decimal)s.RecordedTransferAmounts / s.ConversationCount, conversations = s.ConversationCount, registeredAt = s.RegisteredAt ?? (string.IsNullOrWhiteSpace(s.Name) ? null : s.FirstMessageAt) });
             users++;
             conversations += s.ConversationCount;
             transfers += s.RecordedTransferAmounts;

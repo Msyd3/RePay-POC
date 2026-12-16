@@ -32,7 +32,7 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
                 state.AwaitingNameChange = false;
             string reply;
             var retry = state.PendingMessageId == message.Id && state.PendingReply is not null;
-            if (!retry) { ConversationLifecycle.Expire(state, DateTimeOffset.UtcNow); state.PendingFollowUp = null; state.PendingReplyIndex = 0; }
+            if (!retry) { ConversationLifecycle.Expire(state, DateTimeOffset.UtcNow); state.PendingFollowUp = null; state.PendingReplyIndex = 0; state.PendingRegistrationReply = false; }
             if (retry)
                 reply = state.PendingReply!;
             else if (ConversationMemory.IsForgetRequest(message.Text))
@@ -42,6 +42,16 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
             }
             else if (ConversationMemory.IsSensitive(message.Text))
                 reply = Regex.IsMatch(message.Text, @"[ء-ي]") ? "لا تشارك معلوماتك الحساسة أو رمز التحقق في المحادثة. أدخلها مباشرة في الصفحة الآمنة المخصصة لها" : "Please never share sensitive information or verification codes in chat. Use the dedicated secure page";
+            else if (RegistrationConversation.TryReply(state, message.Text, receivedAt, out var profileReply))
+            {
+                state.PendingRegistrationReply = true;
+                reply = profileReply;
+            }
+            else if (RegistrationConversation.TryProfileLookup(state, message.Phone, message.Text, out var profileLookup))
+            {
+                state.PendingRegistrationReply = true; // Keep account lookups out of model memory.
+                reply = profileLookup;
+            }
             else if (IsWaitlistQuestion(message.Text))
             {
                 var waitlistNumber = await store.EnsureWaitlistNumberAsync(message.Phone, ct);
@@ -103,13 +113,14 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
             state.PendingReviewButton = null;
             // Keep ordinary chat context only; never put sensitive values or transfer
             // review links in the general assistant's durable memory.
-            if (state.Transfer is null && !message.Text.StartsWith("contact:") && !NameConversation.IsRequest(message.Text) && !ConversationMemory.IsForgetRequest(message.Text) && !ConversationMemory.IsSensitive(message.Text))
+            if (!state.PendingRegistrationReply && state.Transfer is null && !message.Text.StartsWith("contact:") && !NameConversation.IsRequest(message.Text) && !ConversationMemory.IsForgetRequest(message.Text) && !ConversationMemory.IsSensitive(message.Text))
             {
                 state.Turns.Add(new ChatTurn("user", ConversationMemory.Redact(message.Text)));
                 state.Turns.Add(new ChatTurn("assistant", ConversationMemory.Redact(reply)));
             }
             state.PendingFollowUp = null;
             state.PendingReplyIndex = 0;
+            state.PendingRegistrationReply = false;
             ConversationMemory.Sanitize(state);
             state.ProcessedMessages.Add(message.Id);
             state.ProcessedMessages = state.ProcessedMessages.TakeLast(100).ToList();

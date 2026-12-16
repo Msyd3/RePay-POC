@@ -7,6 +7,51 @@ using Microsoft.Extensions.Logging.Abstractions;
 using RePay.WhatsAppPoc.Services;
 
 void Check(bool ok, string label) { if (!ok) throw new Exception(label); Console.WriteLine("PASS " + label); }
+// Exercise registration through real orchestrator/store code, with only Meta
+// delivery and the model mocked. Use a disposable database and synthetic users.
+var registrationDir = Path.Combine(Path.GetTempPath(), "repay-registration-checks-" + Guid.NewGuid());
+var registrationOptions = Options.Create(new RePayOptions { DataDirectory = registrationDir, MetaAccessToken = "fake", MetaPhoneNumberId = "test", AnalyticsPassword = "test-only" });
+var registrationEnv = new TestEnvironment { ContentRootPath = registrationDir };
+var registrationStore = new ConversationStore(registrationOptions, registrationEnv);
+await registrationStore.InitializeAsync();
+var registrationTransport = new RecordingHandler();
+var registrationRouter = new AgentRouter([new TestProvider()], NullLogger<AgentRouter>.Instance);
+var registrationApp = new WhatsAppOrchestrator(new MetaWhatsAppClient(new HttpClient(registrationTransport), registrationOptions), registrationRouter, registrationStore, registrationStore);
+const string registrationPhone = "966500000055";
+string RegistrationPayload(string id,string text,string phone=registrationPhone) => JsonSerializer.Serialize(new { entry = new[] { new { changes = new[] { new { value = new { metadata = new { phone_number_id = "test" }, messages = new[] { new { id, from = phone, timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(), text = new { body = text } } } } } } } } });
+async Task<string> RegistrationMessage(string id, string text, string phone=registrationPhone) {
+    await registrationApp.HandleAsync(RegistrationPayload(id,text,phone), default);
+    using var output = JsonDocument.Parse(registrationTransport.Bodies.Last());
+    return output.RootElement.GetProperty("text").GetProperty("body").GetString()!;
+}
+Check((await RegistrationMessage("r1","السلام عليكم")).Contains("اسمك الثنائي"),"New WhatsApp number gets registration prompt before assistant");
+Check((await RegistrationMessage("r2","ابي اشتري جوال")).Contains("اسمك الثنائي"),"Other requests cannot bypass registration");
+Check((await RegistrationMessage("r3","محمد")).Contains("اسمك الثنائي"),"First name alone is insufficient");
+Check((await RegistrationMessage("r4","Good morning")).Contains("first and last name"),"English greeting is not misclassified as a name");
+await using (var pending = await registrationStore.OpenSessionAsync(registrationPhone, default)) {
+    Check(pending.State.Name is null && pending.State.ProfileNameRequested && pending.State.Turns.Count == 0,"Incomplete registration is not model conversation history");
+    pending.State.LastMessageAt = DateTimeOffset.UtcNow.AddHours(-1);
+    await pending.SaveAsync(default);
+}
+Check((await RegistrationMessage("r5","محمد السالم")).Contains("حفظت اسمك"),"Registration accepts two-part name after a pause");
+Check((await registrationStore.FindByMobileAsync(registrationPhone, default))?.DisplayName == "محمد السالم","Name persisted under authenticated phone in existing user directory");
+await using (var savedRegistration = await new ConversationStore(registrationOptions, registrationEnv).OpenSessionAsync(registrationPhone, default)) {
+    Check(savedRegistration.State.Name == "محمد السالم" && savedRegistration.State.RegisteredAt is not null && !savedRegistration.State.ProfileNameRequested && savedRegistration.State.Turns.Count==0,"Completed registration persists without leaking name into chat memory");
+}
+Check((await RegistrationMessage("r6","وش اسمي؟")).Contains("محمد السالم"),"Conversation reads name from the same account record");
+Check((await RegistrationMessage("r7","وش رقم جوالي؟")).Contains("XXXX"),"Conversation returns masked registered phone");
+Check((await RegistrationMessage("r8","What is the capital of Japan?"))=="Question answered","Registered user can chat freely without another prompt");
+Check((await RegistrationMessage("r9","Hello","966500000056")).Contains("first and last name"),"English onboarding follows user language");
+Check((await RegistrationMessage("r10","My name is John Smith","966500000056")).Contains("John"),"English name saved");
+await using (var legacyProfile=await registrationStore.OpenSessionAsync("966500000057",default)) {
+    legacyProfile.State.Name="خالد السالم"; await legacyProfile.SaveAsync(default);
+}
+Check((await RegistrationMessage("r11","Hello","966500000057"))=="Question answered","Preexisting named users bypass registration");
+using (var analytics=JsonDocument.Parse(JsonSerializer.Serialize(await registrationStore.AnalyticsAsync(default)))) {
+    var registeredRows=analytics.RootElement.GetProperty("userList").EnumerateArray().Where(x=>x.GetProperty("name").GetString()=="محمد السالم").ToArray();
+    Check(registeredRows.Length==1 && registeredRows[0].GetProperty("mobile").GetString()==ConversationLifecycle.MaskPhone(registrationPhone) && registeredRows[0].GetProperty("registeredAt").ValueKind==JsonValueKind.String,"OS analytics exposes one registered row with name and masked phone");
+}
+
 // General chat survives the operational transfer idle timeout. Preferences are
 // closed values, while private details never enter this memory.
 var memory = new ConversationState { LastMessageAt=DateTimeOffset.UtcNow.AddHours(-2), Transfer=new TransferDraft { Amount=20 }, Turns=[new("user","أبي أزور الرياض"),new("assistant","وش تفضل؟")] };
