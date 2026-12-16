@@ -56,7 +56,7 @@ public static class TransferConversation
             !Regex.IsMatch(input, @"[?؟]") && ServiceConversation.TryGetName(input, out _);
         var followUp = draft is not null && (cancel ||
             (numericReply && draft.RequestedField == "amount") ||
-            (draft.RequestedField is "recipientPhone" or "recipientName" && Regex.IsMatch(text, @"^(?:\+?966|05)[\d -]+$")) ||
+            (draft.RequestedField is "recipientPhone" or "recipientName" or "sender" && Regex.IsMatch(text, @"^(?:\+?966|05)[\d -]+$")) ||
             Regex.IsMatch(text, @"^(?:كمل|نكمل|continue|resume|تاكيد|اكد|confirm)$|^(?:عدل|غير|edit|change)\s+(?:المبلغ|المستفيد|amount|recipient)\b|^(?:المبلغ|amount)\s+\d", RegexOptions.IgnoreCase));
         if (!contact && !start && !profile && !nameAnswer && !followUp && !(s.AwaitingNameChange && cancel))
         {

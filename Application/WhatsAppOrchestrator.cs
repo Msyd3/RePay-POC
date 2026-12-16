@@ -117,13 +117,13 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
         }
     }
 
-    private static bool IsWaitlistQuestion(string text)
+    public static bool IsWaitlistQuestion(string text)
     {
         var normalized = text.Trim()
             .Replace('أ', 'ا').Replace('إ', 'ا').Replace('آ', 'ا').Replace('ى', 'ي')
             .Replace("ـ", string.Empty);
-        return Regex.IsMatch(normalized, @"(?:انتظار|قائمه\s*الانتظار|دوري|ترتيبي|ترتيب(?:ي)?|مركزي|مكان(?:ي)?|رقم(?:ي)?|queue|waitlist)", RegexOptions.IgnoreCase)
-            && Regex.IsMatch(normalized, @"(?:كم|وش|ايش|اي|وين|ما\s*(?:هو|هي)|رقم|ترتيب|دور|مكان|مركز|what|where|which|my)", RegexOptions.IgnoreCase);
+        return Regex.IsMatch(normalized, @"(?:قائم[هة]\s*الانتظار|\bwaitlist\b|\bqueue\b)", RegexOptions.IgnoreCase)
+            || Regex.IsMatch(normalized, @"^(?:(?:كم|وش|ايش|وين|ما هو|what is|where is|what's)\s+)?(?:رقمي|دوري|ترتيبي|مركزي|my (?:rank|position|number))(?:\s+(?:الحين|الان|اليوم|now|today))?[؟?!.]?\s*$", RegexOptions.IgnoreCase);
     }
 
     private static string ToArabicDigits(long number) =>
