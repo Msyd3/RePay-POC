@@ -67,10 +67,11 @@ public static class TransferConversation
             try { return await agent.ReplyAsync(ContextConversation.Context(s, input), ct); }
             catch (Exception) when (!ct.IsCancellationRequested) { return Say(s, "تعذّر الرد الآن، جرّب مرة ثانية", "I couldn't reply right now. Please try again"); }
         }
+        var sameRecipient = start && draft is not null && draft.RequestedField != "review" && Regex.IsMatch(text, @"^(?:حوله|حولها|send (?:him|her|them))\s+\d", RegexOptions.IgnoreCase);
         if (contact || start)
         {
             s.AwaitingNameChange = false;
-            if (start || draft is null || (draft.RequestedField != "recipientPhone" && draft.RequestedField != "recipientName"))
+            if ((start && !sameRecipient) || (contact && (draft is null || (draft.RequestedField != "recipientPhone" && draft.RequestedField != "recipientName"))))
                 draft = s.Transfer = null;
         }
         if (profile && !contact)
