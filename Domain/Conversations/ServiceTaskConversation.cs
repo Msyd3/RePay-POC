@@ -4,6 +4,8 @@ namespace RePay.WhatsAppPoc.Services;
 public sealed record ServiceTaskState(string Kind,string Request,List<SourceOption> Options,DateTimeOffset ExpiresAt);
 public sealed class ServiceTaskConversation(StudioAgentClient core)
 {
+    public IReadOnlyList<SourceOption> LastSources {get;private set;}=[];
+    public void ResetSources()=>LastSources=[];
     private static bool Intent(string input)=>Regex.IsMatch(NameConversation.Normalize(input).Trim(),
         @"^(?:(?:ابي|ابغي|ابغى|اريد|ودي|ممكن|لو سمحت)\s+)?(?:احجز|احجزي|حجز لي|اطلب لي|اطلب|اشتري لي|اشتري|اشتر لي|book|reserve|order|buy me)(?:\s|$)",RegexOptions.IgnoreCase);
     public static bool TrySelection(ConversationState state,string input,DateTimeOffset now,out string reply)
@@ -23,6 +25,7 @@ public sealed class ServiceTaskConversation(StudioAgentClient core)
     }
     public async Task<string?> TryReplyAsync(ConversationState state,string input,CancellationToken ct)
     {
+        ResetSources();
         var now=DateTimeOffset.UtcNow;
         if(TrySelection(state,input,now,out var selection))return selection;
         if(state.ServiceTask is { ExpiresAt:var expiry } && expiry<=now)state.ServiceTask=null;
@@ -42,6 +45,7 @@ public sealed class ServiceTaskConversation(StudioAgentClient core)
         {
             var result=await core.ReplyDetailedAsync(ContextConversation.Context(state,input),ct);
             var options=StudioAgentClient.SafeSources(result.Results);
+            LastSources=options;
             var request=state.ServiceTask?.Options.Count==0?state.ServiceTask.Request:ConversationMemory.Redact(input);
             var status=result.Service;
             if(status is not null && status.Kind is ("booking" or "order"))

@@ -1,6 +1,7 @@
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Microsoft.Extensions.Options;
 
 namespace RePay.WhatsAppPoc.Services;
@@ -31,9 +32,18 @@ public sealed class StudioAgentClient(HttpClient http, IOptions<RePayOptions> op
         if (result is null || string.IsNullOrWhiteSpace(result.Reply)) throw new InvalidOperationException("RePay core returned an empty reply.");
         return result with { Results=SafeSources(result.Results) };
     }
+    public static bool SafeImageUrl(string? value)
+    {
+        if(string.IsNullOrWhiteSpace(value)||value.Length>1800||!Uri.TryCreate(value,UriKind.Absolute,out var u)
+            ||u.Scheme!="https"||!u.IsDefaultPort||u.UserInfo.Length>0||u.HostNameType!=UriHostNameType.Dns
+            ||!u.Host.Contains('.')||Regex.IsMatch(u.Host,@"(?:^|\.)(?:localhost|local|internal|test|invalid|onion|arpa|repay\.sa|tarout\.app|tarout\.sa)$",RegexOptions.IgnoreCase)
+            ||Regex.IsMatch(u.AbsolutePath,@"(?:^|[/_.-])(?:favicon|logo|placeholder|sprite|avatar|pixel|tracking|spacer|icon)(?:[/_.-]|$)|\.(?:svg|gif|webp|ico|pdf)$",RegexOptions.IgnoreCase)
+            ||Regex.IsMatch(u.Query,@"[?&][^=&]*(?:token|auth|session|signature|secret|password|credential|api.?key)[^=&]*=|[?&](?:sig|key|code|otp)=",RegexOptions.IgnoreCase))return false;
+        return true;
+    }
     public static List<SourceOption> SafeSources(IEnumerable<SourceOption>? sources) => (sources??[])
         .Where(o=>!string.IsNullOrWhiteSpace(o.Title)&&!ConversationMemory.IsSensitive(o.Title)&&Uri.TryCreate(o.Url,UriKind.Absolute,out var u)&&u.Scheme=="https"&&u.UserInfo.Length==0&&u.IsDefaultPort)
-        .Take(3).Select(o=>o with {Title=ConversationMemory.Redact(o.Title)}).ToList();
+        .Take(3).Select(o=>o with {Title=ConversationMemory.Redact(o.Title),Image=SafeImageUrl(o.Image)?o.Image:null}).ToList();
     public static string Format(AgentChannelReply result)
     {
         var list=string.Join("\n\n",SafeSources(result.Results).Select((item,index)=>$"{index+1}. {item.Title}\n{item.Url}"));

@@ -34,7 +34,7 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
                 state.AwaitingNameChange = false;
             string reply;
             var retry = state.PendingMessageId == message.Id && state.PendingReply is not null;
-            if (!retry) { ConversationLifecycle.Expire(state, DateTimeOffset.UtcNow); state.PendingFollowUp = null; state.PendingReplyIndex = 0; state.PendingRegistrationReply = false; state.PendingVoiceReply=false; }
+            if (!retry) { ConversationLifecycle.Expire(state, DateTimeOffset.UtcNow); state.PendingFollowUp = null; state.PendingReplyIndex = 0; state.PendingRegistrationReply = false; state.PendingVoiceReply=false; state.PendingImages=[]; agent.ResetSources(); services?.ResetSources(); }
             string? mediaReply=null;
             if (!retry && message.Kind is ("audio" or "image"))
             {
@@ -69,6 +69,7 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
                             state.Transfer=null;state.PendingReviewButton=null;state.ServiceTask=null;
                             var description=ConversationMemory.Redact(interpreted.Description??"");
                             var options=StudioAgentClient.SafeSources(interpreted.Results);
+                            state.PendingImages=PhotoOptions(options);
                             message.Text=string.IsNullOrWhiteSpace(description)?"[image]":"Image / صورة: "+description;
                             state.PendingRegistrationReply=string.IsNullOrWhiteSpace(description);
                             mediaReply=StudioAgentClient.Format(new AgentChannelReply(interpreted.Reply??"ما قدرت أفهم الصورة، جرّب صورة أوضح.",options,null));
@@ -128,6 +129,8 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
                 if(message.Text.StartsWith("contact:")||TransferConversation.IsTransferRequest(message.Text))state.ServiceTask=null;
                 var service=state.Transfer is null&&services is not null&&!TransferConversation.IsTransferRequest(message.Text)&&!NameConversation.IsRequest(message.Text)&&!message.Text.StartsWith("contact:")?await services.TryReplyAsync(state,message.Text,ct):null;
                 reply=service??await TransferConversation.ReplyAsync(state,message.Text,agent,ct);
+                if(state.Transfer is null&&!state.PendingRegistrationReply)
+                    state.PendingImages=PhotoOptions(service is not null?services!.LastSources:agent.LastSources);
                 if(media is not null&&state.Transfer is null&&!state.PendingRegistrationReply&&IsVoiceRequest(message.Text))state.PendingVoiceReply=true;
             }
             reply = ConversationLifecycle.Format(reply);
@@ -172,6 +175,20 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
                 state.PendingReplyIndex = 2;
                 await session.SaveAsync(ct);
             }
+            if(state.PendingImages is {Count:>0})
+            {
+                while(state.PendingImages.Count>0)
+                {
+                    var option=state.PendingImages[0];
+                    state.PendingImages.RemoveAt(0);
+                    await session.SaveAsync(ct);
+                    if(state.Transfer is not null||!StudioAgentClient.SafeImageUrl(option.Image))continue;
+                    var caption=option.Title+"\n"+option.Url;
+                    if(caption.Length>1024)continue;
+                    try { await whatsapp.SendImageAsync(message.Phone,option.Image!,caption,ct); }
+                    catch when(!ct.IsCancellationRequested) { /* Original written source and link were already sent. */ }
+                }
+            }
             if(state.PendingVoiceReply)
             {
                 // Text is already delivered; at-most-once best-effort audio.
@@ -198,6 +215,7 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
                 state.Turns.Add(new ChatTurn("assistant", ConversationMemory.Redact(reply)));
             }
             state.PendingFollowUp = null;
+            state.PendingImages=[];
             state.PendingReplyIndex = 0;
             state.PendingRegistrationReply = false;
             ConversationMemory.Sanitize(state);
@@ -216,6 +234,8 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
             || Regex.IsMatch(normalized, @"^(?:(?:كم|وش|ايش|وين|ما هو|what is|where is|what's)\s+)?(?:رقمي|دوري|ترتيبي|مركزي|my (?:rank|position|number))(?:\s+(?:الحين|الان|اليوم|now|today))?[؟?!.]?\s*$", RegexOptions.IgnoreCase);
     }
 
+    private static List<SourceOption> PhotoOptions(IEnumerable<SourceOption>? source)=>StudioAgentClient.SafeSources(source)
+        .Where(o=>o.Image is not null).DistinctBy(o=>o.Image).Take(3).ToList();
     private static bool IsStandaloneVoiceRequest(string text)=>text.Length<=45&&Regex.IsMatch(text.Trim(),@"^(?:ممكن\s+)?(?:(?:رد|جاوب|ارسل|أرسل)\s*(?:علي|لي)?\s*(?:بالصوت|صوتي|صوت)|voice reply|reply in voice|send a voice note)[؟?!.]?$",RegexOptions.IgnoreCase);
     private static bool IsVoiceRequest(string text)=>Regex.IsMatch(text,@"(?:رد|جاوب|ارسل|أرسل)\s*(?:علي|لي)?\s*(?:بالصوت|صوتي|صوت)|(?:voice reply|reply (?:in|with) (?:a )?voice|send (?:a )?voice (?:note|reply))",RegexOptions.IgnoreCase);
     private static string ToArabicDigits(long number) =>

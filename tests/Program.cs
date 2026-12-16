@@ -59,8 +59,28 @@ string MediaPayload(string id,string kind,string mime,string phone=registrationP
     var message=new Dictionary<string,object> { ["id"]=id,["from"]=phone,["timestamp"]=DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(),["type"]=kind,[kind]=new {id="123",mime_type=mime} };
     return JsonSerializer.Serialize(new { entry=new[]{new { changes=new[]{new { value=new { metadata=new { phone_number_id="test" }, messages=new[]{message} } } } } } });
 }
+var photoStart=registrationTransport.Bodies.Count;
 await mediaApp.HandleAsync(MediaPayload("media-image","image","image/png"),default);
-Check(registrationTransport.Bodies.Last().Contains("shop.example"),"Signed-channel image produces a reply with a real source option");
+Check(registrationTransport.Bodies.Count==photoStart+2 && registrationTransport.Bodies[photoStart].Contains("shop.example"),"Signed-channel image produces a reply with a real source option");
+using(var photo=JsonDocument.Parse(registrationTransport.Bodies.Last()))
+{
+    var image=photo.RootElement.GetProperty("image");
+    Check(photo.RootElement.GetProperty("type").GetString()=="image"&&image.GetProperty("link").GetString()=="https://cdn.example.com/shoe.jpg"&&image.GetProperty("caption").GetString()!.Contains("https://shop.example/shoe"),"Source image follows written reply with exact merchant link");
+}
+await mediaApp.HandleAsync(MediaPayload("media-image","image","image/png"),default);
+Check(registrationTransport.Bodies.Count==photoStart+2,"Replayed image webhook does not duplicate replies");
+var sourceRouter=new AgentRouter([new StudioAgentClient(new HttpClient(new ImageSearchTestHandler()),mediaOptions)],NullLogger<AgentRouter>.Instance);
+var sourceApp=new WhatsAppOrchestrator(new MetaWhatsAppClient(new HttpClient(registrationTransport),registrationOptions),sourceRouter,registrationStore,registrationStore);
+var sourceStart=registrationTransport.Bodies.Count;
+await sourceApp.HandleAsync(RegistrationPayload("photo-search-1","Find a blue mug"),default);
+Check(registrationTransport.Bodies.Count==sourceStart+2&&registrationTransport.Bodies[sourceStart].Contains("shop.example.com/mug")&&registrationTransport.Bodies.Last().Contains("cdn.example.com/mug.jpg"),"Normal text search delivers source links and exact valid photo; rejects private image");
+registrationTransport.FailImage=true;
+sourceStart=registrationTransport.Bodies.Count;
+await sourceApp.HandleAsync(RegistrationPayload("photo-search-2","Find another blue mug"),default);
+Check(registrationTransport.Bodies.Count==sourceStart+2&&registrationTransport.Bodies[sourceStart].Contains("shop.example.com/mug"),"Image failure preserves delivered written source and link");
+await sourceApp.HandleAsync(RegistrationPayload("photo-search-2","Find another blue mug"),default);
+Check(registrationTransport.Bodies.Count==sourceStart+2,"Image failure does not duplicate the text on replay");
+registrationTransport.FailImage=false;
 mediaHttp.LastMime="audio/ogg";
 await mediaApp.HandleAsync(MediaPayload("media-audio","audio","audio/ogg"),default);
 using(var voiceText=JsonDocument.Parse(registrationTransport.Bodies.Last()))Check(voiceText.RootElement.GetProperty("text").GetProperty("body").GetString()=="Question answered","Transcribed audio follows the ordinary conversation path");
@@ -405,14 +425,14 @@ sealed class TestProvider : IAgentProvider
 }
 sealed class RecordingHandler : HttpMessageHandler
 {
- public List<string> Bodies = []; public bool FailNext;
+ public List<string> Bodies = []; public bool FailNext; public bool FailImage;
  protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
  {
    var declaredLength = request.Content!.Headers.ContentLength;
    var body = await request.Content.ReadAsStringAsync(ct);
    if (declaredLength is null || declaredLength != System.Text.Encoding.UTF8.GetByteCount(body))
        throw new Exception("Meta payload must have a known UTF-8 Content-Length before sending");
-   Bodies.Add(body); if (FailNext) { FailNext = false; return new(HttpStatusCode.ServiceUnavailable); } return new(HttpStatusCode.OK) { Content = new StringContent("{\"messages\":[{\"id\":\"wamid.synthetic\"}]}") }; }
+   Bodies.Add(body); if (FailImage && body.Contains("\"type\":\"image\"")) return new(HttpStatusCode.ServiceUnavailable); if (FailNext) { FailNext = false; return new(HttpStatusCode.ServiceUnavailable); } return new(HttpStatusCode.OK) { Content = new StringContent("{\"messages\":[{\"id\":\"wamid.synthetic\"}]}") }; }
 }
 sealed class TestEnvironment : IHostEnvironment
 {
@@ -443,7 +463,7 @@ sealed class MediaTestHandler : HttpMessageHandler
         {
             using var json=JsonDocument.Parse(await request.Content!.ReadAsStringAsync(ct));
             return json.RootElement.GetProperty("kind").GetString()=="image"
-                ? Json(new { kind="image",description="حذاء أبيض",reply="حذاء رياضي",results=new[]{new {title="حذاء",url="https://shop.example/shoe"}} })
+                ? Json(new { kind="image",description="حذاء أبيض",reply="حذاء رياضي",results=new[]{new {title="حذاء",url="https://shop.example/shoe",image="https://cdn.example.com/shoe.jpg"}} })
                 : Json(new {kind="audio",transcript="What is the capital of Japan?"});
         }
         if(path.EndsWith("/speak"))return Json(new {mime="audio/mpeg",data=Convert.ToBase64String(new byte[20])});
@@ -454,3 +474,15 @@ sealed class MediaTestHandler : HttpMessageHandler
     public string LastMime {get;set;}="image/png";
 }
 
+
+sealed class ImageSearchTestHandler : HttpMessageHandler
+{
+ protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken ct)
+ {
+    var response=new {reply="Source-backed results",results=new[]{
+      new {title="Blue mug",url="https://shop.example.com/mug",image="https://cdn.example.com/mug.jpg"},
+      new {title="Other mug",url="https://shop.example.com/other",image="https://127.0.0.1/private.jpg"}
+    }};
+    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK){Content=new StringContent(JsonSerializer.Serialize(response),System.Text.Encoding.UTF8,"application/json")});
+ }
+}

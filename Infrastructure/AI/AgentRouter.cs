@@ -2,6 +2,8 @@ namespace RePay.WhatsAppPoc.Services;
 
 public sealed class AgentRouter(IEnumerable<IAgentProvider> providers, ILogger<AgentRouter> logger)
 {
+    public IReadOnlyList<SourceOption> LastSources {get;private set;}=[];
+    public void ResetSources()=>LastSources=[];
     public async Task<IntentDecision> InterpretAsync(string context, CancellationToken ct)
     {
         foreach (var provider in providers.Where(p => p.IsConfigured))
@@ -19,6 +21,7 @@ public sealed class AgentRouter(IEnumerable<IAgentProvider> providers, ILogger<A
 
     public async Task<string> ReplyAsync(string userText, CancellationToken ct)
     {
+        ResetSources();
         var configured = providers.Where(provider => provider.IsConfigured).ToList();
         if (configured.Count == 0)
             throw new InvalidOperationException("No agent provider is configured.");
@@ -26,7 +29,16 @@ public sealed class AgentRouter(IEnumerable<IAgentProvider> providers, ILogger<A
         Exception? lastError = null;
         foreach (var provider in configured)
         {
-            try { return await provider.ReplyAsync(userText, ct); }
+            try
+            {
+                if(provider is StudioAgentClient core)
+                {
+                    var result=await core.ReplyDetailedAsync(userText,ct);
+                    LastSources=StudioAgentClient.SafeSources(result.Results);
+                    return StudioAgentClient.Format(result);
+                }
+                return await provider.ReplyAsync(userText,ct);
+            }
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
                 lastError = ex;

@@ -20,6 +20,18 @@ public sealed class MetaWhatsAppClient(HttpClient http, IOptions<RePayOptions> o
         using var response = await http.SendAsync(request, ct);
         await EnsureMetaSuccessAsync(response, ct);
     }
+    public async Task SendImageAsync(string to,string imageUrl,string caption,CancellationToken ct)
+    {
+        // Meta retrieves the public image from its source. The gateway never
+        // opens arbitrary image URLs on its private application network.
+        if(!StudioAgentClient.SafeImageUrl(imageUrl)||caption.Length>1024)throw new InvalidOperationException("Invalid public source image");
+        using var request=new HttpRequestMessage(HttpMethod.Post,BuildMessagesUri());
+        request.Headers.Authorization=new AuthenticationHeaderValue("Bearer",_options.MetaAccessToken);
+        request.Content=JsonContent.Create(new {messaging_product="whatsapp",to,type="image",image=new {link=imageUrl,caption}});
+        await request.Content.LoadIntoBufferAsync(ct);
+        using var response=await http.SendAsync(request,ct);
+        await EnsureMetaSuccessAsync(response,ct);
+    }
     public async Task SendTextAsync(string to, string text, CancellationToken ct) =>
         _ = await SendTextWithIdAsync(to, text, false, ct);
     public Task<string?> SendReminderAsync(string to, string text, CancellationToken ct) => SendTextWithIdAsync(to, text, true, ct);
