@@ -35,13 +35,23 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
             if (!retry) { ConversationLifecycle.Expire(state, DateTimeOffset.UtcNow); state.PendingFollowUp = null; state.PendingReplyIndex = 0; }
             if (retry)
                 reply = state.PendingReply!;
+            else if (ConversationMemory.IsForgetRequest(message.Text))
+            {
+                ConversationMemory.Forget(state);
+                reply = Regex.IsMatch(message.Text, @"[ء-ي]") ? "تم، مسحت ذاكرة المحادثة وتفضيلاتك المحفوظة. بيانات حسابك وعملياتك منفصلة عنها" : "Done. I cleared your chat memory and preferences. Account and transaction records are separate";
+            }
+            else if (ConversationMemory.IsSensitive(message.Text))
+                reply = Regex.IsMatch(message.Text, @"[ء-ي]") ? "لا تشارك معلوماتك الحساسة أو رمز التحقق في المحادثة. أدخلها مباشرة في الصفحة الآمنة المخصصة لها" : "Please never share sensitive information or verification codes in chat. Use the dedicated secure page";
             else if (IsWaitlistQuestion(message.Text))
             {
                 var waitlistNumber = await store.EnsureWaitlistNumberAsync(message.Phone, ct);
                 reply = $"رقمك في قائمة الانتظار {ToArabicDigits(waitlistNumber)} 👋🏼";
             }
             else
+            {
+                ConversationMemory.Observe(state, message.Text);
                 reply = await TransferConversation.ReplyAsync(state, message.Text, agent, ct);
+            }
             reply = ConversationLifecycle.Format(reply);
             if (state.PendingFollowUp is not null) state.PendingFollowUp = ConversationLifecycle.Format(state.PendingFollowUp);
             // Persist the generated reply and demo transition, so retries do not advance the example twice.
@@ -91,12 +101,16 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
             state.PendingMessageId = null;
             state.PendingReply = null;
             state.PendingReviewButton = null;
-            state.Turns.Add(new ChatTurn("user", RedactPhone(message.Text)));
-            state.Turns.Add(new ChatTurn("assistant", RedactPhone(reply)));
-            if (state.PendingFollowUp is not null) state.Turns.Add(new ChatTurn("assistant", state.PendingFollowUp));
+            // Keep ordinary chat context only; never put sensitive values or transfer
+            // review links in the general assistant's durable memory.
+            if (state.Transfer is null && !message.Text.StartsWith("contact:") && !NameConversation.IsRequest(message.Text) && !ConversationMemory.IsForgetRequest(message.Text) && !ConversationMemory.IsSensitive(message.Text))
+            {
+                state.Turns.Add(new ChatTurn("user", ConversationMemory.Redact(message.Text)));
+                state.Turns.Add(new ChatTurn("assistant", ConversationMemory.Redact(reply)));
+            }
             state.PendingFollowUp = null;
             state.PendingReplyIndex = 0;
-            state.Turns = state.Turns.TakeLast(8).ToList();
+            ConversationMemory.Sanitize(state);
             state.ProcessedMessages.Add(message.Id);
             state.ProcessedMessages = state.ProcessedMessages.TakeLast(100).ToList();
             await session.SaveAsync(ct);

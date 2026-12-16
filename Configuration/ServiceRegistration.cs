@@ -18,8 +18,6 @@ public static class ServiceRegistration
         // Keep this first: when configured it is the single source of truth for
         // style, skills, model choice and trusted search sources.
         services.AddScoped<IAgentProvider>(sp => sp.GetRequiredService<StudioAgentClient>());
-        services.AddScoped<IAgentProvider>(sp => sp.GetRequiredService<GroqAgentClient>());
-        services.AddScoped<IAgentProvider>(sp => sp.GetRequiredService<GeminiAgentClient>());
         services.AddScoped<AgentRouter>();
         services.AddSingleton<ConversationStore>();
         // Current temporary profile directory uses Tarout conversation data.

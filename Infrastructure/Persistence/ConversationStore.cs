@@ -38,6 +38,8 @@ public sealed class ConversationState
     public int PendingReplyIndex { get; set; }
     public bool Welcomed { get; set; }
     public List<ChatTurn> Turns { get; set; } = [];
+    public List<string> Preferences { get; set; } = [];
+    public string? PreferredReplyLanguage { get; set; }
     public List<string> ProcessedMessages { get; set; } = [];
     public void RecordTransferAmount()
     {
@@ -284,6 +286,7 @@ public sealed class ConversationStore(IOptions<RePayOptions> options, IHostEnvir
             Add(cmd, "phone", phone);
             var raw = await cmd.ExecuteScalarAsync(ct) as string;
             var state = raw is null ? new ConversationState() : JsonSerializer.Deserialize<ConversationState>(raw) ?? throw new InvalidDataException("Invalid conversation state");
+            ConversationMemory.Sanitize(state);
             state.RecordTransferAmount(); // Preserve an available legacy summary before idle expiry/new requests.
             return new Session(this, phone, state, gate);
         }
@@ -312,6 +315,7 @@ public sealed class ConversationStore(IOptions<RePayOptions> options, IHostEnvir
         await using var cmd = db.CreateCommand();
         cmd.CommandText = $"INSERT INTO {SchemaPrefix}repay_conversations(phone,state) VALUES (@phone,@state) ON CONFLICT(phone) DO UPDATE SET state=excluded.state";
         Add(cmd, "phone", phone);
+        ConversationMemory.Sanitize(state);
         Add(cmd, "state", JsonSerializer.Serialize(state));
         await cmd.ExecuteNonQueryAsync(ct);
     }

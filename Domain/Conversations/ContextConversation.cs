@@ -10,8 +10,9 @@ public static class ContextConversation
         conversationState = new { language = state.Language, focus = state.Focus, awaitingName = state.AwaitingNameChange,
             task = state.Transfer is null ? null : new { kind = "transfer", recipient = state.Transfer.RecipientName,
                 hasPhone = state.Transfer.RecipientPhone is not null, amount = state.Transfer.Amount, requestedField = state.Transfer.RequestedField } },
-        recentConversation = state.Turns.TakeLast(8).Select(t => new ChatTurn(t.Role, Redact(t.Text))),
-        currentMessage = Redact(input)
+        preferences = state.Preferences,
+        preferredLanguage = state.PreferredReplyLanguage,
+        recentConversation = state.Turns.TakeLast(ConversationMemory.MaxTurns).Select(t => new ChatTurn(t.Role, ConversationMemory.Redact(t.Text))),
+        currentMessage = ConversationMemory.Redact(input)
     });
-    private static string Redact(string text) => Regex.Replace(text, @"[+＋]?[0-9٠-٩۰-۹][0-9٠-٩۰-۹ ()-]{7,}[0-9٠-٩۰-۹]", "[رقم جوال]");
 }

@@ -5,12 +5,12 @@ using Microsoft.Extensions.Options;
 
 namespace RePay.WhatsAppPoc.Services;
 
-// This is a channel adapter, not a second agent. The Agent Studio service owns
+// This is a channel adapter, not a second agent. The channel-independent RePay core owns
 // the prompt, model and skills; WhatsApp only transports the conversation.
 public sealed class StudioAgentClient(HttpClient http, IOptions<RePayOptions> options) : IAgentProvider
 {
     private readonly RePayOptions _options = options.Value;
-    public string Name => "AgentStudio";
+    public string Name => "RePayCore";
     public bool IsConfigured => !string.IsNullOrWhiteSpace(_options.AgentCoreBaseUrl)
         && !string.IsNullOrWhiteSpace(_options.AgentChannelToken);
 
@@ -19,12 +19,12 @@ public sealed class StudioAgentClient(HttpClient http, IOptions<RePayOptions> op
         using var request = new HttpRequestMessage(HttpMethod.Post,
             $"{_options.AgentCoreBaseUrl.TrimEnd('/')}/{_options.AgentChannelPath.Trim().TrimStart('/')}");
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _options.AgentChannelToken);
-        request.Content = JsonContent.Create(new { messages = ConversationMessages(userText) });
+        request.Content = JsonContent.Create(ConversationPayload(userText));
         using var response = await http.SendAsync(request, ct);
         response.EnsureSuccessStatusCode();
         using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
         var reply = json.RootElement.TryGetProperty("reply", out var value) ? value.GetString() : null;
-        if (string.IsNullOrWhiteSpace(reply)) throw new InvalidOperationException("Agent Studio returned an empty reply.");
+        if (string.IsNullOrWhiteSpace(reply)) throw new InvalidOperationException("RePay core returned an empty reply.");
         if (!json.RootElement.TryGetProperty("results", out var results) || results.ValueKind != JsonValueKind.Array) return reply;
         var cards = results.EnumerateArray().Take(3).Select((item, index) =>
         {
@@ -40,32 +40,43 @@ public sealed class StudioAgentClient(HttpClient http, IOptions<RePayOptions> op
     // TransferConversation sends a redacted JSON envelope so every provider gets
     // consistent context. Forward only the conversational turns to Agent Studio,
     // rather than making the model interpret the envelope as the user's message.
-    private static IReadOnlyList<object> ConversationMessages(string input)
+    private static object ConversationPayload(string input)
     {
         try
         {
             using var json = JsonDocument.Parse(input);
             var root = json.RootElement;
             if (!root.TryGetProperty("currentMessage", out var current) || current.ValueKind != JsonValueKind.String)
-                return [new { role = "user", content = input }];
+                return new { messages = new[] { new { role = "user", content = ConversationMemory.Redact(input) } } };
 
             var messages = new List<object>();
+            // Cap UTF-8/escaped JSON body independently of persisted history.
+            var remaining = 6500 - Math.Min(2400, current.GetString()?.Length ?? 0);
             if (root.TryGetProperty("recentConversation", out var history) && history.ValueKind == JsonValueKind.Array)
             {
-                foreach (var turn in history.EnumerateArray())
+                foreach (var turn in history.EnumerateArray().Reverse())
                 {
                     var role = turn.TryGetProperty("Role", out var roleValue) ? roleValue.GetString() : null;
                     var text = turn.TryGetProperty("Text", out var textValue) ? textValue.GetString() : null;
                     if (role is "user" or "assistant" && !string.IsNullOrWhiteSpace(text))
-                        messages.Add(new { role, content = text });
+                    {
+                        var safe=ConversationMemory.Redact(text);
+                        if (safe.Length>remaining) break;
+                        messages.Add(new { role, content = safe });
+                        remaining-=safe.Length;
+                    }
                 }
             }
-            messages.Add(new { role = "user", content = current.GetString() ?? input });
-            return messages;
+            messages.Reverse();
+            messages.Add(new { role = "user", content = ConversationMemory.Redact(current.GetString() ?? input) });
+            var preferences = root.TryGetProperty("preferences", out var pref) && pref.ValueKind == JsonValueKind.Array
+                ? pref.EnumerateArray().Where(x=>x.ValueKind==JsonValueKind.String).Select(x=>x.GetString()).ToArray() : Array.Empty<string?>();
+            var language = root.TryGetProperty("preferredLanguage", out var lang) && lang.ValueKind==JsonValueKind.String ? lang.GetString() : null;
+            return new { messages, preferences, preferredLanguage = language };
         }
         catch (JsonException)
         {
-            return [new { role = "user", content = input }];
+            return new { messages = new[] { new { role = "user", content = ConversationMemory.Redact(input) } } };
         }
     }
 }

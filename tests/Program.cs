@@ -281,6 +281,29 @@ foreach (var sample in new[]
     }
 }
 
+// General chat survives the operational transfer idle timeout. Preferences are
+// closed values, while private details never enter this memory.
+var memory = new ConversationState { LastMessageAt=DateTimeOffset.UtcNow.AddHours(-2), Transfer=new TransferDraft { Amount=20 }, Turns=[new("user","أبي أزور الرياض"),new("assistant","وش تفضل؟")] };
+ConversationMemory.Observe(memory,"أحب القهوة");
+ConversationMemory.Observe(memory,"رد علي بالعربي");
+Check(memory.Preferences.Contains("coffee") && memory.PreferredReplyLanguage=="ar","Explicit non-sensitive preference and reply language remembered");
+Check(ConversationLifecycle.Expire(memory,DateTimeOffset.UtcNow)&&memory.Transfer is null&&memory.Turns.Count==2,"Payment expires after idle but regular conversation survives");
+var privateInput="رقم هويتي 1234567890";
+Check(ConversationMemory.IsSensitive(privateInput)&&!ConversationMemory.Redact(privateInput).Contains("1234567890"),"Identity data never enters memory");
+Check(!ConversationMemory.Redact("رقم جوالي 0500000000").Contains("0500000000"),"Phone is redacted from chat history");
+memory.Turns.Add(new("user","my password is MyPass123"));
+ConversationMemory.Sanitize(memory);
+Check(!JsonSerializer.Serialize(memory.Turns).Contains("MyPass123"),"Old sensitive chat turns sanitized");
+var envelope=ContextConversation.Context(memory,"كمل");
+Check(envelope.Contains("coffee")&&!envelope.Contains("MyPass123"),"Channel-independent context has safe preference IDs and filtered history");
+memory.Preferences.Add("untrusted secret");
+ConversationMemory.Sanitize(memory);
+Check(!memory.Preferences.Contains("untrusted secret"),"Unknown preference values rejected");
+var serialized=JsonSerializer.Serialize(memory);
+var restored=JsonSerializer.Deserialize<ConversationState>(serialized)!;
+Check(restored.Preferences.Contains("coffee") && restored.Turns.Count>0,"Preferences and context survive database serialization");
+ConversationMemory.Forget(restored);
+Check(restored.Preferences.Count==0 && restored.Turns.Count==0 && restored.PreferredReplyLanguage is null,"Forget resets only assistant memory");
 Console.WriteLine("All conversation and analytics checks passed");
 
 sealed class TestProvider : IAgentProvider
