@@ -9,7 +9,7 @@ namespace RePay.WhatsAppPoc.Services;
 // This is a channel adapter, not a second agent. The channel-independent RePay core owns
 // the prompt, model and skills; WhatsApp only transports the conversation.
 public sealed record ServiceStatus(string Kind,string Status,bool ExecutionAllowed);
-public sealed record AgentChannelReply(string Reply,List<SourceOption>? Results,ServiceStatus? Service);
+public sealed record AgentChannelReply(string Reply,List<SourceOption>? Results,ServiceStatus? Service,string? FollowUp=null);
 public sealed class StudioAgentClient(HttpClient http, IOptions<RePayOptions> options) : IAgentProvider
 {
     private readonly RePayOptions _options = options.Value;
@@ -41,14 +41,12 @@ public sealed class StudioAgentClient(HttpClient http, IOptions<RePayOptions> op
             ||Regex.IsMatch(u.Query,@"[?&][^=&]*(?:token|auth|session|signature|secret|password|credential|api.?key)[^=&]*=|[?&](?:sig|key|code|otp)=",RegexOptions.IgnoreCase))return false;
         return true;
     }
+    public static bool SafeSourceUrl(string? value)=>!string.IsNullOrWhiteSpace(value)&&value.Length<=2048&&Uri.TryCreate(value,UriKind.Absolute,out var u)&&u.Scheme=="https"&&u.UserInfo.Length==0&&u.IsDefaultPort&&u.HostNameType==UriHostNameType.Dns&&u.Host.Contains('.')&&!Regex.IsMatch(u.Host,@"(?:^|\.)(?:localhost|local|internal|test|invalid|onion|arpa|repay\.sa|tarout\.app|tarout\.sa)$",RegexOptions.IgnoreCase)&&!Regex.IsMatch(u.Query,@"[?&][^=&]*(?:token|auth|session|signature|secret|password|credential|api.?key)[^=&]*=|[?&](?:sig|key|code|otp)=",RegexOptions.IgnoreCase);
+    public static string? SafeFollowUp(string? value)=>!string.IsNullOrWhiteSpace(value)&&value.Length<=160&&!ConversationMemory.IsSensitive(value)&&!value.Contains("https://")?value.Trim():null;
     public static List<SourceOption> SafeSources(IEnumerable<SourceOption>? sources) => (sources??[])
-        .Where(o=>!string.IsNullOrWhiteSpace(o.Title)&&!ConversationMemory.IsSensitive(o.Title)&&Uri.TryCreate(o.Url,UriKind.Absolute,out var u)&&u.Scheme=="https"&&u.UserInfo.Length==0&&u.IsDefaultPort)
-        .Take(3).Select(o=>o with {Title=ConversationMemory.Redact(o.Title),Image=SafeImageUrl(o.Image)?o.Image:null}).ToList();
-    public static string Format(AgentChannelReply result)
-    {
-        var list=string.Join("\n\n",SafeSources(result.Results).Select((item,index)=>$"{index+1}. {item.Title}\n{item.Url}"));
-        return string.IsNullOrWhiteSpace(list)?result.Reply:$"{result.Reply}\n\n{list}";
-    }
+        .Where(o=>!string.IsNullOrWhiteSpace(o.Title)&&!ConversationMemory.IsSensitive(o.Title)&&Uri.TryCreate(o.Url,UriKind.Absolute,out var u)&&SafeSourceUrl(o.Url))
+        .Take(3).Select(o=>o with {Title=ConversationMemory.Redact(o.Title).Trim(),Domain=new Uri(o.Url).Host.Replace("www.",""),Image=SafeImageUrl(o.Image)?o.Image:null}).ToList();
+    public static string Format(AgentChannelReply result) => result.Reply.Trim();
 
     // TransferConversation sends a redacted JSON envelope so every provider gets
     // consistent context. Forward only the conversational turns to Agent Studio,

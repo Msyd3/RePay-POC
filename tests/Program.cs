@@ -61,26 +61,31 @@ string MediaPayload(string id,string kind,string mime,string phone=registrationP
 }
 var photoStart=registrationTransport.Bodies.Count;
 await mediaApp.HandleAsync(MediaPayload("media-image","image","image/png"),default);
-Check(registrationTransport.Bodies.Count==photoStart+2 && registrationTransport.Bodies[photoStart].Contains("shop.example"),"Signed-channel image produces a reply with a real source option");
-using(var photo=JsonDocument.Parse(registrationTransport.Bodies.Last()))
+Check(registrationTransport.Bodies.Count==photoStart+4,"Image reply sends reaction, concise written reply, card and follow-up");
+using(var reaction=JsonDocument.Parse(registrationTransport.Bodies[photoStart]))
+ Check(reaction.RootElement.GetProperty("reaction").GetProperty("message_id").GetString()=="media-image"&&reaction.RootElement.GetProperty("reaction").GetProperty("emoji").GetString()=="🔎","Search reaction is attached to the actual incoming message");
+using(var photo=JsonDocument.Parse(registrationTransport.Bodies[photoStart+2]))
 {
-    var image=photo.RootElement.GetProperty("image");
-    Check(photo.RootElement.GetProperty("type").GetString()=="image"&&image.GetProperty("link").GetString()=="https://cdn.example.com/shoe.jpg"&&image.GetProperty("caption").GetString()!.Contains("https://shop.example/shoe"),"Source image follows written reply with exact merchant link");
+    var card=photo.RootElement.GetProperty("interactive");
+    Check(card.GetProperty("header").GetProperty("image").GetProperty("link").GetString()=="https://cdn.example.com/shoe.jpg"&&card.GetProperty("action").GetProperty("parameters").GetProperty("url").GetString()=="https://shop.example/shoe"&&!card.GetProperty("body").GetProperty("text").GetString()!.Contains("https://"),"Photo card contains native source button without raw URL in caption");
 }
+Check(registrationTransport.Bodies.Last().Contains("text"),"Short follow-up comes after the photo card");
 await mediaApp.HandleAsync(MediaPayload("media-image","image","image/png"),default);
-Check(registrationTransport.Bodies.Count==photoStart+2,"Replayed image webhook does not duplicate replies");
+Check(registrationTransport.Bodies.Count==photoStart+4,"Replayed image webhook does not duplicate cards or reactions");
 var sourceRouter=new AgentRouter([new StudioAgentClient(new HttpClient(new ImageSearchTestHandler()),mediaOptions)],NullLogger<AgentRouter>.Instance);
 var sourceApp=new WhatsAppOrchestrator(new MetaWhatsAppClient(new HttpClient(registrationTransport),registrationOptions),sourceRouter,registrationStore,registrationStore);
 var sourceStart=registrationTransport.Bodies.Count;
 await sourceApp.HandleAsync(RegistrationPayload("photo-search-1","Find a blue mug"),default);
-Check(registrationTransport.Bodies.Count==sourceStart+2&&registrationTransport.Bodies[sourceStart].Contains("shop.example.com/mug")&&registrationTransport.Bodies.Last().Contains("cdn.example.com/mug.jpg"),"Normal text search delivers source links and exact valid photo; rejects private image");
+Check(registrationTransport.Bodies.Count==sourceStart+5&&registrationTransport.Bodies[sourceStart+1].Contains("Source-backed results")&&!registrationTransport.Bodies[sourceStart+1].Contains("shop.example.com")&&registrationTransport.Bodies[sourceStart+2].Contains("cdn.example.com/mug.jpg")&&!registrationTransport.Bodies[sourceStart+3].Contains("127.0.0.1"),"Text search delivers concise reply and clickable cards, rejects private image");
 registrationTransport.FailImage=true;
 sourceStart=registrationTransport.Bodies.Count;
 await sourceApp.HandleAsync(RegistrationPayload("photo-search-2","Find another blue mug"),default);
-Check(registrationTransport.Bodies.Count==sourceStart+2&&registrationTransport.Bodies[sourceStart].Contains("shop.example.com/mug"),"Image failure preserves delivered written source and link");
+Check(registrationTransport.Bodies.Skip(sourceStart).Any(b=>b.Contains("shop.example.com/mug")&&b.Contains("\"type\":\"text\"")),"Rejected image header and image fall back to text with source link");
+var fallbackCount=registrationTransport.Bodies.Count;
 await sourceApp.HandleAsync(RegistrationPayload("photo-search-2","Find another blue mug"),default);
-Check(registrationTransport.Bodies.Count==sourceStart+2,"Image failure does not duplicate the text on replay");
+Check(registrationTransport.Bodies.Count==fallbackCount,"Image failure does not duplicate the text on replay");
 registrationTransport.FailImage=false;
+Check(WhatsAppOrchestrator.ContextReaction("السلام عليكم",false,"هلا")=="👋"&&WhatsAppOrchestrator.ContextReaction("شكرا",false,"عفوا")=="🙌"&&WhatsAppOrchestrator.ContextReaction("حول 50 ريال لمحمد",false,"ملخص") is null,"Reactions fit greeting and gratitude, never transfer approval");
 mediaHttp.LastMime="audio/ogg";
 await mediaApp.HandleAsync(MediaPayload("media-audio","audio","audio/ogg"),default);
 using(var voiceText=JsonDocument.Parse(registrationTransport.Bodies.Last()))Check(voiceText.RootElement.GetProperty("text").GetProperty("body").GetString()=="Question answered","Transcribed audio follows the ordinary conversation path");
@@ -463,7 +468,7 @@ sealed class MediaTestHandler : HttpMessageHandler
         {
             using var json=JsonDocument.Parse(await request.Content!.ReadAsStringAsync(ct));
             return json.RootElement.GetProperty("kind").GetString()=="image"
-                ? Json(new { kind="image",description="حذاء أبيض",reply="حذاء رياضي",results=new[]{new {title="حذاء",url="https://shop.example/shoe",image="https://cdn.example.com/shoe.jpg"}} })
+                ? Json(new { kind="image",description="حذاء أبيض",reply="حذاء رياضي",followUp="أي خيار تبي أجهز لك تفاصيله؟",results=new[]{new {title="حذاء",url="https://shop.example/shoe",image="https://cdn.example.com/shoe.jpg"}} })
                 : Json(new {kind="audio",transcript="What is the capital of Japan?"});
         }
         if(path.EndsWith("/speak"))return Json(new {mime="audio/mpeg",data=Convert.ToBase64String(new byte[20])});
@@ -479,7 +484,7 @@ sealed class ImageSearchTestHandler : HttpMessageHandler
 {
  protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken ct)
  {
-    var response=new {reply="Source-backed results",results=new[]{
+    var response=new {reply="Source-backed results",followUp="Which option should I help you prepare?",results=new[]{
       new {title="Blue mug",url="https://shop.example.com/mug",image="https://cdn.example.com/mug.jpg"},
       new {title="Other mug",url="https://shop.example.com/other",image="https://127.0.0.1/private.jpg"}
     }};

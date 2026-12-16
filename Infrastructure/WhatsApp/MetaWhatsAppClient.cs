@@ -20,6 +20,43 @@ public sealed class MetaWhatsAppClient(HttpClient http, IOptions<RePayOptions> o
         using var response = await http.SendAsync(request, ct);
         await EnsureMetaSuccessAsync(response, ct);
     }
+    // Use the merchant URL as a native button rather than displaying encoded URLs.
+    public async Task SendSourceAsync(string to,SourceOption option,int number,string language,CancellationToken ct)
+    {
+        if(!StudioAgentClient.SafeSourceUrl(option.Url))throw new InvalidOperationException("Unsafe source URL");
+        var caption=$"{number}. {option.Title}\n{new Uri(option.Url).Host.Replace("www.","")}";
+        var label=language=="en"?"Open source":"فتح المصدر";
+        var hasPhoto=StudioAgentClient.SafeImageUrl(option.Image);
+        object Action()=>new {name="cta_url",parameters=new {url=option.Url,display_text=label}};
+        object interactive=hasPhoto?new {type="cta_url",header=new {type="image",image=new {link=option.Image}},body=new {text=caption},action=Action()}:new {type="cta_url",body=new {text=caption},action=Action()};
+        try{await SendPayloadAsync(new {messaging_product="whatsapp",to,type="interactive",interactive},ct);}
+        catch(HttpRequestException ex) when(!ct.IsCancellationRequested&&ex.StatusCode is not null)
+        {
+            // A provider rejection must not hide the link. Try a regular image
+            // with its link, then plain text if the image cannot be delivered.
+            if(hasPhoto)
+            {
+                try{await SendImageAsync(to,option.Image!,caption+"\n"+option.Url,ct);return;}
+                catch(HttpRequestException) when(!ct.IsCancellationRequested){}
+                catch(InvalidOperationException){}
+            }
+            await SendTextAsync(to,caption+"\n"+option.Url,ct);
+        }
+    }
+    public Task SendReactionAsync(string to,string messageId,string emoji,CancellationToken ct)
+    {
+        if(string.IsNullOrWhiteSpace(messageId)||messageId.Length>500||!new[]{"👋","🙌","🔎","⏰","🎉"}.Contains(emoji))return Task.CompletedTask;
+        return SendPayloadAsync(new {messaging_product="whatsapp",to,type="reaction",reaction=new {message_id=messageId,emoji}},ct);
+    }
+    private async Task SendPayloadAsync(object payload,CancellationToken ct)
+    {
+        using var request=new HttpRequestMessage(HttpMethod.Post,BuildMessagesUri());
+        request.Headers.Authorization=new AuthenticationHeaderValue("Bearer",_options.MetaAccessToken);
+        request.Content=JsonContent.Create(payload);
+        await request.Content.LoadIntoBufferAsync(ct);
+        using var response=await http.SendAsync(request,ct);
+        await EnsureMetaSuccessAsync(response,ct);
+    }
     public async Task SendImageAsync(string to,string imageUrl,string caption,CancellationToken ct)
     {
         // Meta retrieves the public image from its source. The gateway never

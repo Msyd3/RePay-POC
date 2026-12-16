@@ -39,6 +39,10 @@ public sealed class ConversationState
     public string? PendingReply { get; set; }
     public bool PendingVoiceReply { get; set; }
     public List<SourceOption> PendingImages {get;set;}=[];
+    public List<SourceOption> PendingSources {get;set;}=[];
+    public int PendingSourceNumber {get;set;}=1;
+    public string? PendingSourceFollowUp {get;set;}
+    public string? PendingReaction {get;set;}
     public ServiceTaskState? ServiceTask { get; set; }
     public string? PendingFollowUp { get; set; }
     public int PendingReplyIndex { get; set; }

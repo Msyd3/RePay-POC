@@ -34,7 +34,7 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
                 state.AwaitingNameChange = false;
             string reply;
             var retry = state.PendingMessageId == message.Id && state.PendingReply is not null;
-            if (!retry) { ConversationLifecycle.Expire(state, DateTimeOffset.UtcNow); state.PendingFollowUp = null; state.PendingReplyIndex = 0; state.PendingRegistrationReply = false; state.PendingVoiceReply=false; state.PendingImages=[]; agent.ResetSources(); services?.ResetSources(); }
+            if (!retry) { ConversationLifecycle.Expire(state, DateTimeOffset.UtcNow); state.PendingFollowUp = null; state.PendingReplyIndex = 0; state.PendingRegistrationReply = false; state.PendingVoiceReply=false; state.PendingImages=[]; state.PendingSources=[]; state.PendingSourceNumber=1;state.PendingSourceFollowUp=null;state.PendingReaction=null; agent.ResetSources(); services?.ResetSources(); }
             string? mediaReply=null;
             if (!retry && message.Kind is ("audio" or "image"))
             {
@@ -69,12 +69,12 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
                             state.Transfer=null;state.PendingReviewButton=null;state.ServiceTask=null;
                             var description=ConversationMemory.Redact(interpreted.Description??"");
                             var options=StudioAgentClient.SafeSources(interpreted.Results);
-                            state.PendingImages=PhotoOptions(options);
+                            state.PendingSources=options;state.PendingSourceFollowUp=StudioAgentClient.SafeFollowUp(interpreted.FollowUp);
                             message.Text=string.IsNullOrWhiteSpace(description)?"[image]":"Image / صورة: "+description;
                             state.PendingRegistrationReply=string.IsNullOrWhiteSpace(description);
                             mediaReply=StudioAgentClient.Format(new AgentChannelReply(interpreted.Reply??"ما قدرت أفهم الصورة، جرّب صورة أوضح.",options,null));
                             if(options.Count>0&&!state.PendingRegistrationReply)
-                                state.ServiceTask=new ServiceTaskState("order",description,options,receivedAt.AddMinutes(30));
+                                state.ServiceTask=new ServiceTaskState("order",description,options.ToList(),receivedAt.AddMinutes(30));
                         }
                     }
                     catch when(!ct.IsCancellationRequested)
@@ -130,9 +130,17 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
                 var service=state.Transfer is null&&services is not null&&!TransferConversation.IsTransferRequest(message.Text)&&!NameConversation.IsRequest(message.Text)&&!message.Text.StartsWith("contact:")?await services.TryReplyAsync(state,message.Text,ct):null;
                 reply=service??await TransferConversation.ReplyAsync(state,message.Text,agent,ct);
                 if(state.Transfer is null&&!state.PendingRegistrationReply)
-                    state.PendingImages=PhotoOptions(service is not null?services!.LastSources:agent.LastSources);
+                {
+                    state.PendingSources=StudioAgentClient.SafeSources(service is not null?services!.LastSources:agent.LastSources);
+                    state.PendingSourceFollowUp=service is not null?services!.LastFollowUp:agent.LastFollowUp;
+                    if(service is null&&agent.LastService is {Kind: "booking" or "order"} task&&state.PendingSources.Count>0)
+                        state.ServiceTask=new ServiceTaskState(task.Kind,ConversationMemory.Redact(message.Text),state.PendingSources.ToList(),receivedAt.AddMinutes(30));
+                }
                 if(media is not null&&state.Transfer is null&&!state.PendingRegistrationReply&&IsVoiceRequest(message.Text))state.PendingVoiceReply=true;
             }
+            if(!retry&&state.Transfer is null&&!state.PendingRegistrationReply&&!ConversationMemory.IsSensitive(message.Text))
+                state.PendingReaction=ContextReaction(message.Text,state.PendingSources.Count>0,reply);
+            else if(!retry&&state.PendingRegistrationReply&&(reply.StartsWith("تم، بذكّرك الساعة")||reply.StartsWith("Done, I’ll remind you at")))state.PendingReaction="⏰";
             reply = ConversationLifecycle.Format(reply);
             if (state.PendingFollowUp is not null) state.PendingFollowUp = ConversationLifecycle.Format(state.PendingFollowUp);
             // Persist the generated reply and demo transition, so retries do not advance the example twice.
@@ -142,6 +150,11 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
             state.PendingMessageId = message.Id;
             state.PendingReply = reply;
             await session.SaveAsync(ct);
+            if(state.PendingReaction is { } emoji)
+            {
+                state.PendingReaction=null;await session.SaveAsync(ct);
+                try{await whatsapp.SendReactionAsync(message.Phone,message.Id,emoji,ct);}catch when(!ct.IsCancellationRequested){}
+            }
             if (state.PendingReplyIndex == 0)
             {
                 if (state.PendingReviewButton is { } reviewId)
@@ -174,6 +187,22 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
                 await whatsapp.SendTextAsync(message.Phone, state.PendingFollowUp, ct);
                 state.PendingReplyIndex = 2;
                 await session.SaveAsync(ct);
+            }
+            // Consume before sending optional cards/reactions to prevent webhook
+            // retries from duplicating them. A known rejection falls back to a link.
+            while(state.PendingSources is {Count:>0})
+            {
+                var option=state.PendingSources[0];var number=state.PendingSourceNumber++;
+                state.PendingSources.RemoveAt(0);await session.SaveAsync(ct);
+                if(state.Transfer is not null)continue;
+                try{await whatsapp.SendSourceAsync(message.Phone,option,number,state.PreferredReplyLanguage??state.Language,ct);}
+                catch when(!ct.IsCancellationRequested){try{await whatsapp.SendTextAsync(message.Phone,$"{number}. {option.Title}\n{option.Url}",ct);}catch when(!ct.IsCancellationRequested){}}
+            }
+            var completedFollowUp=state.PendingSourceFollowUp;
+            if(state.PendingSourceFollowUp is { } followUp)
+            {
+                state.PendingSourceFollowUp=null;await session.SaveAsync(ct);
+                if(state.Transfer is null)try{await whatsapp.SendTextAsync(message.Phone,followUp,ct);}catch when(!ct.IsCancellationRequested){}
             }
             if(state.PendingImages is {Count:>0})
             {
@@ -212,10 +241,10 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
             if (!state.PendingRegistrationReply && state.Transfer is null && !(retry && message.Kind!="text") && !message.Text.StartsWith("contact:") && !NameConversation.IsRequest(message.Text) && !ConversationMemory.IsForgetRequest(message.Text) && !ConversationMemory.IsSensitive(message.Text))
             {
                 state.Turns.Add(new ChatTurn("user", ConversationMemory.Redact(message.Text)));
-                state.Turns.Add(new ChatTurn("assistant", ConversationMemory.Redact(reply)));
+                state.Turns.Add(new ChatTurn("assistant", ConversationMemory.Redact(reply+(completedFollowUp is null?"":"\n"+completedFollowUp))));
             }
             state.PendingFollowUp = null;
-            state.PendingImages=[];
+            state.PendingImages=[];state.PendingSources=[];state.PendingSourceNumber=1;state.PendingSourceFollowUp=null;state.PendingReaction=null;
             state.PendingReplyIndex = 0;
             state.PendingRegistrationReply = false;
             ConversationMemory.Sanitize(state);
@@ -234,8 +263,16 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
             || Regex.IsMatch(normalized, @"^(?:(?:كم|وش|ايش|وين|ما هو|what is|where is|what's)\s+)?(?:رقمي|دوري|ترتيبي|مركزي|my (?:rank|position|number))(?:\s+(?:الحين|الان|اليوم|now|today))?[؟?!.]?\s*$", RegexOptions.IgnoreCase);
     }
 
-    private static List<SourceOption> PhotoOptions(IEnumerable<SourceOption>? source)=>StudioAgentClient.SafeSources(source)
-        .Where(o=>o.Image is not null).DistinctBy(o=>o.Image).Take(3).ToList();
+    public static string? ContextReaction(string text,bool hasSources,string reply)
+    {
+        // Only obvious, benign context. Don't react to every message.
+        if(ConversationMemory.IsSensitive(text)||TransferConversation.IsTransferRequest(text)||Regex.IsMatch(text,@"(?:مات|وفاة|توفى|حزين|مرض|مريض|death|died|sad|suicid|hurt|emergency|medical|حريق|حادث)",RegexOptions.IgnoreCase))return null;
+        if(hasSources)return "🔎";
+        if(Regex.IsMatch(text.Trim(),@"^(?:هلا|هلا والله|مرحبا|السلام عليكم|صباح الخير|مساء الخير|hi|hello|hey|good morning)[!؟? .]*$",RegexOptions.IgnoreCase))return "👋";
+        if(Regex.IsMatch(text.Trim(),@"^(?:شكرا|شكرًا|تسلم|يعطيك العافية|مشكور|thanks|thank you)[!؟? .]*$",RegexOptions.IgnoreCase))return "🙌";
+        if(Regex.IsMatch(text.Trim(),@"^(?:نجحت|تخرجت|انقبلت|I graduated|I got the job)[!؟? .]*$",RegexOptions.IgnoreCase))return "🎉";
+        return null;
+    }
     private static bool IsStandaloneVoiceRequest(string text)=>text.Length<=45&&Regex.IsMatch(text.Trim(),@"^(?:ممكن\s+)?(?:(?:رد|جاوب|ارسل|أرسل)\s*(?:علي|لي)?\s*(?:بالصوت|صوتي|صوت)|voice reply|reply in voice|send a voice note)[؟?!.]?$",RegexOptions.IgnoreCase);
     private static bool IsVoiceRequest(string text)=>Regex.IsMatch(text,@"(?:رد|جاوب|ارسل|أرسل)\s*(?:علي|لي)?\s*(?:بالصوت|صوتي|صوت)|(?:voice reply|reply (?:in|with) (?:a )?voice|send (?:a )?voice (?:note|reply))",RegexOptions.IgnoreCase);
     private static string ToArabicDigits(long number) =>
