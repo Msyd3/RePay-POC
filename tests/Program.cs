@@ -62,17 +62,10 @@ string MediaPayload(string id,string kind,string mime,string phone=registrationP
 await mediaApp.HandleAsync(MediaPayload("media-image","image","image/png"),default);
 Check(registrationTransport.Bodies.Last().Contains("shop.example"),"Signed-channel image produces a reply with a real source option");
 mediaHttp.LastMime="audio/ogg";
-var beforeVoiceText=registrationTransport.Bodies.Count;
 await mediaApp.HandleAsync(MediaPayload("media-audio","audio","audio/ogg"),default);
-Check(mediaHttp.AudioSends==1&&registrationTransport.Bodies.Count==beforeVoiceText&&mediaHttp.LastSpeech=="Question answered","Voice input automatically gets a spoken reply instead of duplicate text");
-await mediaApp.HandleAsync(MediaPayload("media-audio","audio","audio/ogg"),default);
-Check(mediaHttp.AudioSends==1,"Repeated webhook cannot resend the voice note");
-mediaHttp.FailAudio=true;
-await mediaApp.HandleAsync(MediaPayload("media-audio-fallback","audio","audio/ogg"),default);
-using(var voiceText=JsonDocument.Parse(registrationTransport.Bodies.Last()))Check(voiceText.RootElement.GetProperty("text").GetProperty("body").GetString()=="Question answered","Voice delivery failure falls back to text");
-mediaHttp.FailAudio=false;
+using(var voiceText=JsonDocument.Parse(registrationTransport.Bodies.Last()))Check(voiceText.RootElement.GetProperty("text").GetProperty("body").GetString()=="Question answered","Transcribed audio follows the ordinary conversation path");
 await mediaConversation.SendVoiceAsync(registrationPhone,"هلا","ar",default);
-Check(mediaHttp.SentAudio&&mediaHttp.AudioSends==2,"Synthesized MP3 uploaded and sent using the media ID");
+Check(mediaHttp.SentAudio,"Synthesized MP3 uploaded and sent using the media ID");
 // Exercise a real durable reminder through the authenticated conversation,
  // restart the store, advance a test clock by two minutes, and mock Meta only.
 var reminderCreated=DateTimeOffset.UtcNow;
@@ -437,9 +430,6 @@ sealed class MetaFailureHandler(string body) : HttpMessageHandler
 sealed class MediaTestHandler : HttpMessageHandler
 {
     public bool SentAudio {get;private set;}
-    public int AudioSends {get;private set;}
-    public bool FailAudio {get;set;}
-    public string? LastSpeech {get;private set;}
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken ct)
     {
         if(request.Headers.Authorization?.Scheme!="Bearer")throw new Exception("Unauthenticated media request");
@@ -456,16 +446,11 @@ sealed class MediaTestHandler : HttpMessageHandler
                 ? Json(new { kind="image",description="حذاء أبيض",reply="حذاء رياضي",results=new[]{new {title="حذاء",url="https://shop.example/shoe"}} })
                 : Json(new {kind="audio",transcript="What is the capital of Japan?"});
         }
-        if(path.EndsWith("/speak"))
-        {
-            using var speech=JsonDocument.Parse(await request.Content!.ReadAsStringAsync(ct));
-            LastSpeech=speech.RootElement.GetProperty("text").GetString();
-            if(FailAudio)return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
-            return Json(new {mime="audio/mpeg",data=Convert.ToBase64String(new byte[20])});
-        }
+        if(path.EndsWith("/speak"))return Json(new {mime="audio/mpeg",data=Convert.ToBase64String(new byte[20])});
         if(path.EndsWith("/media"))return Json(new {id="456"});
-        if(path.EndsWith("/messages")){SentAudio=true;AudioSends++;return Json(new {messages=new[]{new {id="sent"}}});}
+        if(path.EndsWith("/messages")){SentAudio=true;return Json(new {messages=new[]{new {id="sent"}}});}
         throw new Exception("Unexpected media request");
     }
     public string LastMime {get;set;}="image/png";
 }
+

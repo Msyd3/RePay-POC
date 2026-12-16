@@ -36,7 +36,6 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
             var retry = state.PendingMessageId == message.Id && state.PendingReply is not null;
             if (!retry) { ConversationLifecycle.Expire(state, DateTimeOffset.UtcNow); state.PendingFollowUp = null; state.PendingReplyIndex = 0; state.PendingRegistrationReply = false; state.PendingVoiceReply=false; }
             string? mediaReply=null;
-            var understoodVoice=false;
             if (!retry && message.Kind is ("audio" or "image"))
             {
                 // An authenticated sender must finish registration before any
@@ -62,7 +61,6 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
                         {
                             if(string.IsNullOrWhiteSpace(interpreted.Transcript))throw new InvalidOperationException("Empty transcription");
                             message.Text=interpreted.Transcript;
-                            understoodVoice=true;
                             // The usual sensitive-input, reminder, service and
                             // transfer review paths handle the transcription.
                         }
@@ -112,7 +110,6 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
                 state.Transfer = null;
                 state.PendingReviewButton = null;
                 reply = reminderReply;
-                if(understoodVoice&&!ConversationMemory.IsSensitive(message.Text)&&!WantsTextReply(message.Text))state.PendingVoiceReply=true;
             }
             else if (IsStandaloneVoiceRequest(message.Text)&&state.Turns.LastOrDefault(t=>t.Role=="assistant") is { } prior)
             {
@@ -131,8 +128,7 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
                 if(message.Text.StartsWith("contact:")||TransferConversation.IsTransferRequest(message.Text))state.ServiceTask=null;
                 var service=state.Transfer is null&&services is not null&&!TransferConversation.IsTransferRequest(message.Text)&&!NameConversation.IsRequest(message.Text)&&!message.Text.StartsWith("contact:")?await services.TryReplyAsync(state,message.Text,ct):null;
                 reply=service??await TransferConversation.ReplyAsync(state,message.Text,agent,ct);
-                if(media is not null&&state.Transfer is null&&!state.PendingRegistrationReply&&!ConversationMemory.IsSensitive(message.Text)
-                    &&(IsVoiceRequest(message.Text)||(understoodVoice&&!WantsTextReply(message.Text))))state.PendingVoiceReply=true;
+                if(media is not null&&state.Transfer is null&&!state.PendingRegistrationReply&&IsVoiceRequest(message.Text))state.PendingVoiceReply=true;
             }
             reply = ConversationLifecycle.Format(reply);
             if (state.PendingFollowUp is not null) state.PendingFollowUp = ConversationLifecycle.Format(state.PendingFollowUp);
@@ -166,26 +162,7 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
                     await store.PublishTransferReviewAsync(review, draft.ReviewExpiresAt.Value, ct);
                     await whatsapp.SendReviewAsync(message.Phone, reply, reviewId, state.Language, ct);
                 }
-                else
-                {
-                    var spoken=false;
-                    if(message.Kind=="audio"&&state.PendingVoiceReply&&media is not null&&state.Transfer is null
-                        &&reply.Length<=1000&&!Regex.IsMatch(reply,@"https?://|www\.",RegexOptions.IgnoreCase)
-                        &&!ConversationMemory.IsSensitive(reply))
-                    {
-                        // Consume before the external send: a webhook retry never
-                        // uploads a duplicate voice note. Text is the fallback.
-                        state.PendingVoiceReply=false;
-                        await session.SaveAsync(ct);
-                        try
-                        {
-                            await media.SendVoiceAsync(message.Phone,reply,state.PreferredReplyLanguage??state.Language,ct);
-                            spoken=true;
-                        }
-                        catch when(!ct.IsCancellationRequested) { }
-                    }
-                    if(!spoken)await whatsapp.SendTextAsync(message.Phone,reply,ct);
-                }
+                else await whatsapp.SendTextAsync(message.Phone, reply, ct);
                 state.PendingReplyIndex = 1;
                 await session.SaveAsync(ct);
             }
@@ -239,7 +216,6 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
             || Regex.IsMatch(normalized, @"^(?:(?:كم|وش|ايش|وين|ما هو|what is|where is|what's)\s+)?(?:رقمي|دوري|ترتيبي|مركزي|my (?:rank|position|number))(?:\s+(?:الحين|الان|اليوم|now|today))?[؟?!.]?\s*$", RegexOptions.IgnoreCase);
     }
 
-    private static bool WantsTextReply(string text)=>Regex.IsMatch(text,@"(?:رد|جاوب|ارسل|أرسل|اكتب)\s*(?:علي|لي)?\s*(?:بالكتابة|كتابة|بالنص|نص|كتابي)|(?:reply|answer|respond)\s+(?:in|with|by)\s+text|text reply|text only",RegexOptions.IgnoreCase);
     private static bool IsStandaloneVoiceRequest(string text)=>text.Length<=45&&Regex.IsMatch(text.Trim(),@"^(?:ممكن\s+)?(?:(?:رد|جاوب|ارسل|أرسل)\s*(?:علي|لي)?\s*(?:بالصوت|صوتي|صوت)|voice reply|reply in voice|send a voice note)[؟?!.]?$",RegexOptions.IgnoreCase);
     private static bool IsVoiceRequest(string text)=>Regex.IsMatch(text,@"(?:رد|جاوب|ارسل|أرسل)\s*(?:علي|لي)?\s*(?:بالصوت|صوتي|صوت)|(?:voice reply|reply (?:in|with) (?:a )?voice|send (?:a )?voice (?:note|reply))",RegexOptions.IgnoreCase);
     private static string ToArabicDigits(long number) =>
@@ -313,3 +289,4 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
         }
     }
 }
+
