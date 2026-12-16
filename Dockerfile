@@ -6,6 +6,7 @@ RUN dotnet restore
 
 COPY . ./
 RUN dotnet publish -c Release -o /app/publish --no-restore
+RUN dotnet publish tools/ConversationMigration/ConversationMigration.csproj -c Release -o /app/migration
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS runtime
 WORKDIR /app
@@ -13,6 +14,7 @@ RUN apt-get update \
   && apt-get install -y --no-install-recommends curl \
   && rm -rf /var/lib/apt/lists/*
 COPY --from=build /app/publish ./
+COPY --from=build /app/migration ./migration
 
 ENV ASPNETCORE_URLS=http://0.0.0.0:10000
 ENV RePay__DataDirectory=/tmp/repay
