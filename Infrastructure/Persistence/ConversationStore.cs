@@ -54,7 +54,7 @@ public sealed class ConversationState
 
 }
 
-public sealed class ConversationStore(IOptions<RePayOptions> options, IHostEnvironment environment) : IUserProfileDirectory
+public sealed partial class ConversationStore(IOptions<RePayOptions> options, IHostEnvironment environment) : IUserProfileDirectory
 {
     // Fixed stripes bound memory and serialize a user's requests on this single-instance POC.
     private readonly SemaphoreSlim[] _locks = Enumerable.Range(0, 64).Select(_ => new SemaphoreSlim(1)).ToArray();
@@ -116,6 +116,16 @@ public sealed class ConversationStore(IOptions<RePayOptions> options, IHostEnvir
         cmd.CommandText = $"CREATE INDEX IF NOT EXISTS repay_transfer_reviews_expiry ON {SchemaPrefix}repay_transfer_reviews(expires_at)";
         await cmd.ExecuteNonQueryAsync();
         cmd.CommandText = $"CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_transfer_demo_notifications (id TEXT PRIMARY KEY)";
+        await cmd.ExecuteNonQueryAsync();
+        cmd.CommandText = $"""
+            CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_reminders (
+                id TEXT PRIMARY KEY, phone TEXT NOT NULL, body TEXT NOT NULL,
+                due_at TEXT NOT NULL, window_ends_at TEXT NOT NULL, language TEXT NOT NULL,
+                status TEXT NOT NULL, provider_message_id TEXT, created_at TEXT NOT NULL
+            )
+            """;
+        await cmd.ExecuteNonQueryAsync();
+        cmd.CommandText = $"CREATE INDEX IF NOT EXISTS repay_reminders_due ON {SchemaPrefix}repay_reminders(status,due_at)";
         await cmd.ExecuteNonQueryAsync();
         // Preserve legacy names on upgrades when the original file is still available.
         var legacy = Path.Combine(environment.ContentRootPath, "App_Data", "users.json");

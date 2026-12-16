@@ -41,6 +41,25 @@ await using (var savedRegistration = await new ConversationStore(registrationOpt
 Check((await RegistrationMessage("r6","وش اسمي؟")).Contains("محمد السالم"),"Conversation reads name from the same account record");
 Check((await RegistrationMessage("r7","وش رقم جوالي؟")).Contains("XXXX"),"Conversation returns masked registered phone");
 Check((await RegistrationMessage("r8","What is the capital of Japan?"))=="Question answered","Registered user can chat freely without another prompt");
+// Exercise a real durable reminder through the authenticated conversation,
+ // restart the store, advance a test clock by two minutes, and mock Meta only.
+var reminderCreated=DateTimeOffset.UtcNow;
+Check((await RegistrationMessage("reminder-1","ذكرني بعد دقيقتين اختبر التذكير")).Contains("بذكّرك"),"Reminder acknowledged only after persistence");
+var reminderCount=registrationTransport.Bodies.Count;
+var resumedStore=new ConversationStore(registrationOptions,registrationEnv);
+var reminderChannel=new MetaWhatsAppClient(new HttpClient(registrationTransport),registrationOptions);
+Check(!await ReminderDispatcher.DeliverOneDueAsync(resumedStore,reminderChannel,reminderCreated,default),"Reminder does not send before due time");
+Check(await ReminderDispatcher.DeliverOneDueAsync(resumedStore,reminderChannel,reminderCreated.AddMinutes(2).AddSeconds(5),default),"Durable reminder dispatches after two minutes even with restarted store");
+Check(registrationTransport.Bodies.Count==reminderCount+1 && JsonDocument.Parse(registrationTransport.Bodies.Last()).RootElement.GetProperty("text").GetProperty("body").GetString()!.Contains("اختبر التذكير"),"Scheduled message contains actual reminder");
+Check(!await ReminderDispatcher.DeliverOneDueAsync(resumedStore,reminderChannel,reminderCreated.AddMinutes(3),default),"Reminder cannot be sent twice");
+var receiptPayload=JsonSerializer.Serialize(new { entry=new[] { new { changes=new[] {new {value=new {metadata=new {phone_number_id="test"},statuses=new[] {new {id="wamid.synthetic",status="delivered"}}}}}}}});
+await registrationApp.HandleAsync(receiptPayload,default);
+var receipt=await resumedStore.ScheduleReminderAsync(registrationPhone,"reminder-1","اختبر التذكير",reminderCreated.AddMinutes(2),reminderCreated.AddHours(24),"ar",reminderCreated,default);
+Check(receipt?.Status=="delivered" && receipt.Body=="","Authenticated delivery receipt recorded and reminder body removed");
+Check((await RegistrationMessage("reminder-2","ذكرني بعد 25 ساعة اختبر التذكير")).Contains("23 ساعة"),"Long-window WhatsApp reminder is refused without an approved template");
+Check((await RegistrationMessage("reminder-3","ذكرني بعد دقيقتين اشرب موية")).Contains("بذكّرك"),"Second reminder scheduled");
+Check((await RegistrationMessage("reminder-4","الغ كل تذكيراتي")).Contains("إلغاء 1"),"Explicit cancellation affects only pending reminders for this user");
+Check(!await ReminderDispatcher.DeliverOneDueAsync(resumedStore,reminderChannel,reminderCreated.AddMinutes(4),default),"Cancelled reminder is not sent");
 Check((await RegistrationMessage("r9","Hello","966500000056")).Contains("first and last name"),"English onboarding follows user language");
 Check((await RegistrationMessage("r10","My name is John Smith","966500000056")).Contains("John"),"English name saved");
 await using (var legacyProfile=await registrationStore.OpenSessionAsync("966500000057",default)) {
@@ -367,7 +386,7 @@ sealed class RecordingHandler : HttpMessageHandler
    var body = await request.Content.ReadAsStringAsync(ct);
    if (declaredLength is null || declaredLength != System.Text.Encoding.UTF8.GetByteCount(body))
        throw new Exception("Meta payload must have a known UTF-8 Content-Length before sending");
-   Bodies.Add(body); if (FailNext) { FailNext = false; return new(HttpStatusCode.ServiceUnavailable); } return new(HttpStatusCode.OK) { Content = new StringContent("{}") }; }
+   Bodies.Add(body); if (FailNext) { FailNext = false; return new(HttpStatusCode.ServiceUnavailable); } return new(HttpStatusCode.OK) { Content = new StringContent("{\"messages\":[{\"id\":\"wamid.synthetic\"}]}") }; }
 }
 sealed class TestEnvironment : IHostEnvironment
 {

@@ -10,6 +10,7 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
     public async Task HandleAsync(string rawPayload, CancellationToken ct)
     {
         using var json = JsonDocument.Parse(rawPayload);
+        await RecordReminderStatusesAsync(json.RootElement, ct);
         foreach (var message in ExtractTextMessages(json.RootElement))
         {
             // Meta may redeliver old messages long after the user stopped chatting.
@@ -51,6 +52,13 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
             {
                 state.PendingRegistrationReply = true; // Keep account lookups out of model memory.
                 reply = profileLookup;
+            }
+            else if ((await ReminderConversation.TryReplyAsync(store,state,message.Phone,message.Id,message.Text,message.SentAt,receivedAt,ct)) is { } reminderReply)
+            {
+                state.PendingRegistrationReply = true; // Reminder text is purpose-limited, not retained as assistant memory.
+                state.Transfer = null;
+                state.PendingReviewButton = null;
+                reply = reminderReply;
             }
             else if (IsWaitlistQuestion(message.Text))
             {
@@ -143,6 +151,23 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
             .Replace('5', '٥').Replace('6', '٦').Replace('7', '٧').Replace('8', '٨').Replace('9', '٩');
 
     private static string RedactPhone(string text) => Regex.Replace(text, @"[+＋]?[0-9٠-٩][0-9٠-٩ ()-]{7,}[0-9٠-٩]", "[رقم جوال]");
+
+    private async Task RecordReminderStatusesAsync(JsonElement root, CancellationToken ct)
+    {
+        if (!root.TryGetProperty("entry",out var entries) || entries.ValueKind!=JsonValueKind.Array) return;
+        foreach(var entry in entries.EnumerateArray())
+        foreach(var change in entry.GetProperty("changes").EnumerateArray())
+        {
+            var value=change.GetProperty("value");
+            if(!value.TryGetProperty("metadata",out var metadata)||!metadata.TryGetProperty("phone_number_id",out var number)
+               ||string.IsNullOrWhiteSpace(whatsapp.PhoneNumberId)||number.GetString()!=whatsapp.PhoneNumberId)continue;
+            if(!value.TryGetProperty("statuses",out var statuses)||statuses.ValueKind!=JsonValueKind.Array)continue;
+            foreach(var status in statuses.EnumerateArray())
+                if(status.TryGetProperty("id",out var id)&&id.ValueKind==JsonValueKind.String&&
+                   status.TryGetProperty("status",out var st)&&st.ValueKind==JsonValueKind.String)
+                    await store.RecordReminderStatusAsync(id.GetString()!,st.GetString()!,ct);
+        }
+    }
 
     private IEnumerable<(string Id, string Phone, string Text, DateTimeOffset SentAt)> ExtractTextMessages(JsonElement root)
     {

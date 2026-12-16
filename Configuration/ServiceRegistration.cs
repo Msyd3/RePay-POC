@@ -27,6 +27,7 @@ public static class ServiceRegistration
         services.AddScoped<WhatsAppOrchestrator>();
         services.AddSingleton<WebhookInboxQueue>();
         services.AddHostedService<WebhookInboxWorker>();
+        services.AddHostedService<ReminderWorker>();
         return services;
     }
 }

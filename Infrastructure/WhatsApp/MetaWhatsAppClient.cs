@@ -20,7 +20,10 @@ public sealed class MetaWhatsAppClient(HttpClient http, IOptions<RePayOptions> o
         using var response = await http.SendAsync(request, ct);
         await EnsureMetaSuccessAsync(response, ct);
     }
-    public async Task SendTextAsync(string to, string text, CancellationToken ct)
+    public async Task SendTextAsync(string to, string text, CancellationToken ct) =>
+        _ = await SendTextWithIdAsync(to, text, false, ct);
+    public Task<string?> SendReminderAsync(string to, string text, CancellationToken ct) => SendTextWithIdAsync(to, text, true, ct);
+    private async Task<string?> SendTextWithIdAsync(string to, string text, bool readId, CancellationToken ct)
     {
         using var request = new HttpRequestMessage(HttpMethod.Post, BuildMessagesUri());
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _options.MetaAccessToken);
@@ -29,6 +32,11 @@ public sealed class MetaWhatsAppClient(HttpClient http, IOptions<RePayOptions> o
         await request.Content.LoadIntoBufferAsync(ct);
         using var response = await http.SendAsync(request, ct);
         await EnsureMetaSuccessAsync(response, ct);
+        if (!readId) return null;
+        using var result = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+        return result.RootElement.TryGetProperty("messages", out var messages) && messages.ValueKind == JsonValueKind.Array
+            && messages.GetArrayLength() > 0 && messages[0].TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.String
+            ? id.GetString() : null;
     }
     private Uri BuildMessagesUri() => new($"{_options.MetaGraphBaseUrl.TrimEnd('/')}/{_options.MetaGraphApiVersion}/{_options.MetaPhoneNumberId}/messages");
     private static async Task EnsureMetaSuccessAsync(HttpResponseMessage response, CancellationToken ct)
