@@ -37,6 +37,8 @@ public sealed class ConversationState
     public DateTimeOffset? LastMessageAt { get; set; }
     public string? PendingMessageId { get; set; }
     public string? PendingReply { get; set; }
+    public bool PendingVoiceReply { get; set; }
+    public ServiceTaskState? ServiceTask { get; set; }
     public string? PendingFollowUp { get; set; }
     public int PendingReplyIndex { get; set; }
     public bool Welcomed { get; set; }

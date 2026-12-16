@@ -7,6 +7,8 @@ namespace RePay.WhatsAppPoc.Services;
 
 // This is a channel adapter, not a second agent. The channel-independent RePay core owns
 // the prompt, model and skills; WhatsApp only transports the conversation.
+public sealed record ServiceStatus(string Kind,string Status,bool ExecutionAllowed);
+public sealed record AgentChannelReply(string Reply,List<SourceOption>? Results,ServiceStatus? Service);
 public sealed class StudioAgentClient(HttpClient http, IOptions<RePayOptions> options) : IAgentProvider
 {
     private readonly RePayOptions _options = options.Value;
@@ -14,7 +16,10 @@ public sealed class StudioAgentClient(HttpClient http, IOptions<RePayOptions> op
     public bool IsConfigured => !string.IsNullOrWhiteSpace(_options.AgentCoreBaseUrl)
         && !string.IsNullOrWhiteSpace(_options.AgentChannelToken);
 
-    public async Task<string> ReplyAsync(string userText, CancellationToken ct)
+    public async Task<string> ReplyAsync(string userText, CancellationToken ct) =>
+        Format(await ReplyDetailedAsync(userText,ct));
+
+    public async Task<AgentChannelReply> ReplyDetailedAsync(string userText,CancellationToken ct)
     {
         using var request = new HttpRequestMessage(HttpMethod.Post,
             $"{_options.AgentCoreBaseUrl.TrimEnd('/')}/{_options.AgentChannelPath.Trim().TrimStart('/')}");
@@ -22,19 +27,17 @@ public sealed class StudioAgentClient(HttpClient http, IOptions<RePayOptions> op
         request.Content = JsonContent.Create(ConversationPayload(userText));
         using var response = await http.SendAsync(request, ct);
         response.EnsureSuccessStatusCode();
-        using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
-        var reply = json.RootElement.TryGetProperty("reply", out var value) ? value.GetString() : null;
-        if (string.IsNullOrWhiteSpace(reply)) throw new InvalidOperationException("RePay core returned an empty reply.");
-        if (!json.RootElement.TryGetProperty("results", out var results) || results.ValueKind != JsonValueKind.Array) return reply;
-        var cards = results.EnumerateArray().Take(3).Select((item, index) =>
-        {
-            var title = item.TryGetProperty("title", out var t) ? t.GetString() : null;
-            var url = item.TryGetProperty("url", out var u) ? u.GetString() : null;
-            return !string.IsNullOrWhiteSpace(title) && Uri.TryCreate(url, UriKind.Absolute, out var safe)
-                ? $"{index + 1}. {title}\n{safe}" : null;
-        }).Where(item => !string.IsNullOrWhiteSpace(item)).Select(item => item!);
-        var list = string.Join("\n\n", cards);
-        return string.IsNullOrWhiteSpace(list) ? reply : $"{reply}\n\n{list}";
+        var result=await response.Content.ReadFromJsonAsync<AgentChannelReply>(cancellationToken:ct);
+        if (result is null || string.IsNullOrWhiteSpace(result.Reply)) throw new InvalidOperationException("RePay core returned an empty reply.");
+        return result with { Results=SafeSources(result.Results) };
+    }
+    public static List<SourceOption> SafeSources(IEnumerable<SourceOption>? sources) => (sources??[])
+        .Where(o=>!string.IsNullOrWhiteSpace(o.Title)&&!ConversationMemory.IsSensitive(o.Title)&&Uri.TryCreate(o.Url,UriKind.Absolute,out var u)&&u.Scheme=="https"&&u.UserInfo.Length==0&&u.IsDefaultPort)
+        .Take(3).Select(o=>o with {Title=ConversationMemory.Redact(o.Title)}).ToList();
+    public static string Format(AgentChannelReply result)
+    {
+        var list=string.Join("\n\n",SafeSources(result.Results).Select((item,index)=>$"{index+1}. {item.Title}\n{item.Url}"));
+        return string.IsNullOrWhiteSpace(list)?result.Reply:$"{result.Reply}\n\n{list}";
     }
 
     // TransferConversation sends a redacted JSON envelope so every provider gets

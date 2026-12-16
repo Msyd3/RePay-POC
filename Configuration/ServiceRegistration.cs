@@ -11,6 +11,14 @@ public static class ServiceRegistration
             .ValidateOnStart();
         services.AddSingleton<IValidateOptions<RePayOptions>, RePayOptionsValidator>();
         services.AddHttpClient<MetaWhatsAppClient>();
+        services.AddHttpClient<MetaMediaClient>(client=>client.Timeout=TimeSpan.FromSeconds(30))
+            .RemoveAllLoggers()
+            .ConfigurePrimaryHttpMessageHandler(()=>new HttpClientHandler { AllowAutoRedirect=false });
+        services.AddHttpClient<AgentMediaClient>(client=>client.Timeout=TimeSpan.FromSeconds(110))
+            .RemoveAllLoggers()
+            .ConfigurePrimaryHttpMessageHandler(()=>new HttpClientHandler { AllowAutoRedirect=false });
+        services.AddScoped<MediaConversation>();
+        services.AddScoped<ServiceTaskConversation>();
         services.AddHttpClient<GroqAgentClient>(client => client.Timeout = TimeSpan.FromSeconds(15));
         services.AddHttpClient<GeminiAgentClient>(client => client.Timeout = TimeSpan.FromSeconds(15));
         // The core can research live sources, and upstream reasoning sometimes exceeds 25 seconds.

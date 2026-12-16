@@ -41,6 +41,31 @@ await using (var savedRegistration = await new ConversationStore(registrationOpt
 Check((await RegistrationMessage("r6","وش اسمي؟")).Contains("محمد السالم"),"Conversation reads name from the same account record");
 Check((await RegistrationMessage("r7","وش رقم جوالي؟")).Contains("XXXX"),"Conversation returns masked registered phone");
 Check((await RegistrationMessage("r8","What is the capital of Japan?"))=="Question answered","Registered user can chat freely without another prompt");
+// Media uses authenticated Meta download -> independent private RePay core.
+var mediaOptions=Options.Create(new RePayOptions { MetaAccessToken="fake",MetaPhoneNumberId="test",AgentCoreBaseUrl="https://core.example",AgentChannelToken="test" });
+var mediaHttp=new MediaTestHandler();
+var metaMedia=new MetaMediaClient(new HttpClient(mediaHttp),mediaOptions);
+var mediaCore=new AgentMediaClient(new HttpClient(mediaHttp),mediaOptions);
+var mediaConversation=new MediaConversation(metaMedia,mediaCore);
+Check(MetaMediaClient.SafeDownloadUrl("https://lookaside.fbsbx.com/whatsapp_business/attachments/x")&&!MetaMediaClient.SafeDownloadUrl("https://lookaside.fbsbx.com.evil.example/x"),"Media download host is strictly scoped");
+var interpreted=await mediaConversation.InterpretAsync("image","123","image/png","دور لي مثله","ar",default);
+Check(interpreted.Description=="حذاء أبيض"&&interpreted.Results?.Count==1,"Image reaches private agent core and returns grounded options");
+var commerce=new ConversationState{ServiceTask=new ServiceTaskState("order","حذاء",interpreted.Results!,DateTimeOffset.UtcNow.AddMinutes(5))};
+Check(ServiceTaskConversation.TrySelection(commerce,"الخيار ١",DateTimeOffset.UtcNow,out var selected)&&selected.Contains("https://shop.example/shoe")&&selected.Contains("ما تم حجز"),"Choosing a media or commerce option returns only provider handoff");
+Check(!ServiceTaskConversation.TrySelection(commerce,"حجز مؤكد",DateTimeOffset.UtcNow,out _),"No implicit confirmation from free-text approval");
+var mediaApp=new WhatsAppOrchestrator(new MetaWhatsAppClient(new HttpClient(registrationTransport),registrationOptions),registrationRouter,registrationStore,registrationStore,mediaConversation);
+string MediaPayload(string id,string kind,string mime,string phone=registrationPhone)
+{
+    var message=new Dictionary<string,object> { ["id"]=id,["from"]=phone,["timestamp"]=DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(),["type"]=kind,[kind]=new {id="123",mime_type=mime} };
+    return JsonSerializer.Serialize(new { entry=new[]{new { changes=new[]{new { value=new { metadata=new { phone_number_id="test" }, messages=new[]{message} } } } } } });
+}
+await mediaApp.HandleAsync(MediaPayload("media-image","image","image/png"),default);
+Check(registrationTransport.Bodies.Last().Contains("shop.example"),"Signed-channel image produces a reply with a real source option");
+mediaHttp.LastMime="audio/ogg";
+await mediaApp.HandleAsync(MediaPayload("media-audio","audio","audio/ogg"),default);
+using(var voiceText=JsonDocument.Parse(registrationTransport.Bodies.Last()))Check(voiceText.RootElement.GetProperty("text").GetProperty("body").GetString()=="Question answered","Transcribed audio follows the ordinary conversation path");
+await mediaConversation.SendVoiceAsync(registrationPhone,"هلا","ar",default);
+Check(mediaHttp.SentAudio,"Synthesized MP3 uploaded and sent using the media ID");
 // Exercise a real durable reminder through the authenticated conversation,
  // restart the store, advance a test clock by two minutes, and mock Meta only.
 var reminderCreated=DateTimeOffset.UtcNow;
@@ -398,4 +423,32 @@ sealed class MetaFailureHandler(string body) : HttpMessageHandler
 {
  protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) =>
      Task.FromResult(new HttpResponseMessage(HttpStatusCode.InternalServerError) { Content = new StringContent(body) });
+}
+
+
+sealed class MediaTestHandler : HttpMessageHandler
+{
+    public bool SentAudio {get;private set;}
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken ct)
+    {
+        if(request.Headers.Authorization?.Scheme!="Bearer")throw new Exception("Unauthenticated media request");
+        var path=request.RequestUri!.AbsolutePath;
+        HttpResponseMessage Json(object body)=>new(HttpStatusCode.OK){Content=new StringContent(JsonSerializer.Serialize(body),System.Text.Encoding.UTF8,"application/json")};
+        if(request.Method==HttpMethod.Get&&request.RequestUri.Host=="graph.facebook.com")
+            return Json(new {url="https://lookaside.fbsbx.com/test",mime_type=LastMime,file_size=20});
+        if(request.Method==HttpMethod.Get&&request.RequestUri.Host=="lookaside.fbsbx.com")
+            return new HttpResponseMessage(HttpStatusCode.OK){Content=new ByteArrayContent(new byte[20])};
+        if(path.EndsWith("/interpret"))
+        {
+            using var json=JsonDocument.Parse(await request.Content!.ReadAsStringAsync(ct));
+            return json.RootElement.GetProperty("kind").GetString()=="image"
+                ? Json(new { kind="image",description="حذاء أبيض",reply="حذاء رياضي",results=new[]{new {title="حذاء",url="https://shop.example/shoe"}} })
+                : Json(new {kind="audio",transcript="What is the capital of Japan?"});
+        }
+        if(path.EndsWith("/speak"))return Json(new {mime="audio/mpeg",data=Convert.ToBase64String(new byte[20])});
+        if(path.EndsWith("/media"))return Json(new {id="456"});
+        if(path.EndsWith("/messages")){SentAudio=true;return Json(new {messages=new[]{new {id="sent"}}});}
+        throw new Exception("Unexpected media request");
+    }
+    public string LastMime {get;set;}="image/png";
 }

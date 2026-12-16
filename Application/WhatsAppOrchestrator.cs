@@ -3,7 +3,7 @@ using System.Text.RegularExpressions;
 
 namespace RePay.WhatsAppPoc.Services;
 
-public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, AgentRouter agent, ConversationStore store, IUserProfileDirectory userProfiles)
+public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, AgentRouter agent, ConversationStore store, IUserProfileDirectory userProfiles, MediaConversation? media = null, ServiceTaskConversation? services = null)
 {
     private static readonly TimeSpan MaxIncomingAge = TimeSpan.FromMinutes(5);
 
@@ -11,8 +11,9 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
     {
         using var json = JsonDocument.Parse(rawPayload);
         await RecordReminderStatusesAsync(json.RootElement, ct);
-        foreach (var message in ExtractTextMessages(json.RootElement))
+        foreach (var incoming in ExtractTextMessages(json.RootElement))
         {
+            var message=incoming;
             // Meta may redeliver old messages long after the user stopped chatting.
             // Acknowledge those webhooks without replying or changing conversation state.
             var receivedAt = DateTimeOffset.UtcNow;
@@ -33,9 +34,59 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
                 state.AwaitingNameChange = false;
             string reply;
             var retry = state.PendingMessageId == message.Id && state.PendingReply is not null;
-            if (!retry) { ConversationLifecycle.Expire(state, DateTimeOffset.UtcNow); state.PendingFollowUp = null; state.PendingReplyIndex = 0; state.PendingRegistrationReply = false; }
+            if (!retry) { ConversationLifecycle.Expire(state, DateTimeOffset.UtcNow); state.PendingFollowUp = null; state.PendingReplyIndex = 0; state.PendingRegistrationReply = false; state.PendingVoiceReply=false; }
+            string? mediaReply=null;
+            if (!retry && message.Kind is ("audio" or "image"))
+            {
+                // An authenticated sender must finish registration before any
+                // attachment is sent to the media-understanding provider.
+                if(!NameConversation.TryFullName(state.Name??"",out _))
+                {
+                    RegistrationConversation.TryReply(state,"[attachment]",receivedAt,out mediaReply);
+                    state.PendingRegistrationReply=true;
+                }
+                else if(media is null)
+                {
+                    mediaReply=state.Language=="en"?"Media is not available yet. Please send text.":"الوسائط غير متاحة الآن، أرسل طلبك نصيًا.";
+                    state.PendingRegistrationReply=true;
+                }
+                else
+                {
+                    try
+                    {
+                        if(ConversationMemory.IsSensitive(message.Text))throw new InvalidOperationException("Sensitive attachment caption");
+                        var interpreted=await media.InterpretAsync(message.Kind,message.MediaId!,message.Mime??"",message.Text,state.PreferredReplyLanguage,ct);
+                        if(interpreted.Kind!=message.Kind)throw new InvalidOperationException("Invalid interpretation");
+                        if(message.Kind=="audio")
+                        {
+                            if(string.IsNullOrWhiteSpace(interpreted.Transcript))throw new InvalidOperationException("Empty transcription");
+                            message.Text=interpreted.Transcript;
+                            // The usual sensitive-input, reminder, service and
+                            // transfer review paths handle the transcription.
+                        }
+                        else
+                        {
+                            state.Transfer=null;state.PendingReviewButton=null;state.ServiceTask=null;
+                            var description=ConversationMemory.Redact(interpreted.Description??"");
+                            var options=StudioAgentClient.SafeSources(interpreted.Results);
+                            message.Text=string.IsNullOrWhiteSpace(description)?"[image]":"Image / صورة: "+description;
+                            state.PendingRegistrationReply=string.IsNullOrWhiteSpace(description);
+                            mediaReply=StudioAgentClient.Format(new AgentChannelReply(interpreted.Reply??"ما قدرت أفهم الصورة، جرّب صورة أوضح.",options,null));
+                            if(options.Count>0&&!state.PendingRegistrationReply)
+                                state.ServiceTask=new ServiceTaskState("order",description,options,receivedAt.AddMinutes(30));
+                        }
+                    }
+                    catch when(!ct.IsCancellationRequested)
+                    {
+                        state.PendingRegistrationReply=true;
+                        mediaReply=state.Language=="en"?"I couldn't process that photo or voice note. Please retry with a clear image or a shorter recording; don't share sensitive information.":"ما قدرت أعالج الصورة أو المقطع الصوتي. جرب صورة أوضح أو مقطع أقصر، ولا ترسل بيانات حساسة.";
+                    }
+                }
+            }
             if (retry)
                 reply = state.PendingReply!;
+            else if(mediaReply is not null)
+                reply=mediaReply;
             else if (ConversationMemory.IsForgetRequest(message.Text))
             {
                 ConversationMemory.Forget(state);
@@ -60,6 +111,10 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
                 state.PendingReviewButton = null;
                 reply = reminderReply;
             }
+            else if (IsStandaloneVoiceRequest(message.Text)&&state.Turns.LastOrDefault(t=>t.Role=="assistant") is { } prior)
+            {
+                reply=prior.Text;state.PendingVoiceReply=media is not null;
+            }
             else if (IsWaitlistQuestion(message.Text))
             {
                 var waitlistNumber = await store.EnsureWaitlistNumberAsync(message.Phone, ct);
@@ -68,7 +123,12 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
             else
             {
                 ConversationMemory.Observe(state, message.Text);
-                reply = await TransferConversation.ReplyAsync(state, message.Text, agent, ct);
+                // Contacts and financial requests still use their dedicated review
+                // flow, never selecting a commerce result from another task.
+                if(message.Text.StartsWith("contact:")||TransferConversation.IsTransferRequest(message.Text))state.ServiceTask=null;
+                var service=state.Transfer is null&&services is not null&&!TransferConversation.IsTransferRequest(message.Text)&&!NameConversation.IsRequest(message.Text)&&!message.Text.StartsWith("contact:")?await services.TryReplyAsync(state,message.Text,ct):null;
+                reply=service??await TransferConversation.ReplyAsync(state,message.Text,agent,ct);
+                if(media is not null&&state.Transfer is null&&!state.PendingRegistrationReply&&IsVoiceRequest(message.Text))state.PendingVoiceReply=true;
             }
             reply = ConversationLifecycle.Format(reply);
             if (state.PendingFollowUp is not null) state.PendingFollowUp = ConversationLifecycle.Format(state.PendingFollowUp);
@@ -112,6 +172,17 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
                 state.PendingReplyIndex = 2;
                 await session.SaveAsync(ct);
             }
+            if(state.PendingVoiceReply)
+            {
+                // Text is already delivered; at-most-once best-effort audio.
+                state.PendingVoiceReply=false;
+                await session.SaveAsync(ct);
+                if(media is not null && state.Transfer is null && !ConversationMemory.IsSensitive(reply))
+                {
+                    try { await media.SendVoiceAsync(message.Phone,reply,state.PreferredReplyLanguage??state.Language,ct); }
+                    catch when(!ct.IsCancellationRequested) { /* The text reply remains available. */ }
+                }
+            }
             var now = DateTimeOffset.UtcNow;
             if (state.LastMessageAt is null || now - state.LastMessageAt >= ConversationLifecycle.IdleTimeout) state.ConversationCount++;
             state.LastMessageAt = now;
@@ -121,7 +192,7 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
             state.PendingReviewButton = null;
             // Keep ordinary chat context only; never put sensitive values or transfer
             // review links in the general assistant's durable memory.
-            if (!state.PendingRegistrationReply && state.Transfer is null && !message.Text.StartsWith("contact:") && !NameConversation.IsRequest(message.Text) && !ConversationMemory.IsForgetRequest(message.Text) && !ConversationMemory.IsSensitive(message.Text))
+            if (!state.PendingRegistrationReply && state.Transfer is null && !(retry && message.Kind!="text") && !message.Text.StartsWith("contact:") && !NameConversation.IsRequest(message.Text) && !ConversationMemory.IsForgetRequest(message.Text) && !ConversationMemory.IsSensitive(message.Text))
             {
                 state.Turns.Add(new ChatTurn("user", ConversationMemory.Redact(message.Text)));
                 state.Turns.Add(new ChatTurn("assistant", ConversationMemory.Redact(reply)));
@@ -145,6 +216,8 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
             || Regex.IsMatch(normalized, @"^(?:(?:كم|وش|ايش|وين|ما هو|what is|where is|what's)\s+)?(?:رقمي|دوري|ترتيبي|مركزي|my (?:rank|position|number))(?:\s+(?:الحين|الان|اليوم|now|today))?[؟?!.]?\s*$", RegexOptions.IgnoreCase);
     }
 
+    private static bool IsStandaloneVoiceRequest(string text)=>text.Length<=45&&Regex.IsMatch(text.Trim(),@"^(?:ممكن\s+)?(?:(?:رد|جاوب|ارسل|أرسل)\s*(?:علي|لي)?\s*(?:بالصوت|صوتي|صوت)|voice reply|reply in voice|send a voice note)[؟?!.]?$",RegexOptions.IgnoreCase);
+    private static bool IsVoiceRequest(string text)=>Regex.IsMatch(text,@"(?:رد|جاوب|ارسل|أرسل)\s*(?:علي|لي)?\s*(?:بالصوت|صوتي|صوت)|(?:voice reply|reply (?:in|with) (?:a )?voice|send (?:a )?voice (?:note|reply))",RegexOptions.IgnoreCase);
     private static string ToArabicDigits(long number) =>
         number.ToString(System.Globalization.CultureInfo.InvariantCulture)
             .Replace('0', '٠').Replace('1', '١').Replace('2', '٢').Replace('3', '٣').Replace('4', '٤')
@@ -169,7 +242,7 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
         }
     }
 
-    private IEnumerable<(string Id, string Phone, string Text, DateTimeOffset SentAt)> ExtractTextMessages(JsonElement root)
+    private IEnumerable<(string Id, string Phone, string Text, DateTimeOffset SentAt, string Kind, string? MediaId, string? Mime)> ExtractTextMessages(JsonElement root)
     {
         if (!root.TryGetProperty("entry", out var entries)) yield break;
         foreach (var entry in entries.EnumerateArray())
@@ -191,16 +264,26 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
                 if (string.IsNullOrWhiteSpace(id.GetString()) || string.IsNullOrWhiteSpace(from.GetString())) continue;
                 var sentAt = DateTimeOffset.FromUnixTimeSeconds(seconds);
                 if (message.TryGetProperty("text", out var text) && text.TryGetProperty("body", out var body))
-                    yield return (id.GetString()!, from.GetString()!, body.GetString()!, sentAt);
+                    yield return (id.GetString()!, from.GetString()!, body.GetString()!, sentAt,"text",null,null);
                 else if (message.TryGetProperty("interactive", out var interactive) && interactive.TryGetProperty("button_reply", out var button) && button.TryGetProperty("id", out var buttonId))
-                    yield return (id.GetString()!, from.GetString()!, buttonId.GetString()!, sentAt);
+                    yield return (id.GetString()!, from.GetString()!, buttonId.GetString()!, sentAt,"text",null,null);
+                else if(message.TryGetProperty("type",out var mediaType)&&mediaType.ValueKind==JsonValueKind.String&&mediaType.GetString() is ("image" or "audio"))
+                {
+                    var kind=mediaType.GetString()!;
+                    if(message.TryGetProperty(kind,out var attachment)&&attachment.TryGetProperty("id",out var mediaId)&&mediaId.ValueKind==JsonValueKind.String)
+                    {
+                        var caption=attachment.TryGetProperty("caption",out var c)&&c.ValueKind==JsonValueKind.String?c.GetString()??"":"";
+                        var mime=attachment.TryGetProperty("mime_type",out var m)&&m.ValueKind==JsonValueKind.String?m.GetString():"";
+                        yield return (id.GetString()!,from.GetString()!,caption,sentAt,kind,mediaId.GetString(),mime);
+                    }
+                }
                 else if (message.TryGetProperty("contacts", out var contacts) && contacts.GetArrayLength() > 0)
                 {
-                    if (contacts.GetArrayLength() != 1) { yield return (id.GetString()!, from.GetString()!, "multiple_contacts", sentAt); continue; }
+                    if (contacts.GetArrayLength() != 1) { yield return (id.GetString()!, from.GetString()!, "multiple_contacts", sentAt,"text",null,null); continue; }
                     var contact = contacts[0];
                     var name = contact.TryGetProperty("name", out var n) && n.TryGetProperty("formatted_name", out var full) ? full.GetString() : "جهة اتصال";
                     var phone = contact.TryGetProperty("phones", out var phones) && phones.GetArrayLength() == 1 && phones[0].TryGetProperty("phone", out var number) ? number.GetString() : "";
-                    yield return (id.GetString()!, from.GetString()!, $"contact:{name} {phone}".Trim(), sentAt);
+                    yield return (id.GetString()!, from.GetString()!, $"contact:{name} {phone}".Trim(), sentAt,"text",null,null);
                 }
             }
         }

@@ -26,6 +26,12 @@ public static class TransferConversation
         var englishRequest = Regex.IsMatch(input.Trim(), @"^(?:what|how|why|when|can|send|transfer|change|edit|update|hello|hi|hey)\b", RegexOptions.IgnoreCase);
         if (ar > 0 || en > 0) s.Language = ar > 0 && !englishRequest ? "ar" : "en";
     }
+    public static bool IsTransferRequest(string input)
+    {
+        var text=ConversationLifecycle.EnglishDigits(NameConversation.Normalize(input));
+        return !input.TrimEnd().EndsWith('?') && !input.TrimEnd().EndsWith('؟') &&
+            Regex.IsMatch(text, @"^(?:(?:لو سمحت|ممكن|ابي|ابغى|اريد|ودي|please|i want to)\s+)*(?:(?:حول|حوله|احول|transfer)(?:$|\s+(?:\d|فلوس\b|مبلغ\b|money\b|cash\b|ل(?!ي\b)\S+|الى\s+|to\s+))|(?:ابي|ابغى|اريد|ودي)\s+تحويل$|تحويل\s+(?:مالي|مبلغ|فلوس|\d|ل\S+)|(?:ارسل|ابعث|send)\s+(?:فلوس\b|مبلغ\b|money\b|cash\b|\d+\s*(?:ريال|sar|to\b|ل\S+)|.{1,50}\s+\d+\s*(?:ريال|sar)\b))", RegexOptions.IgnoreCase);
+    }
     public static async Task<string> ReplyAsync(ConversationState s, string input, AgentRouter agent, CancellationToken ct)
     {
         var identityReply = (s.AwaitingNameChange || s.Transfer?.RequestedField is "sender" or "recipientName") && ServiceConversation.TryGetName(input, out _);
@@ -47,8 +53,7 @@ public static class TransferConversation
         }
         var contact = input.StartsWith("contact:", StringComparison.Ordinal);
         if (input == "multiple_contacts") return Say(s, "شارك جهة اتصال واحدة وحدد المستفيد", "Please share one contact and specify the recipient");
-        var start = !input.TrimEnd().EndsWith('?') && !input.TrimEnd().EndsWith('؟') &&
-            Regex.IsMatch(text, @"^(?:(?:لو سمحت|ممكن|ابي|ابغى|اريد|ودي|please|i want to)\s+)*(?:(?:حول|حوله|احول|transfer)(?:$|\s+(?:\d|فلوس\b|مبلغ\b|money\b|cash\b|ل(?!ي\b)\S+|الى\s+|to\s+))|(?:ابي|ابغى|اريد|ودي)\s+تحويل$|تحويل\s+(?:مالي|مبلغ|فلوس|\d|ل\S+)|(?:ارسل|ابعث|send)\s+(?:فلوس\b|مبلغ\b|money\b|cash\b|\d+\s*(?:ريال|sar|to\b|ل\S+)|.{1,50}\s+\d+\s*(?:ريال|sar)\b))", RegexOptions.IgnoreCase);
+        var start = IsTransferRequest(input);
         var cancel = Regex.IsMatch(text, @"^(?:الغاء|الغها|كنسل|وقف|توقف|خلاص|cancel|stop|no|ما ابي احول|ما ابغى احول|لا تحول|don't send|do not send|don't transfer)$", RegexOptions.IgnoreCase);
         var profile = NameConversation.IsRequest(input) || Regex.IsMatch(text, @"^(?:(?:please|i want to)\s+)?(?:change|edit|update)\s+my name\b|^my name is\s", RegexOptions.IgnoreCase);
         var nameAnswer = !cancel && !numericReply && (s.AwaitingNameChange || draft?.RequestedField is "sender" or "recipientName") &&
