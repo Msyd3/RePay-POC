@@ -13,6 +13,10 @@ Check(pgUri.Host == "localhost" && pgUri.Port == 5433 && pgUri.Username == "test
     "Hosted PostgreSQL URI is normalized");
 var pgNative = PostgresConnectionStrings.Parse("Host=localhost;Database=chat;Username=test;Password=test");
 Check(pgNative.Database == "chat", "Native PostgreSQL connection string remains supported");
+Check(ChatTableNames.Qualify("repay_chat", "repay_conversations") == "\"repay_chat\".\"repay_conversations\"", "Chat table names are explicitly schema-qualified");
+Check(ChatTableNames.Qualify("", "repay_webhook_inbox") == "repay_webhook_inbox", "SQLite/default schema uses unqualified table");
+try { ChatTableNames.Qualify("repay_chat;DROP", "repay_conversations"); throw new Exception("Invalid schema accepted"); }
+catch (ArgumentException) { Console.WriteLine("PASS Invalid schema rejected"); }
 var provider = new TestProvider();
 var router = new AgentRouter([provider], NullLogger<AgentRouter>.Instance);
 Task<string> Reply(ConversationState s, string text) => TransferConversation.ReplyAsync(s, text, router, default);
