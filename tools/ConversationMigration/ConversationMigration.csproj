@@ -7,5 +7,6 @@
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="Npgsql" Version="10.0.3" />
+    <Compile Include="../../Infrastructure/Persistence/PostgresConnectionStrings.cs" Link="PostgresConnectionStrings.cs" />
   </ItemGroup>
 </Project>
