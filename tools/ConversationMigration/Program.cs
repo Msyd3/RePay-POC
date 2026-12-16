@@ -24,8 +24,8 @@ var tables = new (string Name, string Key, (string Name, NpgsqlDbType Type)[] Co
 
 try
 {
-    await using var source = new NpgsqlConnection(sourceString);
-    await using var target = new NpgsqlConnection(targetString);
+    await using var source = new NpgsqlConnection(RePay.WhatsAppPoc.Services.PostgresConnectionStrings.Parse(sourceString).ConnectionString);
+    await using var target = new NpgsqlConnection(RePay.WhatsAppPoc.Services.PostgresConnectionStrings.Parse(targetString).ConnectionString);
     await source.OpenAsync();
     await target.OpenAsync();
     await using var sourceTx = await source.BeginTransactionAsync(IsolationLevel.RepeatableRead);
