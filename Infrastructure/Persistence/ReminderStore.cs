@@ -57,12 +57,12 @@ public sealed partial class ConversationStore
     private static ScheduledReminder ReadReminder(System.Data.Common.DbDataReader r) =>
         new(r.GetString(0),r.GetString(1),r.GetString(2),DateTimeOffset.Parse(r.GetString(3),CultureInfo.InvariantCulture),r.GetString(4),r.GetString(5));
 
-    public async Task FinishReminderAsync(string id,string? providerId,CancellationToken ct)
+    public async Task FinishReminderAsync(string id,string? providerId,CancellationToken ct,bool rejected=false)
     {
         await using var db=CreateConnection(); await db.OpenAsync(ct);
         await using var cmd=db.CreateCommand();
         cmd.CommandText=$"UPDATE {SchemaPrefix}repay_reminders SET status=@state,provider_message_id=@provider,body='' WHERE id=@id AND status='sending'";
-        Add(cmd,"state",string.IsNullOrWhiteSpace(providerId)?"uncertain":"accepted");
+        Add(cmd,"state",rejected?"failed":string.IsNullOrWhiteSpace(providerId)?"uncertain":"accepted");
         Add(cmd,"provider",providerId??""); Add(cmd,"id",id); await cmd.ExecuteNonQueryAsync(ct);
     }
 

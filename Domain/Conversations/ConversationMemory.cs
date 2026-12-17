@@ -67,6 +67,7 @@ public static class ConversationMemory
     public static void Forget(ConversationState state)
     {
         state.ServiceTask=null;
+        state.ReminderDraft=null;
         state.Turns.Clear();
         state.Preferences.Clear();
         state.PreferredReplyLanguage=null;

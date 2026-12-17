@@ -141,6 +141,14 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
                 {
                     state.PendingSources=StudioAgentClient.SafeSources(service is not null?services!.LastSources:agent.LastSources);
                     state.PendingSourceFollowUp=service is not null?services!.LastFollowUp:agent.LastFollowUp;
+                    // Only suggest a reminder if the verified event can actually be scheduled.
+                    if(service is null&&state.PendingSources.Count>0&&state.PendingSourceFollowUp is { } hint
+                        && Regex.IsMatch(hint,@"(?:اذكرك|أذكّرك|أذكرك|remind|reminder)",RegexOptions.IgnoreCase))
+                    {
+                        if(ReminderConversation.TryOfferMatch(state,reply,hint,receivedAt,out var reminderQuestion))
+                            state.PendingSourceFollowUp=reminderQuestion;
+                        else state.PendingSourceFollowUp=null;
+                    }
                     if(service is null&&agent.LastService is {Kind: "booking" or "order"} task&&state.PendingSources.Count>0)
                         state.ServiceTask=new ServiceTaskState(task.Kind,ConversationMemory.Redact(message.Text),state.PendingSources.ToList(),receivedAt.AddMinutes(30));
                 }
@@ -213,7 +221,7 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
             if(state.PendingSourceFollowUp is { } followUp)
             {
                 state.PendingSourceFollowUp=null;await session.SaveAsync(ct);
-                if(state.Transfer is null)try{await whatsapp.SendTextAsync(message.Phone,followUp,ct);}catch when(!ct.IsCancellationRequested){}
+                if(state.Transfer is null)try{await whatsapp.SendTextAsync(message.Phone,followUp,ct);}catch when(!ct.IsCancellationRequested){if(state.ReminderDraft is {Offer:true})state.ReminderDraft=null;}
             }
             if(state.PendingImages is {Count:>0})
             {

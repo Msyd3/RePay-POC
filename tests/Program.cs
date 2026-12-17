@@ -125,6 +125,25 @@ await mediaApp.HandleAsync(MediaPayload("media-audio","audio","audio/ogg"),defau
 using(var voiceText=JsonDocument.Parse(registrationTransport.Bodies.Last()))Check(voiceText.RootElement.GetProperty("text").GetProperty("body").GetString()=="Question answered","Transcribed audio follows the ordinary conversation path");
 await mediaConversation.SendVoiceAsync(registrationPhone,"هلا","ar",default);
 Check(mediaHttp.SentAudio,"Synthesized MP3 uploaded and sent using the media ID");
+// Colloquial reminder requests and follow-up replies use the durable scheduler,
+ // not the general model. Test with synthetic registered account, never live Meta.
+var naturalReminderPhone="966500000060";
+await using(var named=await registrationStore.OpenSessionAsync(naturalReminderPhone,default)){named.State.Name="علي التذكير";await named.SaveAsync(default);}
+var naturalResponse=await RegistrationMessage("natural-reminder","ابيك تذكرني بعد دقيقتين اشرب موية",naturalReminderPhone);
+Check(naturalResponse.Contains("بذكّرك")&&naturalResponse.Contains("اشرب موية"),"Saudi colloquial reminder reaches durable scheduler");
+var incompleteResponse=await RegistrationMessage("reminder-body-first","ابغى تذكرني اراجع الاجتماع",naturalReminderPhone);
+Check(incompleteResponse.Contains("متى"),"Reminder missing time asks a focused question");
+var completeResponse=await RegistrationMessage("reminder-time-second","بعد خمس دقايق",naturalReminderPhone);
+Check(completeResponse.Contains("بذكّرك")&&completeResponse.Contains("اراجع الاجتماع"),"Relative time follow-up preserves pending reminder body");
+Check((await RegistrationMessage("reminder-time-first","ذكرني بعد دقيقتين",naturalReminderPhone)).Contains("وش تبي"),"Reminder missing body asks for action");
+Check((await RegistrationMessage("reminder-body-second","اشرب موية",naturalReminderPhone)).Contains("بذكّرك"),"Action follow-up uses already requested time");
+var offerState=new ConversationState{Name="علي التذكير"};
+var offerNow=new DateTimeOffset(2026,12,17,15,0,0,TimeSpan.FromHours(3));
+Check(ReminderConversation.TryOfferMatch(offerState,"الهلال يلعب ضد أبها الخميس 17 ديسمبر في المملكة أرينا. الساعة 7 مساءً بتوقيت الرياض.","تبي أذكّرك قبل المباراة؟",offerNow,out var offerQuestion)&&offerQuestion!.Contains("نص ساعة")&&offerState.ReminderDraft?.DueAt==offerNow.AddHours(3.5),"Verified match offers 30-minute reminder in Riyadh");
+var sportsConfirmation=await ReminderConversation.TryReplyAsync(registrationStore,offerState,naturalReminderPhone,"synthetic-match-reminder","ايه",offerNow,offerNow,default);
+Check(sportsConfirmation!.Contains("18:30")&&offerState.ReminderDraft is null,"Affirmative reply durably schedules confirmed match reminder at 18:30");
+Check(!ReminderConversation.TryOfferMatch(offerState,"الهلال يلعب ضد أبها الخميس 17 ديسمبر. الساعة 7 مساءً.","تبي أذكّرك قبل المباراة؟",offerNow,out _),"Timezone-ambiguous match cannot create a reminder offer");
+await registrationStore.CancelRemindersAsync(naturalReminderPhone,default);
 // Exercise a real durable reminder through the authenticated conversation,
  // restart the store, advance a test clock by two minutes, and mock Meta only.
 var reminderCreated=DateTimeOffset.UtcNow;
