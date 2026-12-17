@@ -24,6 +24,17 @@ public sealed class MetaWhatsAppClient(HttpClient http, IOptions<RePayOptions> o
     public async Task SendSourceAsync(string to,SourceOption option,int number,string language,CancellationToken ct)
     {
         if(!StudioAgentClient.SafeSourceUrl(option.Url))throw new InvalidOperationException("Unsafe source URL");
+        if(StudioAgentClient.SafeCard(option.Card) is { } card)
+        {
+            var detailPrefix=number>0?$"{number}. ":"";
+            if(card.Data is not null)
+            {
+                try{await SendGeneratedCardAsync(to,Convert.FromBase64String(card.Data),detailPrefix+option.Title,ct);return;}
+                catch(HttpRequestException ex) when(!ct.IsCancellationRequested&&ex.StatusCode is not null){}
+                catch(InvalidOperationException) when(!ct.IsCancellationRequested){}
+            }
+            await SendTextAsync(to,detailPrefix+card.Caption,ct);return;
+        }
         var caption=(number>0?$"{number}. ":"")+option.Title+"\n"+new Uri(option.Url).Host.Replace("www.","");
         var label=language=="en"?"Open source":"فتح المصدر";
         var hasPhoto=StudioAgentClient.SafeImageUrl(option.Image);
@@ -62,6 +73,22 @@ public sealed class MetaWhatsAppClient(HttpClient http, IOptions<RePayOptions> o
         await request.Content.LoadIntoBufferAsync(ct);
         using var response=await http.SendAsync(request,ct);
         await EnsureMetaSuccessAsync(response,ct);
+    }
+    private async Task SendGeneratedCardAsync(string to,byte[] image,string caption,CancellationToken ct)
+    {
+        if(image.Length is <24 or >450000||caption.Length>1024)throw new InvalidOperationException("Invalid generated card");
+        using var upload=new HttpRequestMessage(HttpMethod.Post,$"{_options.MetaGraphBaseUrl.TrimEnd('/')}/{_options.MetaGraphApiVersion}/{_options.MetaPhoneNumberId}/media");
+        upload.Headers.Authorization=new AuthenticationHeaderValue("Bearer",_options.MetaAccessToken);
+        using var form=new MultipartFormDataContent();
+        form.Add(new StringContent("whatsapp"),"messaging_product");
+        form.Add(new StringContent("image/png"),"type");
+        using var file=new ByteArrayContent(image);file.Headers.ContentType=new MediaTypeHeaderValue("image/png");form.Add(file,"file","repay-flight.png");
+        upload.Content=form;
+        using var response=await http.SendAsync(upload,ct);await EnsureMetaSuccessAsync(response,ct);
+        using var json=JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
+        var id=json.RootElement.TryGetProperty("id",out var value)&&value.ValueKind==JsonValueKind.String?value.GetString():null;
+        if(id is null||!System.Text.RegularExpressions.Regex.IsMatch(id,@"^[0-9]{1,32}$"))throw new InvalidOperationException("Invalid card media ID");
+        await SendPayloadAsync(new {messaging_product="whatsapp",to,type="image",image=new {id,caption}},ct);
     }
     public async Task SendImageAsync(string to,string imageUrl,string caption,CancellationToken ct)
     {

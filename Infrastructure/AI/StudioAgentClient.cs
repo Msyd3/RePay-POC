@@ -45,7 +45,23 @@ public sealed class StudioAgentClient(HttpClient http, IOptions<RePayOptions> op
     public static string? SafeFollowUp(string? value)=>!string.IsNullOrWhiteSpace(value)&&value.Length<=160&&!ConversationMemory.IsSensitive(value)&&!value.Contains("https://")?value.Trim():null;
     public static List<SourceOption> SafeSources(IEnumerable<SourceOption>? sources) => (sources??[])
         .Where(o=>!string.IsNullOrWhiteSpace(o.Title)&&!ConversationMemory.IsSensitive(o.Title)&&Uri.TryCreate(o.Url,UriKind.Absolute,out var u)&&SafeSourceUrl(o.Url))
-        .Take(3).Select(o=>o with {Title=ConversationMemory.Redact(o.Title).Trim(),Domain=new Uri(o.Url).Host.Replace("www.",""),Image=SafeImageUrl(o.Image)?o.Image:null}).ToList();
+        .Take(3).Select(o=>o with {Title=ConversationMemory.Redact(o.Title).Trim(),Domain=new Uri(o.Url).Host.Replace("www.",""),Image=SafeImageUrl(o.Image)?o.Image:null,Card=SafeCard(o.Card)}).ToList();
+    // Only authenticated core-created raster cards may use this path.
+    // Keep the text fallback if rendering failed; never download arbitrary images.
+    public static GeneratedCard? SafeCard(GeneratedCard? card)
+    {
+        if(card is null||card.Kind!="flight"||string.IsNullOrWhiteSpace(card.Caption)||card.Caption.Length>950
+            ||ConversationMemory.IsSensitive(card.Caption)||Regex.IsMatch(card.Caption,@"https?://",RegexOptions.IgnoreCase))return null;
+        var data=card.Data;
+        if(!string.IsNullOrWhiteSpace(data))
+        {
+            if(data.Length>600000||!data.StartsWith("iVBORw0KGgo",StringComparison.Ordinal))data=null;
+            else try { var bytes=Convert.FromBase64String(data);if(bytes.Length<24||bytes.Length>450000||!bytes.AsSpan(0,8).SequenceEqual(new byte[]{137,80,78,71,13,10,26,10}))data=null; }
+            catch(FormatException){data=null;}
+        }
+        return new(card.Kind,card.Caption,data);
+    }
+    public static SourceOption PersistedOption(SourceOption o)=>o with { Card=o.Card is null?null:o.Card with {Data=null} };
     public static string Format(AgentChannelReply result) => result.Reply.Trim();
 
     // TransferConversation sends a redacted JSON envelope so every provider gets

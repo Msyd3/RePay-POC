@@ -5,7 +5,8 @@ using Microsoft.Extensions.Options;
 
 namespace RePay.WhatsAppPoc.Services;
 
-public sealed record SourceOption(string Title,string Url,string? Domain=null,string? Image=null);
+public sealed record GeneratedCard(string Kind,string Caption,string? Data=null);
+public sealed record SourceOption(string Title,string Url,string? Domain=null,string? Image=null,GeneratedCard? Card=null);
 public sealed record MediaInterpretation(string Kind,string? Transcript,string? Description,string? Reply,List<SourceOption>? Results,string? Language,string? FollowUp=null);
 public sealed record VoiceResult(string Mime,string Data);
 public sealed class AgentMediaClient(HttpClient http,IOptions<RePayOptions> options)

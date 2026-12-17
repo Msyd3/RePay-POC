@@ -87,6 +87,25 @@ Check(interpreted.Description=="حذاء أبيض"&&interpreted.Results?.Count==
 var commerce=new ConversationState{ServiceTask=new ServiceTaskState("order","حذاء",interpreted.Results!,DateTimeOffset.UtcNow.AddMinutes(5))};
 Check(ServiceTaskConversation.TrySelection(commerce,"الخيار ١",DateTimeOffset.UtcNow,out var selected)&&selected.Contains("https://shop.example/shoe")&&selected.Contains("ما تم حجز"),"Choosing a media or commerce option returns only provider handoff");
 Check(!ServiceTaskConversation.TrySelection(commerce,"حجز مؤكد",DateTimeOffset.UtcNow,out _),"No implicit confirmation from free-text approval");
+// A RePay-generated flight image is uploaded privately to Meta, not linked
+// to an arbitrary source image. Selection must preserve the displayed number.
+var samplePng="iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jQXYAAAAASUVORK5CYII=";
+var flightLink="https://www.google.com/travel/flights?hl=en";
+var firstFlight=new SourceOption("Saudia · RUH–LHR · 1750 SAR",flightLink,Card:new("flight","1750 SAR | RUH 2027-01-05 03:10 → LHR 2027-01-05 07:30",samplePng));
+var secondFlight=new SourceOption("Saudia · RUH–LHR · 1950 SAR",flightLink,Card:new("flight","1950 SAR | RUH 2027-01-05 08:00 → LHR 2027-01-05 12:20",samplePng));
+var cards=StudioAgentClient.SafeSources([firstFlight,secondFlight]);
+Check(cards.Count==2&&cards[0].Card?.Data==samplePng,"Trusted flight card retains validated PNG and structured caption");
+Check(StudioAgentClient.SafeCard(new("flight","Fallback","not-a-png"))?.Data is null,"Malformed generated card falls back to readable text");
+var flightTransport=new GeneratedCardHandler();
+var flightChannel=new MetaWhatsAppClient(new HttpClient(flightTransport),registrationOptions);
+await flightChannel.SendSourceAsync(registrationPhone,cards[0],1,"ar",default);
+Check(flightTransport.Uploads==1&&flightTransport.Bodies.Count==1&&flightTransport.Bodies[0].Contains("\"id\":\"999\"")&&!flightTransport.Bodies[0].Contains("https://"),"Flight card sends private PNG media ID with no source link");
+flightTransport.FailUpload=true;
+await flightChannel.SendSourceAsync(registrationPhone,cards[1],2,"ar",default);
+Check(flightTransport.Bodies.Last().Contains("\"type\":\"text\"")&&flightTransport.Bodies.Last().Contains("1950 SAR"),"Rejected image upload falls back to complete fare text");
+var flightTask=new ConversationState{ServiceTask=new("booking","flight",cards.Select(StudioAgentClient.PersistedOption).ToList(),DateTimeOffset.UtcNow.AddMinutes(5))};
+Check(flightTask.ServiceTask.Options.All(o=>o.Card?.Data is null)&&ServiceTaskConversation.TrySelection(flightTask,"الخيار ٢",DateTimeOffset.UtcNow,out var flightSelection)&&flightSelection.Contains("1950 SAR")&&!flightSelection.Contains("1750 SAR")&&flightSelection.Contains("ما تم حجز"),"Number selects correct flight even when both share a provider URL; no booking");
+Check(ConversationMemory.Redact("Flight 2027-01-05 return 2027-01-10").Contains("2027-01-05")&&ConversationMemory.Redact("اتصل 0501234567").Contains("محجوب"),"Travel dates survive privacy filter but personal numbers remain redacted");
 var mediaApp=new WhatsAppOrchestrator(new MetaWhatsAppClient(new HttpClient(registrationTransport),registrationOptions),registrationRouter,registrationStore,registrationStore,mediaConversation);
 string MediaPayload(string id,string kind,string mime,string phone=registrationPhone)
 {
@@ -545,4 +564,20 @@ sealed class ImageSearchTestHandler : HttpMessageHandler
     }};
     return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK){Content=new StringContent(JsonSerializer.Serialize(response),System.Text.Encoding.UTF8,"application/json")});
  }
+}
+
+sealed class GeneratedCardHandler : HttpMessageHandler
+{
+    public int Uploads;public bool FailUpload;public List<string> Bodies=[];
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken ct)
+    {
+        if(request.RequestUri!.AbsolutePath.EndsWith("/media"))
+        {
+            Uploads++;
+            if(request.Content is not MultipartFormDataContent form||!form.Any(x=>x.Headers.ContentType?.MediaType=="image/png"))throw new Exception("Missing PNG multipart upload");
+            return new(FailUpload?HttpStatusCode.ServiceUnavailable:HttpStatusCode.OK){Content=new StringContent("{\"id\":\"999\"}")};
+        }
+        Bodies.Add(await request.Content!.ReadAsStringAsync(ct));
+        return new(HttpStatusCode.OK){Content=new StringContent("{\"messages\":[{\"id\":\"wamid.card\"}]}")};
+    }
 }

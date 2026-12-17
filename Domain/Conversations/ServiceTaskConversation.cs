@@ -10,8 +10,10 @@ public sealed class ServiceTaskConversation(StudioAgentClient core)
     private static bool Intent(string input)=>Regex.IsMatch(NameConversation.Normalize(input).Trim(),
         @"^(?:(?:ابي|ابغي|ابغى|اريد|ودي|ممكن|لو سمحت)\s+)?(?:احجز|احجزي|حجز لي|اطلب لي|اطلب|اشتري لي|اشتري|اشتر لي|book|reserve|order|buy me)(?:\s|$)",RegexOptions.IgnoreCase);
     public static bool TrySelection(ConversationState state,string input,DateTimeOffset now,out string reply)
+    =>TrySelection(state,input,now,out reply,out _);
+    private static bool TrySelection(ConversationState state,string input,DateTimeOffset now,out string reply,out SourceOption? selected)
     {
-        reply="";
+        reply="";selected=null;
         if(state.ServiceTask is not { } task)return false;
         if(task.ExpiresAt<=now){state.ServiceTask=null;return false;}
         var normalized=NameConversation.Normalize(ConversationLifecycle.EnglishDigits(input)).Trim().ToLowerInvariant();
@@ -20,7 +22,12 @@ public sealed class ServiceTaskConversation(StudioAgentClient core)
         var n=match.Groups[1].Value switch {"1" or "الاول" or "الاولى" or "first"=>1,"2" or "الثاني" or "الثانية" or "second"=>2,_=>3};
         var en=state.PreferredReplyLanguage=="en"||(!Regex.IsMatch(input,@"[ء-ي]")&&state.Language=="en");
         if(n>task.Options.Count){reply=en?"That option isn't available. Pick one of the displayed options.":"هذا الخيار غير موجود، اختر من الخيارات المعروضة.";return true;}
-        var chosen=task.Options[n-1];
+        var chosen=task.Options[n-1];selected=chosen;
+        if(chosen.Card is {Kind:"flight"} card)
+        {
+            reply=en?$"Option {n}: {card.Caption}\n{chosen.Url}\nReview this itinerary and current fare on the provider page. No booking or payment has been made.":$"الخيار {n}: {card.Caption}\n{chosen.Url}\nراجع الرحلة والسعر الحالي في صفحة الحجز. ما تم حجز أو دفع.";
+            return true;
+        }
         reply=en?$"{chosen.Title}\n{chosen.Url}\nContinue directly with the provider. Check the current price and terms. No booking, order, or payment has been made.":$"{chosen.Title}\n{chosen.Url}\nتابع من رابط الجهة وراجع السعر والشروط الحالية. ما تم حجز أو طلب أو دفع.";
         return true;
     }
@@ -28,9 +35,9 @@ public sealed class ServiceTaskConversation(StudioAgentClient core)
     {
         ResetSources();
         var now=DateTimeOffset.UtcNow;
-        if(TrySelection(state,input,now,out var selection))
+        if(TrySelection(state,input,now,out var selection,out var chosen))
         {
-            var chosen=state.ServiceTask?.Options.FirstOrDefault(x=>selection.Contains(x.Url,StringComparison.Ordinal));
+            if(chosen?.Card is {Kind:"flight"})return selection;
             if(chosen is not null){LastSources=[chosen];return state.PreferredReplyLanguage=="en"||state.Language=="en"?"Here’s the option you chose. Review the current price and complete it with the provider.":"هذا الخيار اللي اخترته. راجع السعر وكمل الطلب من المصدر.";}
             return selection;
         }
@@ -57,7 +64,7 @@ public sealed class ServiceTaskConversation(StudioAgentClient core)
             var request=state.ServiceTask?.Options.Count==0?state.ServiceTask.Request:ConversationMemory.Redact(input);
             var status=result.Service;
             if(status is not null && status.Kind is ("booking" or "order"))
-                state.ServiceTask=new ServiceTaskState(status.Kind,request,options,now.AddMinutes(30));
+                state.ServiceTask=new ServiceTaskState(status.Kind,request,options.Select(StudioAgentClient.PersistedOption).ToList(),now.AddMinutes(30));
             else state.ServiceTask=null;
             return StudioAgentClient.Format(result);
         }

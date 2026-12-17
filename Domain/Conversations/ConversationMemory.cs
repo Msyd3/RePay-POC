@@ -34,7 +34,7 @@ public static class ConversationMemory
         var text=ConversationLifecycle.EnglishDigits(value ?? "").Trim();
         if(IsSensitive(text))return Hidden;
         if(Match(text,@"^\d{3,8}$"))return "[رقم محجوب]";
-        text=Regex.Replace(text,@"(?<!\d)\+?\d[\d ()-]{7,}\d(?!\d)","[رقم محجوب]");
+        text=Regex.Replace(text,@"(?<!\d)\+?\d[\d ()-]{7,}\d(?!\d)",m=>DateOnly.TryParseExact(m.Value,"yyyy-MM-dd",System.Globalization.CultureInfo.InvariantCulture,System.Globalization.DateTimeStyles.None,out _)?m.Value:"[رقم محجوب]");
         text=Regex.Replace(text,@"\bSA\d{22}\b","[حساب محجوب]",RegexOptions.IgnoreCase);
         text=Regex.Replace(text,@"[\w.+-]+@[\w.-]+\.[a-z]{2,}","[بريد محجوب]",RegexOptions.IgnoreCase);
         text=Regex.Replace(text,@"https?://[^\s]+[?#][^\s]*","[رابط خاص محجوب]",RegexOptions.IgnoreCase);

@@ -150,7 +150,7 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
                         else state.PendingSourceFollowUp=null;
                     }
                     if(service is null&&agent.LastService is {Kind: "booking" or "order"} task&&state.PendingSources.Count>0)
-                        state.ServiceTask=new ServiceTaskState(task.Kind,ConversationMemory.Redact(message.Text),state.PendingSources.ToList(),receivedAt.AddMinutes(30));
+                        state.ServiceTask=new ServiceTaskState(task.Kind,ConversationMemory.Redact(message.Text),state.PendingSources.Select(StudioAgentClient.PersistedOption).ToList(),receivedAt.AddMinutes(30));
                 }
                 if(media is not null&&state.Transfer is null&&!state.PendingRegistrationReply&&IsVoiceRequest(message.Text))state.PendingVoiceReply=true;
             }
@@ -215,7 +215,7 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
                 state.PendingSources.RemoveAt(0);await session.SaveAsync(ct);
                 if(state.Transfer is not null)continue;
                 try{await whatsapp.SendSourceAsync(message.Phone,option,number,state.PreferredReplyLanguage??state.Language,ct);}
-                catch when(!ct.IsCancellationRequested){try{await whatsapp.SendTextAsync(message.Phone,(number>0?$"{number}. ":"")+option.Title+"\n"+option.Url,ct);}catch when(!ct.IsCancellationRequested){}}
+                catch when(!ct.IsCancellationRequested){try{await whatsapp.SendTextAsync(message.Phone,(number>0?$"{number}. ":"")+(option.Card?.Caption??(option.Title+"\n"+option.Url)),ct);}catch when(!ct.IsCancellationRequested){}}
             }
             var completedFollowUp=state.PendingSourceFollowUp;
             if(state.PendingSourceFollowUp is { } followUp)
@@ -260,7 +260,8 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
             if (!state.PendingRegistrationReply && state.Transfer is null && !(retry && message.Kind!="text") && !message.Text.StartsWith("contact:") && !NameConversation.IsRequest(message.Text) && !ConversationMemory.IsForgetRequest(message.Text) && !ConversationMemory.IsSensitive(message.Text))
             {
                 state.Turns.Add(new ChatTurn("user", ConversationMemory.Redact(message.Text)));
-                state.Turns.Add(new ChatTurn("assistant", ConversationMemory.Redact(reply+(completedFollowUp is null?"":"\n"+completedFollowUp))));
+                var flightContext=state.ServiceTask?.Options.Where(o=>o.Card is {Kind:"flight"}).Select((o,i)=>$"{i+1}. {o.Title}").ToArray();
+                state.Turns.Add(new ChatTurn("assistant", ConversationMemory.Redact(reply+(flightContext is {Length:>0}?"\n"+string.Join("\n",flightContext):"")+(completedFollowUp is null?"":"\n"+completedFollowUp))));
             }
             state.PendingFollowUp = null;
             state.PendingImages=[];state.PendingSources=[];state.PendingSourceNumber=1;state.PendingSourceFollowUp=null;state.PendingReaction=null;
