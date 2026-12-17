@@ -13,7 +13,9 @@ public static class ConversationLifecycle
         state.Focus = null;
         state.AwaitingClarification = false;
         // Payment drafts are short-lived; ordinary conversation is not.
-        if (now - state.LastMessageAt >= ConversationMemory.HistoryLifetime) state.Turns.Clear();
+        if (now - state.LastMessageAt >= ConversationMemory.HistoryLifetime) {
+            state.Turns.Clear();state.LastTravelDestination=null;state.LastReferences.Clear();
+        }
         state.PendingFollowUp = null;
         return true;
     }

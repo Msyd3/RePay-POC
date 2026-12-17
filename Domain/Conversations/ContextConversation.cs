@@ -11,6 +11,9 @@ public static class ContextConversation
             task = state.Transfer is null ? null : new { kind = "transfer", recipient = state.Transfer.RecipientName,
                 hasPhone = state.Transfer.RecipientPhone is not null, amount = state.Transfer.Amount, requestedField = state.Transfer.RequestedField } },
         preferences = state.Preferences,
+        preferredDepartureAirport = state.PreferredDepartureAirport,
+        lastTravelDestination = state.LastTravelDestination,
+        lastReferences = state.LastReferences.Select(o=>new { title=o.Title,url=o.Url,domain=o.Domain }),
         preferredLanguage = state.PreferredReplyLanguage,
         recentConversation = state.Turns.TakeLast(ConversationMemory.MaxTurns).Select(t => new ChatTurn(t.Role, ConversationMemory.Redact(t.Text))),
         currentMessage = ConversationMemory.Redact(input)

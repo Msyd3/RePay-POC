@@ -20,6 +20,23 @@ public static class ConversationMemory
         ["luxury"] = @"فاخر[هة]|luxury", ["outdoors"] = @"اماكن مفتوح[هة]|أماكن مفتوح[هة]|outdoors",
         ["shortReplies"] = @"ردود مختصر[هة]|رد مختصر|short replies|brief answers", ["detailedReplies"] = @"ردود مفصل[هة]|detailed replies"
     };
+    // Only closed city/airport IDs are stored, not addresses or location coordinates.
+    private static readonly Dictionary<string,string> Airports = new()
+    {
+        ["RUH"]=@"(?:ال)?رياض|riyadh", ["JED"]=@"جد[هة]|jeddah|jiddah", ["DMM"]=@"الدمام|dammam",
+        ["MED"]=@"المدينة(?: المنورة)?|medina|madinah", ["AHB"]=@"ابها|abha", ["TUU"]=@"تبوك|tabuk",
+        ["ELQ"]=@"القصيم|بريدة|qassim|buraidah", ["GIZ"]=@"جازان|جيزان|jazan|jizan",
+        ["LON"]=@"لندن|london", ["PAR"]=@"باريس|paris", ["DXB"]=@"دبي|dubai", ["DOH"]=@"الدوحة|doha",
+        ["CAI"]=@"القاهرة|cairo", ["IST"]=@"اسطنبول|istanbul", ["AUH"]=@"ابو ?ظبي|abu dhabi",
+        ["BAH"]=@"البحرين|bahrain", ["KWI"]=@"الكويت|kuwait", ["MCT"]=@"مسقط|muscat", ["NYC"]=@"نيو ?يورك|new york"
+    };
+    private static string? AirportAfter(string text,string markers)
+    {
+        foreach(var (code,pattern) in Airports)
+            if(Match(text,@"(?:^|[^\p{L}])(?:"+markers+@")\s*(?:مطار\s*|airport\s*)?(?:"+pattern+"|"+code+@")(?=$|[^\p{L}\p{N}])"))return code;
+        return null;
+    }
+    private static bool TravelRequest(string text)=>Match(text,@"طيران|تذكر[هة]|تذاكر|رحل[هة]|رحلات|سفر|اسافر|بسافر|flight|airline|airfare|plane ticket|travel");
     private static bool Match(string text,string pattern) => Regex.IsMatch(text,pattern,RegexOptions.IgnoreCase|RegexOptions.CultureInvariant);
     public static bool IsForgetRequest(string input) => Match(NameConversation.Normalize(input), @"^(?:(?:انس|انسى|امسح|احذف|لا تحفظ)\s+(?:كل\s+)?(?:محادثتي|محادثاتنا|ذاكرتك|تفضيلاتي|اللي تعرفه عني|كل شي عني)|forget (?:everything|my preferences|our chat|what you know about me)|clear (?:my )?(?:chat|memory|preferences))$");
     public static bool IsSensitive(string input)
@@ -46,11 +63,24 @@ public static class ConversationMemory
             .Select(t=>new ChatTurn(t.Role,Redact(t.Text))).Where(t=>!string.IsNullOrWhiteSpace(t.Text)).TakeLast(MaxTurns).ToList();
         state.Preferences=(state.Preferences??[]).Where(PreferencePatterns.ContainsKey).Distinct().Take(20).ToList();
         if(state.PreferredReplyLanguage is not ("ar" or "en"))state.PreferredReplyLanguage=null;
+        if(state.PreferredDepartureAirport is { } airport&&!Airports.ContainsKey(airport))state.PreferredDepartureAirport=null;
+        if(state.LastTravelDestination is { } destination&&!Airports.ContainsKey(destination))state.LastTravelDestination=null;
+        state.LastReferences=StudioAgentClient.SafeSources(state.LastReferences).Select(o=>o with {Image=null,Card=null}).ToList();
     }
     public static void Observe(ConversationState state,string input)
     {
         if(IsSensitive(input))return;
         var text=NameConversation.Normalize(input);
+        var departure=AirportAfter(text,@"انا من|انا ساكن في|اسكن في|مطار انطلاقي|مطار الانطلاق|افضل مطار|i live in|i am from|i.m from|my home airport is|my departure airport is");
+        if(departure is null&&(Match(text,@"بطلع|اطلع|اغادر|انطلق|بسافر|اسافر|رحلتي|انطلاقي|leave|depart|fly|flying")||Match(state.Turns.LastOrDefault(t=>t.Role=="assistant")?.Text??"", @"مطار الانطلاق|من وين|مدينة الانطلاق|departure|where are you flying from"))) 
+            departure=AirportAfter(text,@"من|from");
+        if(departure is not null)state.PreferredDepartureAirport=departure;
+        var previousQuestion=state.Turns.LastOrDefault(t=>t.Role=="assistant")?.Text??"";
+        if(TravelRequest(text)||Match(previousQuestion,@"وجهة|وين تبي تسافر|وين بتسافر|مكان ثاني|where would you like to fly|destination|somewhere else"))
+        {
+            var destination=AirportAfter(text,@"الى|الي|لـ?|على|to|destination")??AirportAfter("to "+text,@"to");
+            if(destination is not null)state.LastTravelDestination=destination;
+        }
         if(Match(text,@"(?:رد|جاوب|تكلم|اكتب)\s*(?:علي|لي)?\s*(?:بالعربي|عربي|بالعربية)|(?:reply|answer|respond|speak)\s+(?:in\s+)?arabic")) state.PreferredReplyLanguage="ar";
         else if(Match(text,@"(?:رد|جاوب|تكلم|اكتب)\s*(?:علي|لي)?\s*(?:بالانجليزي|انجليزي|بالانجليزية)|(?:reply|answer|respond|speak)\s+(?:in\s+)?english")) state.PreferredReplyLanguage="en";
         else if(Match(text,@"(?:رد|جاوب)\s+(?:بنفس لغتي|بلغة كلامي)|reply in my language"))state.PreferredReplyLanguage=null;
@@ -71,5 +101,8 @@ public static class ConversationMemory
         state.Turns.Clear();
         state.Preferences.Clear();
         state.PreferredReplyLanguage=null;
+        state.PreferredDepartureAirport=null;
+        state.LastTravelDestination=null;
+        state.LastReferences.Clear();
     }
 }

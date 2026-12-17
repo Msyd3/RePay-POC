@@ -3,9 +3,10 @@ namespace RePay.WhatsAppPoc.Services;
 public sealed class AgentRouter(IEnumerable<IAgentProvider> providers, ILogger<AgentRouter> logger)
 {
     public IReadOnlyList<SourceOption> LastSources {get;private set;}=[];
+    public IReadOnlyList<SourceOption> LastReferences {get;private set;}=[];
     public string? LastFollowUp {get;private set;}
     public ServiceStatus? LastService {get;private set;}
-    public void ResetSources(){LastSources=[];LastFollowUp=null;LastService=null;}
+    public void ResetSources(){LastSources=[];LastReferences=[];LastFollowUp=null;LastService=null;}
     public async Task<IntentDecision> InterpretAsync(string context, CancellationToken ct)
     {
         foreach (var provider in providers.Where(p => p.IsConfigured))
@@ -37,6 +38,7 @@ public sealed class AgentRouter(IEnumerable<IAgentProvider> providers, ILogger<A
                 {
                     var result=await core.ReplyDetailedAsync(userText,ct);
                     LastSources=StudioAgentClient.SafeSources(result.Results);
+                    LastReferences=StudioAgentClient.SafeSources(result.References??result.Results);
                     LastFollowUp=StudioAgentClient.SafeFollowUp(result.FollowUp);LastService=result.Service;
                     return StudioAgentClient.Format(result);
                 }

@@ -50,6 +50,9 @@ public sealed class ConversationState
     public bool Welcomed { get; set; }
     public List<ChatTurn> Turns { get; set; } = [];
     public List<string> Preferences { get; set; } = [];
+    public string? PreferredDepartureAirport { get; set; }
+    public string? LastTravelDestination { get; set; }
+    public List<SourceOption> LastReferences { get; set; } = [];
     public string? PreferredReplyLanguage { get; set; }
     public List<string> ProcessedMessages { get; set; } = [];
     public void RecordTransferAmount()

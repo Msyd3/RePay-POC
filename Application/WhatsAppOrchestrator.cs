@@ -77,7 +77,7 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
                             state.Transfer=null;state.PendingReviewButton=null;state.ServiceTask=null;
                             var description=ConversationMemory.Redact(interpreted.Description??"");
                             var options=StudioAgentClient.SafeSources(interpreted.Results);
-                            state.PendingSources=options;state.PendingSourceFollowUp=StudioAgentClient.SafeFollowUp(interpreted.FollowUp);
+                            state.PendingSources=options;state.LastReferences=options.Select(o=>o with {Image=null,Card=null}).ToList();state.PendingSourceFollowUp=StudioAgentClient.SafeFollowUp(interpreted.FollowUp);
                             message.Text=string.IsNullOrWhiteSpace(description)?"[image]":"Image / صورة: "+description;
                             state.PendingRegistrationReply=string.IsNullOrWhiteSpace(description);
                             mediaReply=StudioAgentClient.Format(new AgentChannelReply(interpreted.Reply??"ما قدرت أفهم الصورة، جرّب صورة أوضح.",options,null));
@@ -141,8 +141,10 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
                 {
                     state.PendingSources=StudioAgentClient.SafeSources(service is not null?services!.LastSources:agent.LastSources);
                     state.PendingSourceFollowUp=service is not null?services!.LastFollowUp:agent.LastFollowUp;
+                    state.LastReferences=StudioAgentClient.SafeSources(service is not null?services!.LastReferences:agent.LastReferences)
+                        .Select(o=>o with {Image=null,Card=null}).ToList();
                     // Only suggest a reminder if the verified event can actually be scheduled.
-                    if(service is null&&state.PendingSources.Count>0&&state.PendingSourceFollowUp is { } hint
+                    if(service is null&&state.LastReferences.Count>0&&state.PendingSourceFollowUp is { } hint
                         && Regex.IsMatch(hint,@"(?:اذكرك|أذكّرك|أذكرك|remind|reminder)",RegexOptions.IgnoreCase))
                     {
                         if(ReminderConversation.TryOfferMatch(state,reply,hint,receivedAt,out var reminderQuestion))

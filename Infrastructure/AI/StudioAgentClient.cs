@@ -9,7 +9,7 @@ namespace RePay.WhatsAppPoc.Services;
 // This is a channel adapter, not a second agent. The channel-independent RePay core owns
 // the prompt, model and skills; WhatsApp only transports the conversation.
 public sealed record ServiceStatus(string Kind,string Status,bool ExecutionAllowed);
-public sealed record AgentChannelReply(string Reply,List<SourceOption>? Results,ServiceStatus? Service,string? FollowUp=null);
+public sealed record AgentChannelReply(string Reply,List<SourceOption>? Results,ServiceStatus? Service,string? FollowUp=null,List<SourceOption>? References=null);
 public sealed class StudioAgentClient(HttpClient http, IOptions<RePayOptions> options) : IAgentProvider
 {
     private readonly RePayOptions _options = options.Value;
@@ -30,7 +30,7 @@ public sealed class StudioAgentClient(HttpClient http, IOptions<RePayOptions> op
         response.EnsureSuccessStatusCode();
         var result=await response.Content.ReadFromJsonAsync<AgentChannelReply>(cancellationToken:ct);
         if (result is null || string.IsNullOrWhiteSpace(result.Reply)) throw new InvalidOperationException("RePay core returned an empty reply.");
-        return result with { Results=SafeSources(result.Results) };
+        return result with { Results=SafeSources(result.Results), References=SafeSources(result.References).Select(o=>o with {Image=null,Card=null}).ToList() };
     }
     public static bool SafeImageUrl(string? value)
     {
@@ -99,7 +99,10 @@ public sealed class StudioAgentClient(HttpClient http, IOptions<RePayOptions> op
             var preferences = root.TryGetProperty("preferences", out var pref) && pref.ValueKind == JsonValueKind.Array
                 ? pref.EnumerateArray().Where(x=>x.ValueKind==JsonValueKind.String).Select(x=>x.GetString()).ToArray() : Array.Empty<string?>();
             var language = root.TryGetProperty("preferredLanguage", out var lang) && lang.ValueKind==JsonValueKind.String ? lang.GetString() : null;
-            return new { messages, preferences, preferredLanguage = language };
+            var departure=root.TryGetProperty("preferredDepartureAirport",out var dep)&&dep.ValueKind==JsonValueKind.String?dep.GetString():null;
+            var destination=root.TryGetProperty("lastTravelDestination",out var dest)&&dest.ValueKind==JsonValueKind.String?dest.GetString():null;
+            var references=root.TryGetProperty("lastReferences",out var refs)&&refs.ValueKind==JsonValueKind.Array?refs.Clone():JsonSerializer.SerializeToElement(Array.Empty<object>());
+            return new { messages, preferences, preferredLanguage = language, preferredDepartureAirport=departure,lastTravelDestination=destination,lastReferences=references };
         }
         catch (JsonException)
         {

@@ -5,8 +5,9 @@ public sealed record ServiceTaskState(string Kind,string Request,List<SourceOpti
 public sealed class ServiceTaskConversation(StudioAgentClient core)
 {
     public IReadOnlyList<SourceOption> LastSources {get;private set;}=[];
+    public IReadOnlyList<SourceOption> LastReferences {get;private set;}=[];
     public string? LastFollowUp {get;private set;}
-    public void ResetSources(){LastSources=[];LastFollowUp=null;}
+    public void ResetSources(){LastSources=[];LastReferences=[];LastFollowUp=null;}
     private static bool Intent(string input)=>Regex.IsMatch(NameConversation.Normalize(input).Trim(),
         @"^(?:(?:ابي|ابغي|ابغى|اريد|ودي|ممكن|لو سمحت)\s+)?(?:احجز|احجزي|حجز لي|اطلب لي|اطلب|اشتري لي|اشتري|اشتر لي|book|reserve|order|buy me)(?:\s|$)",RegexOptions.IgnoreCase);
     public static bool TrySelection(ConversationState state,string input,DateTimeOffset now,out string reply)
@@ -37,8 +38,8 @@ public sealed class ServiceTaskConversation(StudioAgentClient core)
         var now=DateTimeOffset.UtcNow;
         if(TrySelection(state,input,now,out var selection,out var chosen))
         {
-            if(chosen?.Card is {Kind:"flight"})return selection;
-            if(chosen is not null){LastSources=[chosen];return state.PreferredReplyLanguage=="en"||state.Language=="en"?"Here’s the option you chose. Review the current price and complete it with the provider.":"هذا الخيار اللي اخترته. راجع السعر وكمل الطلب من المصدر.";}
+            if(chosen?.Card is {Kind:"flight"}){LastReferences=[chosen];return selection;}
+            if(chosen is not null){LastSources=[chosen];LastReferences=[chosen];return state.PreferredReplyLanguage=="en"||state.Language=="en"?"Here’s the option you chose. Review the current price and complete it with the provider.":"هذا الخيار اللي اخترته. راجع السعر وكمل الطلب من المصدر.";}
             return selection;
         }
         if(state.ServiceTask is { ExpiresAt:var expiry } && expiry<=now)state.ServiceTask=null;
@@ -60,7 +61,7 @@ public sealed class ServiceTaskConversation(StudioAgentClient core)
         {
             var result=await core.ReplyDetailedAsync(ContextConversation.Context(state,input),ct);
             var options=StudioAgentClient.SafeSources(result.Results);
-            LastSources=options;LastFollowUp=StudioAgentClient.SafeFollowUp(result.FollowUp);
+            LastSources=options;LastReferences=StudioAgentClient.SafeSources(result.References??result.Results);LastFollowUp=StudioAgentClient.SafeFollowUp(result.FollowUp);
             var request=state.ServiceTask?.Options.Count==0?state.ServiceTask.Request:ConversationMemory.Redact(input);
             var status=result.Service;
             if(status is not null && status.Kind is ("booking" or "order"))
