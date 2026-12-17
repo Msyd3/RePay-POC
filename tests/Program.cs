@@ -45,6 +45,36 @@ Check(registrationTransport.Typing.Any(b=>b.Contains("\"message_id\":\"r8\"")&&b
 registrationTransport.FailTyping=true;
 Check((await RegistrationMessage("typing-fails","What is the capital of France?"))=="Question answered","Typing failure never prevents the assistant reply");
 registrationTransport.FailTyping=false;
+// A real contact webhook must take priority over an earlier search, and the
+// colloquial answer "خمس" must create a five-riyal review, never a web search.
+var transferPhone = "966500000058";
+await using (var profile = await registrationStore.OpenSessionAsync(transferPhone, default))
+{
+    profile.State.Name = "محمد السالم";
+    profile.State.Turns = [new("user", "متى مباراة الهلال الجايه"), new("assistant", "موعد مباراة الهلال اليوم")];
+    await profile.SaveAsync(default);
+}
+var transferContact = new { id = "sports-then-contact", from = transferPhone, timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(), type = "contacts", contacts = new[] { new { name = new { formatted_name = "Ahmed Test" }, phones = new[] { new { phone = "0500000059" } } } } };
+var transferContactPayload = JsonSerializer.Serialize(new { entry = new[] { new { changes = new[] { new { value = new { metadata = new { phone_number_id = "test" }, messages = new[] { transferContact } } } } } } });
+await registrationApp.HandleAsync(transferContactPayload, default);
+Check(registrationTransport.Bodies.Last().Contains("text"), "Contact webhook asks for transfer amount after sports chat");
+var amountStart = registrationTransport.Bodies.Count;
+await registrationApp.HandleAsync(RegistrationPayload("sports-then-five", "خمس", transferPhone), default);
+Check(registrationTransport.Bodies.Count == amountStart + 1 && registrationTransport.Bodies.Last().Contains("cta_url") && registrationTransport.Bodies.Last().Contains("5.00"), "Contact plus colloquial five sends one review CTA, no search cards or reaction");
+await using (var transferSession = await registrationStore.OpenSessionAsync(transferPhone, default))
+    Check(transferSession.State.Transfer is { Amount: 5, RequestedField: "review", RecipientPhone: "966500000059" } && transferSession.State.Transfer.ReviewId is not null, "Five-riyal review persists with original recipient");
+foreach(var amountText in new[] { "خمس", "خمسة", "خمس ريالات", "٥", "5 SAR", "five", "خمس بس" })
+    Check(SendAmount.TryParseReply(amountText,out var parsed)&&parsed == 5, "Amount reply understood: " + amountText);
+Check(!SendAmount.TryParseReply("خمس دقائق",out _) && !SendAmount.TryParseReply("خمسة منتجات",out _) && !SendAmount.TryParseReply("كم سعر خمس ريالات؟",out _), "Duration, quantity and questions are not transfer amount replies");
+var slotState = new ConversationState { Name = "محمد السالم", Transfer = new TransferDraft { RecipientPhone = "966500000059", RequestedField = "amount" } };
+var slotModel = new AgentRouter([new TestProvider()], NullLogger<AgentRouter>.Instance);
+var slotReply = await TransferConversation.ReplyAsync(slotState,"خمس ولا عشر",slotModel,default);
+Check(slotState.Transfer?.Amount is null && slotReply.Contains("بالضبط"),"Ambiguous amount asks for clarification without search or review");
+slotReply = await TransferConversation.ReplyAsync(slotState,"صفر",slotModel,default);
+Check(slotState.Transfer?.Amount is null && slotReply.Contains("1 ريال"),"Invalid written amount is rejected and the transfer stays active");
+slotReply = await TransferConversation.ReplyAsync(slotState,"خمس",slotModel,default);
+Check(slotState.Transfer?.Amount == 5 && slotState.PendingReviewButton is not null,"Valid reply after invalid one resumes original transfer");
+
 // Media uses authenticated Meta download -> independent private RePay core.
 var mediaOptions=Options.Create(new RePayOptions { MetaAccessToken="fake",MetaPhoneNumberId="test",AgentCoreBaseUrl="https://core.example",AgentChannelToken="test" });
 var mediaHttp=new MediaTestHandler();

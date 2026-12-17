@@ -134,8 +134,8 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
                 ConversationMemory.Observe(state, message.Text);
                 // Contacts and financial requests still use their dedicated review
                 // flow, never selecting a commerce result from another task.
-                if(message.Text.StartsWith("contact:")||TransferConversation.IsTransferRequest(message.Text))state.ServiceTask=null;
-                var service=state.Transfer is null&&services is not null&&!TransferConversation.IsTransferRequest(message.Text)&&!NameConversation.IsRequest(message.Text)&&!message.Text.StartsWith("contact:")?await services.TryReplyAsync(state,message.Text,ct):null;
+                if(message.Text.StartsWith("contact:")||TransferConversation.IsTransferRequest(message.Text)||TransferConversation.IsPhoneReply(message.Text))state.ServiceTask=null;
+                var service=state.Transfer is null&&services is not null&&!TransferConversation.IsTransferRequest(message.Text)&&!TransferConversation.IsPhoneReply(message.Text)&&!NameConversation.IsRequest(message.Text)&&!message.Text.StartsWith("contact:")?await services.TryReplyAsync(state,message.Text,ct):null;
                 reply=service??await TransferConversation.ReplyAsync(state,message.Text,agent,ct);
                 if(state.Transfer is null&&!state.PendingRegistrationReply)
                 {
