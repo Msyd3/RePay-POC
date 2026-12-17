@@ -41,6 +41,10 @@ await using (var savedRegistration = await new ConversationStore(registrationOpt
 Check((await RegistrationMessage("r6","وش اسمي؟")).Contains("محمد السالم"),"Conversation reads name from the same account record");
 Check((await RegistrationMessage("r7","وش رقم جوالي؟")).Contains("XXXX"),"Conversation returns masked registered phone");
 Check((await RegistrationMessage("r8","What is the capital of Japan?"))=="Question answered","Registered user can chat freely without another prompt");
+Check(registrationTransport.Typing.Any(b=>b.Contains("\"message_id\":\"r8\"")&&b.Contains("\"status\":\"read\"")&&b.Contains("\"typing_indicator\":{\"type\":\"text\"}")),"Registered user receives native typing indicator tied to inbound message");
+registrationTransport.FailTyping=true;
+Check((await RegistrationMessage("typing-fails","What is the capital of France?"))=="Question answered","Typing failure never prevents the assistant reply");
+registrationTransport.FailTyping=false;
 // Media uses authenticated Meta download -> independent private RePay core.
 var mediaOptions=Options.Create(new RePayOptions { MetaAccessToken="fake",MetaPhoneNumberId="test",AgentCoreBaseUrl="https://core.example",AgentChannelToken="test" });
 var mediaHttp=new MediaTestHandler();
@@ -430,13 +434,14 @@ sealed class TestProvider : IAgentProvider
 }
 sealed class RecordingHandler : HttpMessageHandler
 {
- public List<string> Bodies = []; public bool FailNext; public bool FailImage;
+ public List<string> Bodies = []; public List<string> Typing = []; public bool FailNext; public bool FailImage; public bool FailTyping;
  protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
  {
    var declaredLength = request.Content!.Headers.ContentLength;
    var body = await request.Content.ReadAsStringAsync(ct);
    if (declaredLength is null || declaredLength != System.Text.Encoding.UTF8.GetByteCount(body))
        throw new Exception("Meta payload must have a known UTF-8 Content-Length before sending");
+   if(body.Contains("\"typing_indicator\"")) { Typing.Add(body); return new(FailTyping?HttpStatusCode.ServiceUnavailable:HttpStatusCode.OK){Content=new StringContent("{\"success\":true}")}; }
    Bodies.Add(body); if (FailImage && body.Contains("\"type\":\"image\"")) return new(HttpStatusCode.ServiceUnavailable); if (FailNext) { FailNext = false; return new(HttpStatusCode.ServiceUnavailable); } return new(HttpStatusCode.OK) { Content = new StringContent("{\"messages\":[{\"id\":\"wamid.synthetic\"}]}") }; }
 }
 sealed class TestEnvironment : IHostEnvironment

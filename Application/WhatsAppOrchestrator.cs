@@ -35,6 +35,14 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
             string reply;
             var retry = state.PendingMessageId == message.Id && state.PendingReply is not null;
             if (!retry) { ConversationLifecycle.Expire(state, DateTimeOffset.UtcNow); state.PendingFollowUp = null; state.PendingReplyIndex = 0; state.PendingRegistrationReply = false; state.PendingVoiceReply=false; state.PendingImages=[]; state.PendingSources=[]; state.PendingSourceNumber=1;state.PendingSourceFollowUp=null;state.PendingReaction=null; agent.ResetSources(); services?.ResetSources(); }
+            // Start the native typing indicator before any model or search
+            // work. Refresh while a slow request is in flight, stop before
+            // the first actual reply. An indicator failure never blocks chat.
+            using var typingLifetime=CancellationTokenSource.CreateLinkedTokenSource(ct);
+            var typingTask=retry||!NameConversation.TryFullName(state.Name??"",out _)||ConversationMemory.IsSensitive(message.Text)
+                ?Task.CompletedTask:KeepTypingAsync(message.Id,typingLifetime.Token);
+            try
+            {
             string? mediaReply=null;
             if (!retry && message.Kind is ("audio" or "image"))
             {
@@ -150,6 +158,8 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
             state.PendingMessageId = message.Id;
             state.PendingReply = reply;
             await session.SaveAsync(ct);
+            typingLifetime.Cancel();
+            await typingTask;
             if(state.PendingReaction is { } emoji)
             {
                 state.PendingReaction=null;await session.SaveAsync(ct);
@@ -193,10 +203,11 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
             while(state.PendingSources is {Count:>0})
             {
                 var option=state.PendingSources[0];var number=state.PendingSourceNumber++;
+                if(number==1&&state.PendingSources.Count==1&&state.ServiceTask is null)number=0;
                 state.PendingSources.RemoveAt(0);await session.SaveAsync(ct);
                 if(state.Transfer is not null)continue;
                 try{await whatsapp.SendSourceAsync(message.Phone,option,number,state.PreferredReplyLanguage??state.Language,ct);}
-                catch when(!ct.IsCancellationRequested){try{await whatsapp.SendTextAsync(message.Phone,$"{number}. {option.Title}\n{option.Url}",ct);}catch when(!ct.IsCancellationRequested){}}
+                catch when(!ct.IsCancellationRequested){try{await whatsapp.SendTextAsync(message.Phone,(number>0?$"{number}. ":"")+option.Title+"\n"+option.Url,ct);}catch when(!ct.IsCancellationRequested){}}
             }
             var completedFollowUp=state.PendingSourceFollowUp;
             if(state.PendingSourceFollowUp is { } followUp)
@@ -251,6 +262,27 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
             state.ProcessedMessages.Add(message.Id);
             state.ProcessedMessages = state.ProcessedMessages.TakeLast(100).ToList();
             await session.SaveAsync(ct);
+            }
+            finally
+            {
+                typingLifetime.Cancel();
+                await typingTask;
+            }
+        }
+    }
+
+    private async Task KeepTypingAsync(string messageId,CancellationToken ct)
+    {
+        while(!ct.IsCancellationRequested)
+        {
+            using var attempt=CancellationTokenSource.CreateLinkedTokenSource(ct);
+            attempt.CancelAfter(TimeSpan.FromSeconds(2));
+            try { await whatsapp.ShowTypingAsync(messageId,attempt.Token); }
+            catch when(!ct.IsCancellationRequested) { return; }
+            catch(OperationCanceledException) when(ct.IsCancellationRequested) { return; }
+            catch when(ct.IsCancellationRequested) { return; }
+            try { await Task.Delay(TimeSpan.FromSeconds(20),ct); }
+            catch(OperationCanceledException) { return; }
         }
     }
 

@@ -24,7 +24,7 @@ public sealed class MetaWhatsAppClient(HttpClient http, IOptions<RePayOptions> o
     public async Task SendSourceAsync(string to,SourceOption option,int number,string language,CancellationToken ct)
     {
         if(!StudioAgentClient.SafeSourceUrl(option.Url))throw new InvalidOperationException("Unsafe source URL");
-        var caption=$"{number}. {option.Title}\n{new Uri(option.Url).Host.Replace("www.","")}";
+        var caption=(number>0?$"{number}. ":"")+option.Title+"\n"+new Uri(option.Url).Host.Replace("www.","");
         var label=language=="en"?"Open source":"فتح المصدر";
         var hasPhoto=StudioAgentClient.SafeImageUrl(option.Image);
         object Action()=>new {name="cta_url",parameters=new {url=option.Url,display_text=label}};
@@ -42,6 +42,12 @@ public sealed class MetaWhatsAppClient(HttpClient http, IOptions<RePayOptions> o
             }
             await SendTextAsync(to,caption+"\n"+option.Url,ct);
         }
+    }
+    // Meta's native read receipt + typing indicator, not a chat message.
+    public Task ShowTypingAsync(string messageId,CancellationToken ct)
+    {
+        if(string.IsNullOrWhiteSpace(messageId)||messageId.Length>500)return Task.CompletedTask;
+        return SendPayloadAsync(new {messaging_product="whatsapp",status="read",message_id=messageId,typing_indicator=new {type="text"}},ct);
     }
     public Task SendReactionAsync(string to,string messageId,string emoji,CancellationToken ct)
     {
