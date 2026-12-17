@@ -34,7 +34,8 @@ public static class TransferConversation
         return !input.TrimEnd().EndsWith('?') && !input.TrimEnd().EndsWith('؟') &&
             (Regex.IsMatch(text, @"^(?:(?:لو سمحت|ممكن|ابي|ابغى|اريد|ودي|please|i want to)\s+)*(?:(?:حول|حوله|احول|transfer)(?:$|\s+(?:\d|فلوس\b|مبلغ\b|money\b|cash\b|ل(?!ي\b)\S+|الى\s+|to\s+))|(?:ابي|ابغى|اريد|ودي)\s+تحويل$|تحويل\s+(?:مالي|مبلغ|فلوس|\d|ل\S+)|(?:ارسل|ابعث|send)\s+(?:فلوس\b|مبلغ\b|money\b|cash\b|\d+\s*(?:ريال|sar|to\b|ل\S+)|.{1,50}\s+\d+\s*(?:ريال|sar)\b))", RegexOptions.IgnoreCase) ||
             (Regex.Match(text, @"^(?:(?:ابي|ابغى|اريد|ودي|please|i want to)\s+)*(?:حول|حوله|احول|send|transfer)\s+(.+)$", RegexOptions.IgnoreCase) is { Success: true } spoken && SendAmount.TryParseReply(spoken.Groups[1].Value, out _)) ||
-            (Regex.Match(text, @"^(?:حول|احول)\s+([A-Za-z]+(?:[ -][A-Za-z]+){1,3})\s+\d+(?:\.\d{1,2})?\s+(?:ريال(?: سعودي)?|SAR)$", RegexOptions.IgnoreCase) is {Success:true} named&&NameConversation.TryFullName(named.Groups[1].Value,out _)));
+            (Regex.Match(text, @"^(?:حول|احول)\s+([A-Za-z]+(?:[ -][A-Za-z]+){1,3})\s+\d+(?:\.\d{1,2})?\s+(?:ريال(?: سعودي)?|SAR)$", RegexOptions.IgnoreCase) is {Success:true} named&&NameConversation.TryFullName(named.Groups[1].Value,out _)) ||
+            Regex.IsMatch(text, @"^(?:send|transfer|حول|احول|ارسل)\s+(?:\+?966[ -]*5(?:[ -]*\d){8}|05(?:[ -]*\d){8})(?=$|\s)",RegexOptions.IgnoreCase));
     }
     public static async Task<string> ReplyAsync(ConversationState s, string input, AgentRouter agent, CancellationToken ct)
     {
