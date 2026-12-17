@@ -50,7 +50,7 @@ registrationTransport.FailTyping=false;
 var transferPhone = "966500000058";
 await using (var profile = await registrationStore.OpenSessionAsync(transferPhone, default))
 {
-    profile.State.Name = "محمد السالم";
+    profile.State.Name = "علي الاختبار";
     profile.State.Turns = [new("user", "متى مباراة الهلال الجايه"), new("assistant", "موعد مباراة الهلال اليوم")];
     await profile.SaveAsync(default);
 }
