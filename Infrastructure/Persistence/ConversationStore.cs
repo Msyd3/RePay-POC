@@ -337,7 +337,7 @@ public sealed partial class ConversationStore(IOptions<RePayOptions> options, IH
         var raw = await cmd.ExecuteScalarAsync(ct) as string;
         if (raw is null) return null;
         var state = JsonSerializer.Deserialize<ConversationState>(raw);
-        return string.IsNullOrWhiteSpace(state?.Name) ? null : new RegisteredUserProfile(state.Name.Trim());
+        return state is not null && RegistrationConversation.HasProfile(state) ? new RegisteredUserProfile(state.Name!.Trim()) : null;
     }
 
     private async Task SaveAsync(string phone, ConversationState state, CancellationToken ct)

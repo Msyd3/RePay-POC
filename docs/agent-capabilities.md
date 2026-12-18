@@ -16,3 +16,7 @@ The RePay core owns conversation policy, model orchestration and grounded read-o
 4. MCP client only to explicitly configured, authenticated servers with scoped tool allowlists; MCP server only with explicitly approved functions, separate identity/access controls and read-only tools initially. Do not expose general customer lookup or payment tools. Validate discovery/tool inputs and results as untrusted data. Use the official MCP specification for implementation and conformance tests.
 
 The instructions are safeguards, not proof that external integrations work. Verified provider operations are the only source of success confirmations.
+
+### Registered identity
+
+The WhatsApp sender number is the account key in the same durable conversation/profile store exposed to OS. A valid existing full name is accepted even for legacy profiles. New or incomplete profiles are asked for their first and family name before normal chat or media interpretation. Self-identity questions (including colloquial Arabic and English) and standalone greetings resolve locally from the sender record, without forwarding the name or mobile to search or generating an identity with the model. Profile replies are excluded from semantic chat history. Forgetting chat memory does not delete registration.

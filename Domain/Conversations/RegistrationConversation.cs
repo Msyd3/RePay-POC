@@ -13,16 +13,31 @@ public static class RegistrationConversation
         @"[؟?!]|\b(?:مساعد|ري باي|السلام|صباح|مساء|ما ابي|ما ابغى|شكرا|سؤال|ممكن|good morning|good evening|good afternoon|good night|nice to meet you|thank you|who are you|not now|later|repay|help me)\b",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
+    // Only answer unambiguous questions about the sender's own profile. Do not
+    // turn general identity questions or third-party lookups into account reads.
+    private static readonly Regex IdentityQuestion = new(
+        @"^(?:(?:طيب|بس|يعني)\s+)?(?:(?:انا\s+(?:مين|منو|من|من اكون)|(?:مين|منو|من)\s+انا|من اكون|(?:هل\s+)?(?:تعرف|تذكر|تتذكر)\s*(?:ني|اسمي|مين انا|من انا|انا مين|انا من)|(?:وش|ايش|شنو|شسم|ما هو|ماهو|ما|كم)\s+اسمي|اسمي ايش|اسمي وش|اسمي)(?:\s+(?:عندك|المسجل|في ري باي|الحين))?|(?:(?:please|hey)\s+)?(?:who am i|do you (?:know|remember) me|do you (?:know|remember) (?:who i am|my name)|what(?:'s| is) my (?:registered |saved )?name))$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    // A complete, valid existing name is a legacy registration, even if it
+    // predates the RegisteredAt field. The same account is used by the OS.
+    public static bool HasProfile(ConversationState state) =>
+        NameConversation.TryFullName(state.Name ?? "", out _);
+
+    public static bool IsIdentityQuestion(string input) =>
+        IdentityQuestion.IsMatch(NameConversation.Normalize(input).Replace('’','\''));
+
     public static bool TryReply(ConversationState state, string input, DateTimeOffset now, out string reply)
     {
         reply = "";
         // Existing complete profiles should never be asked again.
-        if (NameConversation.TryFullName(state.Name ?? "", out _)) return false;
+        if (HasProfile(state)) return false;
 
         TransferConversation.DetectLanguage(state, input);
         var explicitName = ExplicitName.IsMatch(input);
         var candidate = ExplicitName.Replace(input.Trim(), "").Trim();
         if ((state.ProfileNameRequested || explicitName)
+            && !IsIdentityQuestion(candidate)
             && !NotName.IsMatch(candidate)
             && NameConversation.TryFullName(candidate, out var name))
         {
@@ -60,12 +75,12 @@ public static class RegistrationConversation
     public static bool TryProfileLookup(ConversationState state, string phone, string input, out string reply)
     {
         reply = "";
-        if (string.IsNullOrWhiteSpace(state.Name)) return false;
+        if (!HasProfile(state)) return false;
         var text = NameConversation.Normalize(input);
-        var english = Regex.IsMatch(text, @"[A-Za-z]") && !Regex.IsMatch(text, @"[ء-ي]");
-        if (Regex.IsMatch(text, @"^(?:وش|ايش|ما هو|ماهو|تعرف|تذكر)\s+اسمي$|^(?:what(?:'s| is) my name|do you (?:know|remember) my name)$", RegexOptions.IgnoreCase))
+        var english = state.PreferredReplyLanguage == "en" || (state.PreferredReplyLanguage is null && Regex.IsMatch(text, @"[A-Za-z]") && !Regex.IsMatch(text, @"[ء-ي]"));
+        if (IsIdentityQuestion(input))
         {
-            reply = english ? $"Your saved name is {state.Name}." : $"اسمك المسجل في ري باي: {state.Name}";
+            reply = english ? $"Of course! You’re {state.Name}, registered with RePay 👋" : $"أكيد أعرفك، أنت {state.Name}، ومسجّل معنا في ري باي 👋";
             return true;
         }
         if (Regex.IsMatch(text, @"^(?:وش|ايش|كم|ما هو|ماهو)\s+(?:رقم جوالي|رقم هاتفي|رقم الواتساب المسجل|رقمي المسجل)$|^(?:what(?:'s| is) my (?:registered phone(?: number)?|phone number|mobile number))$", RegexOptions.IgnoreCase))
@@ -76,4 +91,36 @@ public static class RegistrationConversation
         }
         return false;
     }
+
+    // Personalize simple greetings locally. No name or phone has to be sent
+    // to an external model, and a greeting remains a greeting even mid-task.
+    public static bool TryGreeting(ConversationState state, string input, out string reply)
+    {
+        reply = "";
+        if (!HasProfile(state)) return false;
+        var text = NameConversation.Normalize(input).Trim();
+        // Accept bare greetings only, not a greeting followed by a request.
+        var greeting = Regex.Match(text,
+            @"^(?<salutation>السلام عليكم(?: ورحمة الله(?: وبركاته)?)?|سلام عليكم|هلا(?: والله| وغلا| فيك)?|اهلا(?: وسهلا| فيك)?|مرحبا(?: فيك)?|صباح الخير|مساء الخير|صباح النور|مساء النور|hi|hello|hey|good morning|good afternoon|good evening|كيفك|شلونك|شخبارك|كيف حالك|وش اخبارك|how are you|how's it going)$",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        if (!greeting.Success) return false;
+        TransferConversation.DetectLanguage(state,input);
+        var first = state.Name!.Trim().Split(' ',StringSplitOptions.RemoveEmptyEntries)[0];
+        var english = state.PreferredReplyLanguage == "en" || (state.PreferredReplyLanguage is null && state.Language=="en");
+        var smallTalk=Regex.IsMatch(text,@"^(?:كيفك|شلونك|شخبارك|كيف حالك|وش اخبارك|how are you|how's it going)$",RegexOptions.IgnoreCase);
+        if (english)
+            reply=smallTalk?$"I’m good, thanks {first}! How are you?":$"Hey {first} 👋 How can I help?";
+        else if (smallTalk)
+            reply=$"تمام الحمد لله يا {first}، أنت شخبارك؟";
+        else if (text.StartsWith("السلام")||text.StartsWith("سلام عليكم"))
+            reply=$"وعليكم السلام يا {first} 👋 وش تبي أساعدك فيه؟";
+        else if (text.StartsWith("صباح"))
+            reply=$"صباح النور يا {first} ☀️";
+        else if (text.StartsWith("مساء"))
+            reply=$"مساء النور يا {first} 👋";
+        else
+            reply=$"يا هلا {first} 👋 وش أقدر أساعدك فيه؟";
+        return true;
+    }
+
 }

@@ -39,7 +39,7 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
             // work. Refresh while a slow request is in flight, stop before
             // the first actual reply. An indicator failure never blocks chat.
             using var typingLifetime=CancellationTokenSource.CreateLinkedTokenSource(ct);
-            var typingTask=retry||!NameConversation.TryFullName(state.Name??"",out _)||ConversationMemory.IsSensitive(message.Text)
+            var typingTask=retry||!RegistrationConversation.HasProfile(state)||ConversationMemory.IsSensitive(message.Text)
                 ?Task.CompletedTask:KeepTypingAsync(message.Id,typingLifetime.Token);
             try
             {
@@ -48,9 +48,9 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
             {
                 // An authenticated sender must finish registration before any
                 // attachment is sent to the media-understanding provider.
-                if(!NameConversation.TryFullName(state.Name??"",out _))
+                if(!RegistrationConversation.HasProfile(state))
                 {
-                    RegistrationConversation.TryReply(state,"[attachment]",receivedAt,out mediaReply);
+                    RegistrationConversation.TryReply(state,"",receivedAt,out mediaReply);
                     state.PendingRegistrationReply=true;
                 }
                 else if(media is null)
@@ -113,6 +113,11 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
             {
                 state.PendingRegistrationReply = true; // Keep account lookups out of model memory.
                 reply = profileLookup;
+            }
+            else if (RegistrationConversation.TryGreeting(state, message.Text, out var greetingReply))
+            {
+                state.PendingRegistrationReply = true; // Personalized greeting is local; never add the account name to model history.
+                reply = greetingReply;
             }
             else if ((await ReminderConversation.TryReplyAsync(store,state,message.Phone,message.Id,message.Text,message.SentAt,receivedAt,ct)) is { } reminderReply)
             {

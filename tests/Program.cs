@@ -15,7 +15,8 @@ var registrationEnv = new TestEnvironment { ContentRootPath = registrationDir };
 var registrationStore = new ConversationStore(registrationOptions, registrationEnv);
 await registrationStore.InitializeAsync();
 var registrationTransport = new RecordingHandler();
-var registrationRouter = new AgentRouter([new TestProvider()], NullLogger<AgentRouter>.Instance);
+var profileProvider = new TestProvider();
+var registrationRouter = new AgentRouter([profileProvider], NullLogger<AgentRouter>.Instance);
 var registrationApp = new WhatsAppOrchestrator(new MetaWhatsAppClient(new HttpClient(registrationTransport), registrationOptions), registrationRouter, registrationStore, registrationStore);
 const string registrationPhone = "966500000055";
 string RegistrationPayload(string id,string text,string phone=registrationPhone) => JsonSerializer.Serialize(new { entry = new[] { new { changes = new[] { new { value = new { metadata = new { phone_number_id = "test" }, messages = new[] { new { id, from = phone, timestamp = DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(), text = new { body = text } } } } } } } } });
@@ -33,12 +34,22 @@ await using (var pending = await registrationStore.OpenSessionAsync(registration
     pending.State.LastMessageAt = DateTimeOffset.UtcNow.AddHours(-1);
     await pending.SaveAsync(default);
 }
+Check((await RegistrationMessage("r-unknown-identity","انا مين؟")).Contains("اسمك الثنائي"),"Unregistered identity question must request a name, not register the question");
+Check((await RegistrationMessage("r-unknown-identity-en","Who am I")).Contains("first and last name"),"English identity question cannot become a profile name");
+Check(profileProvider.ReplyCalls==0,"New sender never reaches the model during registration");
 Check((await RegistrationMessage("r5","محمد السالم")).Contains("حفظت اسمك"),"Registration accepts two-part name after a pause");
 Check((await registrationStore.FindByMobileAsync(registrationPhone, default))?.DisplayName == "محمد السالم","Name persisted under authenticated phone in existing user directory");
 await using (var savedRegistration = await new ConversationStore(registrationOptions, registrationEnv).OpenSessionAsync(registrationPhone, default)) {
     Check(savedRegistration.State.Name == "محمد السالم" && savedRegistration.State.RegisteredAt is not null && !savedRegistration.State.ProfileNameRequested && savedRegistration.State.Turns.Count==0,"Completed registration persists without leaking name into chat memory");
 }
 Check((await RegistrationMessage("r6","وش اسمي؟")).Contains("محمد السالم"),"Conversation reads name from the same account record");
+foreach (var (id,question) in new[]{("r-who","انا مين"),("r-who2","من أنا؟"),("r-remember","تتذكرني؟"),("r-know","هل تعرفني؟"),("r-who-en","Who am I?"),("r-name-en","What’s my name?")})
+    Check((await RegistrationMessage(id,question)).Contains("محمد السالم"),"Identity question resolves sender account: "+id);
+Check((await RegistrationMessage("r-hello","هلا")).Contains("يا هلا محمد"),"Known user receives personalized greeting");
+Check((await RegistrationMessage("r-how","شخبارك")).Contains("يا محمد"),"Known user receives personalized small talk");
+Check(profileProvider.ReplyCalls==0,"Profile questions and personalized greetings never reach model or search");
+await using (var profileMemory=await registrationStore.OpenSessionAsync(registrationPhone,default))
+    Check(profileMemory.State.Turns.Count==0,"Local profile answers never copy names into model memory");
 Check((await RegistrationMessage("r7","وش رقم جوالي؟")).Contains("XXXX"),"Conversation returns masked registered phone");
 Check((await RegistrationMessage("r8","What is the capital of Japan?"))=="Question answered","Registered user can chat freely without another prompt");
 Check(registrationTransport.Typing.Any(b=>b.Contains("\"message_id\":\"r8\"")&&b.Contains("\"status\":\"read\"")&&b.Contains("\"typing_indicator\":{\"type\":\"text\"}")),"Registered user receives native typing indicator tied to inbound message");
@@ -278,7 +289,15 @@ Check((await RegistrationMessage("r10","My name is John Smith","966500000056")).
 await using (var legacyProfile=await registrationStore.OpenSessionAsync("966500000057",default)) {
     legacyProfile.State.Name="خالد السالم"; await legacyProfile.SaveAsync(default);
 }
-Check((await RegistrationMessage("r11","Hello","966500000057"))=="Question answered","Preexisting named users bypass registration");
+Check((await RegistrationMessage("r11","Hello","966500000057")).Contains("خالد"),"Preexisting named users bypass registration and receive personalized greeting");
+Check((await RegistrationMessage("r11-identity","انا مين","966500000057")).Contains("خالد السالم"),"Legacy profile answers using its own name, not previous sender");
+await using (var invalidProfile=await registrationStore.OpenSessionAsync("966500000093",default)) {
+    invalidProfile.State.Name="Who am I"; invalidProfile.State.Welcomed=true; await invalidProfile.SaveAsync(default);
+}
+Check((await RegistrationMessage("r-invalid-profile","السلام عليكم","966500000093")).Contains("اسمك الثنائي"),"Legacy invalid pseudo-name requires registration");
+Check(await registrationStore.FindByMobileAsync("966500000093",default) is null,"Invalid legacy pseudo-name is not a registered identity");
+Check((await RegistrationMessage("r-new-user","انا مين","966500000094")).Contains("اسمك الثنائي"),"Fresh sender cannot inherit another account name");
+Check((await RegistrationMessage("r-identity-third-party","Who is John Smith?"))=="Question answered","Third-party question remains ordinary conversation");
 using (var analytics=JsonDocument.Parse(JsonSerializer.Serialize(await registrationStore.AnalyticsAsync(default)))) {
     var registeredRows=analytics.RootElement.GetProperty("userList").EnumerateArray().Where(x=>x.GetProperty("name").GetString()=="محمد السالم").ToArray();
     Check(registeredRows.Length==1 && registeredRows[0].GetProperty("mobile").GetString()==ConversationLifecycle.MaskPhone(registrationPhone) && registeredRows[0].GetProperty("registeredAt").ValueKind==JsonValueKind.String,"OS analytics exposes one registered row with name and masked phone");
@@ -600,9 +619,9 @@ Console.WriteLine("All conversation and analytics checks passed");
 
 sealed class TestProvider : IAgentProvider
 {
- public string Action = "clarify"; public string Name => "Test"; public bool IsConfigured => true;
+ public int ReplyCalls; public string Action = "clarify"; public string Name => "Test"; public bool IsConfigured => true;
  public Task<string> InterpretAsync(string text, CancellationToken ct) => Task.FromResult(JsonSerializer.Serialize(new { action = Action, value = (string?)null }));
- public Task<string> ReplyAsync(string text, CancellationToken ct) => Task.FromResult("Question answered");
+ public Task<string> ReplyAsync(string text, CancellationToken ct) { ReplyCalls++; return Task.FromResult("Question answered"); }
 }
 sealed class RecordingHandler : HttpMessageHandler
 {

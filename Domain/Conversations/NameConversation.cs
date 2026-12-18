@@ -49,8 +49,9 @@ public static class NameConversation
     public static bool TryFullName(string input, out string name)
     {
         name = input.Trim();
-        if (Regex.IsMatch(Normalize(name), @"^(?:لا|مو|مش|ما|غير|الاسم|اسمي|ابي|ابغى|اريد|خلاص|عادي|اكيد|نعم|ايه|تمام|طيب)\b")) return false;
-        if (Regex.IsMatch(Normalize(name), @"\b(?:احول|حول|تحويل|ادفع|دفع|شراء|اشتري|جرب|نجرب|منتج|ابحث|دور|كم|كيف|وش|ايش|هل|متى)\b")) return false;
+        if (RegistrationConversation.IsIdentityQuestion(name)) return false;
+        if (Regex.IsMatch(Normalize(name), @"^(?:لا|مو|مش|ما|غير|الاسم|اسمي|ابي|ابغى|اريد|خلاص|عادي|اكيد|نعم|ايه|تمام|طيب|مين|منو|من|تعرفني|تذكرني|تتذكرني|هل|who|what|do|can|are|where|why|when|from|not|fine|thank|sure)\b", RegexOptions.IgnoreCase)) return false;
+        if (Regex.IsMatch(Normalize(name), @"\b(?:احول|حول|تحويل|ادفع|دفع|شراء|اشتري|جرب|نجرب|منتج|ابحث|دور|كم|كيف|وش|ايش|هل|متى|مين|منو|اسمك|شسمك)\b")) return false;
         return ServiceConversation.TryGetName(name, out name) && name.Split(' ', StringSplitOptions.RemoveEmptyEntries).Length >= 2;
     }
 }
