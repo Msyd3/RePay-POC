@@ -194,7 +194,7 @@ using(var selectedMessage=JsonDocument.Parse(registrationTransport.Bodies.Last()
     var parameters=selectedMessage.RootElement.GetProperty("interactive").GetProperty("action").GetProperty("parameters");
     var url=new Uri(parameters.GetProperty("url").GetString()!);
     var selectedReview=await registrationStore.GetServiceReviewAsync(url.Fragment.TrimStart('#'),default);
-    Check(url.AbsolutePath=="/order-review"&&url.Query==""&&selectedReview?.DisplayedFare=="1950 SAR","Actual WhatsApp choice delivers one RePay review button with capability in fragment");
+    Check(url.Host==new Uri(registrationOptions.Value.ServiceReviewBaseUrl).Host&&url.AbsolutePath=="/order-review"&&url.Query==""&&selectedReview?.DisplayedFare=="1950 SAR","Actual WhatsApp choice delivers one RePay review button with capability in fragment");
 }
 var mediaApp=new WhatsAppOrchestrator(new MetaWhatsAppClient(new HttpClient(registrationTransport),registrationOptions),registrationRouter,registrationStore,registrationStore,mediaConversation);
 string MediaPayload(string id,string kind,string mime,string phone=registrationPhone)

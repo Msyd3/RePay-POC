@@ -9,6 +9,7 @@ public sealed class RePayOptionsValidator : IValidateOptions<RePayOptions>
     {
         var errors = new List<string>();
         CheckHttps(options.PublicApiBaseUrl, nameof(options.PublicApiBaseUrl), errors);
+        CheckHttps(options.ServiceReviewBaseUrl, nameof(options.ServiceReviewBaseUrl), errors);
         CheckHttps(options.WalletBaseUrl, nameof(options.WalletBaseUrl), errors);
         CheckHttps(options.MetaGraphBaseUrl, nameof(options.MetaGraphBaseUrl), errors);
         CheckHttps(options.GroqBaseUrl, nameof(options.GroqBaseUrl), errors);

@@ -39,7 +39,7 @@ public sealed record ServiceReviewDraft(string Token,ServiceReview Review)
         // as a seller's payable quote.
         var detail=safe.Card?.Kind=="flight"?RedactFlightDetails(safe.Card.Caption):null;
         if(detail?.Contains("محجوب")==true)detail=null;
-        var first=detail?.Split('\n')[0].Trim();
+        var first=detail?.Split('\n')[0].Split(" | ",StringSplitOptions.None)[0].Trim();
         var fare=first is not null&&Regex.IsMatch(first,@"^[0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{1,2})? SAR$|^[0-9]{1,7}(?:\.[0-9]{1,2})? SAR$")?first:null;
         var expires=now.AddMinutes(5)<task.ExpiresAt?now.AddMinutes(5):task.ExpiresAt;
         return new(Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32)),
