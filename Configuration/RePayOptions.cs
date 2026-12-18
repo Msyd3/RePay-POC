@@ -18,6 +18,8 @@ public sealed class RePayOptions
     public string GeminiBaseUrl { get; init; } = "https://generativelanguage.googleapis.com/v1beta";
     public string AnalyticsPhone { get; init; } = "";
     public string AnalyticsPassword { get; init; } = "";
+    // Separate dashboard authentication from the historical avatar lookup key.
+    public string AnalyticsAvatarKey { get; init; } = "";
     public string DatabaseConnectionString { get; init; } = "";
     public string DatabaseSchema { get; init; } = "";
     public bool RequireDurableDatabase { get; init; }

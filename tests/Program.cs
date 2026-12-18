@@ -10,7 +10,7 @@ void Check(bool ok, string label) { if (!ok) throw new Exception(label); Console
 // Exercise registration through real orchestrator/store code, with only Meta
 // delivery and the model mocked. Use a disposable database and synthetic users.
 var registrationDir = Path.Combine(Path.GetTempPath(), "repay-registration-checks-" + Guid.NewGuid());
-var registrationOptions = Options.Create(new RePayOptions { DataDirectory = registrationDir, MetaAccessToken = "fake", MetaPhoneNumberId = "test", AnalyticsPassword = "test-only" });
+var registrationOptions = Options.Create(new RePayOptions { DataDirectory = registrationDir, MetaAccessToken = "fake", MetaPhoneNumberId = "test", AnalyticsPassword = "test-only", AnalyticsAvatarKey = "legacy-avatar-key" });
 var registrationEnv = new TestEnvironment { ContentRootPath = registrationDir };
 var registrationStore = new ConversationStore(registrationOptions, registrationEnv);
 await registrationStore.InitializeAsync();
@@ -318,6 +318,8 @@ using (var analytics=JsonDocument.Parse(JsonSerializer.Serialize(await registrat
     var userIds=accountRows.Select(x=>x.GetProperty("userId").GetString()).ToArray();
     Check(userIds.All(id=>Guid.TryParseExact(id,"D",out _)) && userIds.Distinct().Count()==accountRows.Length,"OS user rows all have distinct durable IDs including incomplete profiles");
     var registeredRows=analytics.RootElement.GetProperty("userList").EnumerateArray().Where(x=>x.GetProperty("name").GetString()=="محمد السالم").ToArray();
+    var avatarKey=Convert.ToHexString(System.Security.Cryptography.HMACSHA256.HashData(System.Text.Encoding.UTF8.GetBytes("legacy-avatar-key"),System.Text.Encoding.UTF8.GetBytes("repay-avatar-phone:"+registrationPhone))).ToLowerInvariant();
+    Check(registeredRows[0].GetProperty("phoneAvatarKey").GetString()==avatarKey,"Rotating analytics authentication does not change historical avatar lookup keys");
     Check(registeredRows.Length==1 && registeredRows[0].GetProperty("userId").GetString()==registeredId && registeredRows[0].GetProperty("mobile").GetString()==ConversationLifecycle.MaskPhone(registrationPhone) && registeredRows[0].GetProperty("registeredAt").ValueKind==JsonValueKind.String,"OS analytics exposes one registered row with name and masked phone");
 }
 

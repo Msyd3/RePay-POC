@@ -440,7 +440,7 @@ public sealed partial class ConversationStore(IOptions<RePayOptions> options, IH
             var phone = rows.GetString(0);
             var repeat = s.RecordedTransferAmounts;
             userList.Add(new { userId = rows.IsDBNull(2) ? null : rows.GetString(2), waitlistNumber = waitlistNumbers[phone], phoneAvatarKey = Convert.ToHexString(
-                HMACSHA256.HashData(Encoding.UTF8.GetBytes(options.Value.AnalyticsPassword ?? ""),
+                HMACSHA256.HashData(Encoding.UTF8.GetBytes(string.IsNullOrEmpty(options.Value.AnalyticsAvatarKey) ? options.Value.AnalyticsPassword ?? "" : options.Value.AnalyticsAvatarKey),
                     Encoding.UTF8.GetBytes("repay-avatar-phone:" + phone))).ToLowerInvariant(), name = s.Name ?? "لم يحدد الاسم", mobile = ConversationLifecycle.MaskPhone(phone), operations = s.RecordedTransferAmounts, averageOperations = s.ConversationCount == 0 ? 0 : (decimal)s.RecordedTransferAmounts / s.ConversationCount, conversations = s.ConversationCount, registeredAt = s.RegisteredAt ?? (string.IsNullOrWhiteSpace(s.Name) ? null : s.FirstMessageAt) });
             users++;
             conversations += s.ConversationCount;
