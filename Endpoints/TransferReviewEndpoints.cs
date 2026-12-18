@@ -9,8 +9,8 @@ public static class TransferReviewEndpoints
         if (review is null) return Results.NotFound();
         var masked = review with
         {
-            Sender = review.Sender with { Name = MaskName(review.Sender.Name), Phone = ConversationLifecycle.MaskPhone(review.Sender.Phone) },
-            Recipient = review.Recipient with { Name = MaskName(review.Recipient.Name), Phone = ConversationLifecycle.MaskPhone(review.Recipient.Phone) }
+            Sender = review.Sender with { UserId = null, Name = MaskName(review.Sender.Name), Phone = ConversationLifecycle.MaskPhone(review.Sender.Phone) },
+            Recipient = review.Recipient with { UserId = null, Name = MaskName(review.Recipient.Name), Phone = ConversationLifecycle.MaskPhone(review.Recipient.Phone) }
         };
         return Results.Ok(masked);
     }

@@ -195,13 +195,13 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
                         throw new InvalidOperationException("Transfer review is missing required summary data.");
                     // Never trust a typed contact name for the wallet summary. Display it
                     // only when the recipient has a registered RePay profile in the durable store.
-                    var recipientName = (await userProfiles.FindByMobileAsync(draft.RecipientPhone, ct))?.DisplayName;
+                    var recipientProfile = await userProfiles.FindByMobileAsync(draft.RecipientPhone, ct);
                     var review = new TransferReview(
                         reviewId,
                         "pending",
                         "RePay",
-                        new TransferReviewPerson(message.Phone, null, state.Name, message.Phone),
-                        new TransferReviewPerson(draft.RecipientPhone, null, recipientName, draft.RecipientPhone),
+                        new TransferReviewPerson(message.Phone, null, state.Name, message.Phone, state.UserId),
+                        new TransferReviewPerson(draft.RecipientPhone, null, recipientProfile?.DisplayName, draft.RecipientPhone, recipientProfile?.UserId),
                         checked((int)(draft.Amount.Value * 100m)),
                         "SAR",
                         draft.Note);

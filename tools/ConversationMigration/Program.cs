@@ -13,6 +13,8 @@ if (string.IsNullOrWhiteSpace(sourceString) || string.IsNullOrWhiteSpace(targetS
 
 var tables = new (string Name, string Key, (string Name, NpgsqlDbType Type)[] Columns, string Definition)[]
 {
+    ("repay_user_identities", "phone", [("user_id", NpgsqlDbType.Text), ("phone", NpgsqlDbType.Text), ("created_at", NpgsqlDbType.Text)],
+        "user_id TEXT PRIMARY KEY, phone TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL"),
     ("repay_conversations", "phone", [("phone", NpgsqlDbType.Text), ("state", NpgsqlDbType.Text)],
         "phone TEXT PRIMARY KEY, state TEXT NOT NULL"),
     ("repay_webhook_inbox", "id", [("id", NpgsqlDbType.Text), ("payload", NpgsqlDbType.Text), ("status", NpgsqlDbType.Text), ("attempts", NpgsqlDbType.Integer), ("available_at", NpgsqlDbType.Text), ("created_at", NpgsqlDbType.Text), ("lease_until", NpgsqlDbType.Text), ("last_error", NpgsqlDbType.Text)],
@@ -60,7 +62,16 @@ try
         while (await reader.ReadAsync())
         {
             for (var i = 0; i < table.Columns.Length; i++) insert.Parameters[i].Value = reader.IsDBNull(i) ? DBNull.Value : reader.GetValue(i);
-            inserted += await insert.ExecuteNonQueryAsync();
+            var affected = await insert.ExecuteNonQueryAsync();
+            inserted += affected;
+            // Do not silently merge two account IDs during a future move.
+            if (table.Name == "repay_user_identities" && affected == 0)
+            {
+                await using var verify = new NpgsqlCommand("SELECT user_id FROM repay_chat.repay_user_identities WHERE phone=@phone", target, targetTx);
+                verify.Parameters.AddWithValue("phone", reader.GetString(1));
+                if (!string.Equals(await verify.ExecuteScalarAsync() as string, reader.GetString(0), StringComparison.Ordinal))
+                    throw new InvalidOperationException("Conflicting existing account identity.");
+            }
         }
         Console.WriteLine($"{table.Name}: inserted {inserted}; existing rows preserved");
     }

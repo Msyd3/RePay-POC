@@ -5,6 +5,7 @@ BEGIN;
 CREATE SCHEMA IF NOT EXISTS repay_chat;
 REVOKE ALL ON SCHEMA repay_chat FROM PUBLIC;
 CREATE TABLE IF NOT EXISTS repay_chat.repay_conversations (phone TEXT PRIMARY KEY, state TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS repay_chat.repay_user_identities (user_id TEXT PRIMARY KEY, phone TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS repay_chat.repay_webhook_inbox (
  id TEXT PRIMARY KEY, payload TEXT, status TEXT NOT NULL, attempts INTEGER NOT NULL,
  available_at TEXT NOT NULL, created_at TEXT NOT NULL, lease_until TEXT, last_error TEXT);

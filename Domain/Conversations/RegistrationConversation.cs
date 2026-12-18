@@ -27,6 +27,9 @@ public static class RegistrationConversation
     public static bool IsIdentityQuestion(string input) =>
         IdentityQuestion.IsMatch(NameConversation.Normalize(input).Replace('’','\''));
 
+    public static bool IsUserIdQuestion(string input) =>
+        Regex.IsMatch(NameConversation.Normalize(input).Replace('’','\''), @"^(?:وش|ايش|شنو|كم|ما هو|ماهو|عطني|اعطني|ابي|ابغى)\s+(?:معرفي|معرف حسابي|معرف المستخدم الخاص بي|معرفي في ري باي|ID حقي)$|^(?:معرفي|معرف حسابي|ID حقي|my (?:repay |user |account )?id|what(?:'s| is) my (?:repay |user |account )?id)$", RegexOptions.IgnoreCase);
+
     public static bool TryReply(ConversationState state, string input, DateTimeOffset now, out string reply)
     {
         reply = "";
@@ -38,6 +41,7 @@ public static class RegistrationConversation
         var candidate = ExplicitName.Replace(input.Trim(), "").Trim();
         if ((state.ProfileNameRequested || explicitName)
             && !IsIdentityQuestion(candidate)
+            && !IsUserIdQuestion(candidate)
             && !NotName.IsMatch(candidate)
             && NameConversation.TryFullName(candidate, out var name))
         {
@@ -78,6 +82,13 @@ public static class RegistrationConversation
         if (!HasProfile(state)) return false;
         var text = NameConversation.Normalize(input);
         var english = state.PreferredReplyLanguage == "en" || (state.PreferredReplyLanguage is null && Regex.IsMatch(text, @"[A-Za-z]") && !Regex.IsMatch(text, @"[ء-ي]"));
+        if (IsUserIdQuestion(input))
+        {
+            reply = state.UserId is { } id
+                ? (english ? $"Your RePay ID: {id}" : $"معرّفك في ري باي: {id}")
+                : (english ? "Your account ID is being prepared. Please ask again." : "جاري تجهيز معرّف حسابك، اسألني مرة ثانية.");
+            return true;
+        }
         if (IsIdentityQuestion(input))
         {
             reply = english ? $"Of course! You’re {state.Name}, registered with RePay 👋" : $"أكيد أعرفك، أنت {state.Name}، ومسجّل معنا في ري باي 👋";

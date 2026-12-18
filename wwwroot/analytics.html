@@ -26,7 +26,7 @@
 </div>
 <p id="updated" class="updated" role="status"></p>
 <h2 class="table-title">المستخدمون</h2>
-<div class="table-wrap"><table class="user-table" aria-label="نشاط المستخدمين"><colgroup><col style="width:28%"><col style="width:27%"><col style="width:15%"><col style="width:12%"><col style="width:18%"></colgroup><thead><tr><th scope="col">الاسم</th><th scope="col">رقم الجوال</th><th scope="col">عدد العمليات</th><th scope="col">متوسط العمليات</th><th scope="col">عدد المحادثات</th></tr></thead><tbody id="userRows"></tbody></table></div>
+<div class="table-wrap"><table class="user-table" aria-label="نشاط المستخدمين"><colgroup><col style="width:28%"><col style="width:27%"><col style="width:15%"><col style="width:12%"><col style="width:18%"></colgroup><thead><tr><th scope="col">الاسم</th><th scope="col">معرّف المستخدم</th><th scope="col">رقم الجوال</th><th scope="col">عدد العمليات</th><th scope="col">متوسط العمليات</th><th scope="col">عدد المحادثات</th></tr></thead><tbody id="userRows"></tbody></table></div>
 
 </section></main>
 <script>
@@ -48,8 +48,8 @@ async function refresh(){
   for(const key of ['totalAmounts','averageAmounts','averageOperations'])el(key).textContent=decimal.format(d[key]);
   el('userRows').replaceChildren();
   const users=[...(d.userList||[])].sort((a,b)=>b.operations-a.operations||b.conversations-a.conversations||a.name.localeCompare(b.name,'ar'));
-  for(const u of users){const row=document.createElement('tr');[u.name,u.mobile,count.format(u.operations),decimal.format(u.averageOperations),count.format(u.conversations)].forEach((value,index)=>{const cell=document.createElement('td');cell.textContent=englishDigits(String(value));if(index===1)cell.className='mobile';else if(index>1)cell.className='numeric';row.appendChild(cell);});el('userRows').appendChild(row);}
-  if(!users.length){const row=document.createElement('tr'),cell=document.createElement('td');cell.colSpan=5;cell.className='empty';cell.textContent='لا يوجد مستخدمون بعد';row.appendChild(cell);el('userRows').appendChild(row);}
+  for(const u of users){const row=document.createElement('tr');[u.name,u.userId??"—",u.mobile,count.format(u.operations),decimal.format(u.averageOperations),count.format(u.conversations)].forEach((value,index)=>{const cell=document.createElement('td');cell.textContent=englishDigits(String(value));if(index===1||index===2)cell.className='mobile';else if(index>2)cell.className='numeric';row.appendChild(cell);});el('userRows').appendChild(row);}
+  if(!users.length){const row=document.createElement('tr'),cell=document.createElement('td');cell.colSpan=6;cell.className='empty';cell.textContent='لا يوجد مستخدمون بعد';row.appendChild(cell);el('userRows').appendChild(row);}
   el('updated').replaceChildren();const time=document.createElement('time');time.dateTime=d.updatedAt;time.dir='ltr';time.textContent=new Date(d.updatedAt).toLocaleString('en-GB',{hour12:false});el('updated').append('آخر تحديث: ');el('updated').appendChild(time);signedIn(true);
  }catch(e){el('error').textContent=e.name==='AbortError'?'استغرق التحميل وقتًا طويلًا، جرّب التحديث مرة ثانية':e.message;}
  finally{clearTimeout(timeout);loading(false);}

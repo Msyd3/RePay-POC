@@ -14,6 +14,10 @@ public sealed record WebhookInboxItem(string Id, string Payload, int Attempts);
 public sealed class ConversationState
 {
     public string? Name { get; set; }
+    // Hydrated only by the durable account directory; never trusted from a
+    // conversation import, model output, or a mutable JSON snapshot.
+    [System.Text.Json.Serialization.JsonIgnore]
+    public string? UserId { get; internal set; }
     public bool ProfileNameRequested { get; set; }
     public bool PendingRegistrationReply { get; set; }
     public DateTimeOffset? RegisteredAt { get; set; }
@@ -109,6 +113,8 @@ public sealed partial class ConversationStore(IOptions<RePayOptions> options, IH
         }
         cmd.CommandText = $"CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_conversations (phone TEXT PRIMARY KEY, state TEXT NOT NULL)";
         await cmd.ExecuteNonQueryAsync();
+        cmd.CommandText = $"CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_user_identities (user_id TEXT PRIMARY KEY, phone TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL)";
+        await cmd.ExecuteNonQueryAsync();
         cmd.CommandText = $"""
             CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_webhook_inbox (
                 id TEXT PRIMARY KEY,
@@ -148,16 +154,19 @@ public sealed partial class ConversationStore(IOptions<RePayOptions> options, IH
         await cmd.ExecuteNonQueryAsync();
         // Preserve legacy names on upgrades when the original file is still available.
         var legacy = Path.Combine(environment.ContentRootPath, "App_Data", "users.json");
-        if (!File.Exists(legacy)) return;
-        using var users = JsonDocument.Parse(await File.ReadAllTextAsync(legacy));
-        foreach (var user in users.RootElement.EnumerateArray())
+        if (File.Exists(legacy))
         {
-            cmd.Parameters.Clear();
-            cmd.CommandText = $"INSERT INTO {SchemaPrefix}repay_conversations(phone,state) VALUES (@phone,@state) ON CONFLICT(phone) DO NOTHING";
-            Add(cmd, "phone", user.GetProperty("Phone").GetString()!);
-            Add(cmd, "state", JsonSerializer.Serialize(new ConversationState { Name = user.GetProperty("Name").GetString(), Welcomed = true }));
-            await cmd.ExecuteNonQueryAsync();
+            using var users = JsonDocument.Parse(await File.ReadAllTextAsync(legacy));
+            foreach (var user in users.RootElement.EnumerateArray())
+            {
+                cmd.Parameters.Clear();
+                cmd.CommandText = $"INSERT INTO {SchemaPrefix}repay_conversations(phone,state) VALUES (@phone,@state) ON CONFLICT(phone) DO NOTHING";
+                Add(cmd, "phone", user.GetProperty("Phone").GetString()!);
+                Add(cmd, "state", JsonSerializer.Serialize(new ConversationState { Name = user.GetProperty("Name").GetString(), Welcomed = true }));
+                await cmd.ExecuteNonQueryAsync();
+            }
         }
+        await BackfillUserIdsAsync(db, CancellationToken.None);
     }
 
     public async Task<string> EnqueueWebhookAsync(string payload, CancellationToken ct)
@@ -314,10 +323,18 @@ public sealed partial class ConversationStore(IOptions<RePayOptions> options, IH
             await using var db = CreateConnection();
             await db.OpenAsync(ct);
             await using var cmd = db.CreateCommand();
-            cmd.CommandText = $"SELECT state FROM {SchemaPrefix}repay_conversations WHERE phone=@phone";
+            cmd.CommandText = $"SELECT c.state,u.user_id FROM {SchemaPrefix}repay_conversations c LEFT JOIN {SchemaPrefix}repay_user_identities u ON u.phone=c.phone WHERE c.phone=@phone";
             Add(cmd, "phone", phone);
-            var raw = await cmd.ExecuteScalarAsync(ct) as string;
-            var state = raw is null ? new ConversationState() : JsonSerializer.Deserialize<ConversationState>(raw) ?? throw new InvalidDataException("Invalid conversation state");
+            ConversationState state;
+            bool existed;
+            await using (var reader = await cmd.ExecuteReaderAsync(ct))
+            {
+                existed = await reader.ReadAsync(ct);
+                state = existed ? JsonSerializer.Deserialize<ConversationState>(reader.GetString(0)) ?? throw new InvalidDataException("Invalid conversation state") : new ConversationState();
+                if (existed && !reader.IsDBNull(1)) state.UserId = reader.GetString(1);
+            }
+            if (existed && state.UserId is null)
+                state.UserId = await EnsureUserIdAsync(db, null, phone, ct);
             ConversationMemory.Sanitize(state);
             state.RecordTransferAmount(); // Preserve an available legacy summary before idle expiry/new requests.
             return new Session(this, phone, state, gate);
@@ -332,24 +349,38 @@ public sealed partial class ConversationStore(IOptions<RePayOptions> options, IH
         await using var db = CreateConnection();
         await db.OpenAsync(ct);
         await using var cmd = db.CreateCommand();
-        cmd.CommandText = $"SELECT state FROM {SchemaPrefix}repay_conversations WHERE phone=@phone";
+        cmd.CommandText = $"SELECT c.state,u.user_id FROM {SchemaPrefix}repay_conversations c LEFT JOIN {SchemaPrefix}repay_user_identities u ON u.phone=c.phone WHERE c.phone=@phone";
         Add(cmd, "phone", phone);
-        var raw = await cmd.ExecuteScalarAsync(ct) as string;
-        if (raw is null) return null;
-        var state = JsonSerializer.Deserialize<ConversationState>(raw);
-        return state is not null && RegistrationConversation.HasProfile(state) ? new RegisteredUserProfile(state.Name!.Trim()) : null;
+        ConversationState? state;
+        string? userId;
+        await using (var reader = await cmd.ExecuteReaderAsync(ct))
+        {
+            if (!await reader.ReadAsync(ct)) return null;
+            state = JsonSerializer.Deserialize<ConversationState>(reader.GetString(0));
+            userId = reader.IsDBNull(1) ? null : reader.GetString(1);
+        }
+        if (state is null || !RegistrationConversation.HasProfile(state)) return null;
+        userId ??= await EnsureUserIdAsync(db, null, phone, ct);
+        return new RegisteredUserProfile(state.Name!.Trim(), userId);
     }
 
     private async Task SaveAsync(string phone, ConversationState state, CancellationToken ct)
     {
         await using var db = CreateConnection();
         await db.OpenAsync(ct);
+        // Create the first identity and conversation atomically. Established
+        // sessions reuse their directory ID without regenerating it on save.
+        await using var tx = await db.BeginTransactionAsync(ct);
+        var userId = state.UserId ?? await EnsureUserIdAsync(db, tx, phone, ct);
         await using var cmd = db.CreateCommand();
+        cmd.Transaction = tx;
         cmd.CommandText = $"INSERT INTO {SchemaPrefix}repay_conversations(phone,state) VALUES (@phone,@state) ON CONFLICT(phone) DO UPDATE SET state=excluded.state";
         Add(cmd, "phone", phone);
         ConversationMemory.Sanitize(state);
         Add(cmd, "state", JsonSerializer.Serialize(state));
         await cmd.ExecuteNonQueryAsync(ct);
+        await tx.CommitAsync(ct);
+        state.UserId = userId;
     }
 
     public async Task PublishTransferReviewAsync(TransferReview review, DateTimeOffset expiresAt, CancellationToken ct)
@@ -397,7 +428,7 @@ public sealed partial class ConversationStore(IOptions<RePayOptions> options, IH
         await using var db = CreateConnection();
         await db.OpenAsync(ct);
         await using var cmd = db.CreateCommand();
-        cmd.CommandText = $"SELECT phone,state FROM {SchemaPrefix}repay_conversations";
+        cmd.CommandText = $"SELECT c.phone,c.state,u.user_id FROM {SchemaPrefix}repay_conversations c LEFT JOIN {SchemaPrefix}repay_user_identities u ON u.phone=c.phone";
         await using var rows = await cmd.ExecuteReaderAsync(ct);
         var userList = new List<object>();
         long users = 0, conversations = 0, transfers = 0, repeats = 0, recordedAmounts = 0;
@@ -408,7 +439,7 @@ public sealed partial class ConversationStore(IOptions<RePayOptions> options, IH
             s.RecordTransferAmount();
             var phone = rows.GetString(0);
             var repeat = s.RecordedTransferAmounts;
-            userList.Add(new { waitlistNumber = waitlistNumbers[phone], phoneAvatarKey = Convert.ToHexString(
+            userList.Add(new { userId = rows.IsDBNull(2) ? null : rows.GetString(2), waitlistNumber = waitlistNumbers[phone], phoneAvatarKey = Convert.ToHexString(
                 HMACSHA256.HashData(Encoding.UTF8.GetBytes(options.Value.AnalyticsPassword ?? ""),
                     Encoding.UTF8.GetBytes("repay-avatar-phone:" + phone))).ToLowerInvariant(), name = s.Name ?? "لم يحدد الاسم", mobile = ConversationLifecycle.MaskPhone(phone), operations = s.RecordedTransferAmounts, averageOperations = s.ConversationCount == 0 ? 0 : (decimal)s.RecordedTransferAmounts / s.ConversationCount, conversations = s.ConversationCount, registeredAt = s.RegisteredAt ?? (string.IsNullOrWhiteSpace(s.Name) ? null : s.FirstMessageAt) });
             users++;

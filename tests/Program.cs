@@ -29,19 +29,28 @@ Check((await RegistrationMessage("r1","السلام عليكم")).Contains("اس
 Check((await RegistrationMessage("r2","ابي اشتري جوال")).Contains("اسمك الثنائي"),"Other requests cannot bypass registration");
 Check((await RegistrationMessage("r3","محمد")).Contains("اسمك الثنائي"),"First name alone is insufficient");
 Check((await RegistrationMessage("r4","Good morning")).Contains("first and last name"),"English greeting is not misclassified as a name");
+string? pendingUserId=null;
 await using (var pending = await registrationStore.OpenSessionAsync(registrationPhone, default)) {
+    pendingUserId=pending.State.UserId;
+    Check(Guid.TryParseExact(pending.State.UserId, "D", out _), "First authenticated contact has a durable opaque account ID");
     Check(pending.State.Name is null && pending.State.ProfileNameRequested && pending.State.Turns.Count == 0,"Incomplete registration is not model conversation history");
     pending.State.LastMessageAt = DateTimeOffset.UtcNow.AddHours(-1);
     await pending.SaveAsync(default);
 }
 Check((await RegistrationMessage("r-unknown-identity","انا مين؟")).Contains("اسمك الثنائي"),"Unregistered identity question must request a name, not register the question");
 Check((await RegistrationMessage("r-unknown-identity-en","Who am I")).Contains("first and last name"),"English identity question cannot become a profile name");
+Check((await RegistrationMessage("r-unknown-id","my user id")).Contains("first and last name"),"An ID question cannot become a profile name");
 Check(profileProvider.ReplyCalls==0,"New sender never reaches the model during registration");
 Check((await RegistrationMessage("r5","محمد السالم")).Contains("حفظت اسمك"),"Registration accepts two-part name after a pause");
 Check((await registrationStore.FindByMobileAsync(registrationPhone, default))?.DisplayName == "محمد السالم","Name persisted under authenticated phone in existing user directory");
 await using (var savedRegistration = await new ConversationStore(registrationOptions, registrationEnv).OpenSessionAsync(registrationPhone, default)) {
+    Check(savedRegistration.State.UserId is not null && !JsonSerializer.Serialize(savedRegistration.State).Contains(savedRegistration.State.UserId),"Directory ID is not mutable conversation JSON");
     Check(savedRegistration.State.Name == "محمد السالم" && savedRegistration.State.RegisteredAt is not null && !savedRegistration.State.ProfileNameRequested && savedRegistration.State.Turns.Count==0,"Completed registration persists without leaking name into chat memory");
 }
+var registeredId = (await registrationStore.FindByMobileAsync(registrationPhone,default))!.UserId;
+Check(Guid.TryParseExact(registeredId,"D",out _) && registeredId==pendingUserId && !registeredId.Contains(registrationPhone),"Registered user ID is an opaque UUID, not the mobile number");
+Check((await RegistrationMessage("r-id","وش معرفي؟")).Contains(registeredId),"User can retrieve only their own RePay ID");
+Check((await RegistrationMessage("r-id-en","What is my user ID?")).Contains(registeredId),"English profile ID retrieval works without model or search");
 Check((await RegistrationMessage("r6","وش اسمي؟")).Contains("محمد السالم"),"Conversation reads name from the same account record");
 foreach (var (id,question) in new[]{("r-who","انا مين"),("r-who2","من أنا؟"),("r-remember","تتذكرني؟"),("r-know","هل تعرفني؟"),("r-who-en","Who am I?"),("r-name-en","What’s my name?")})
     Check((await RegistrationMessage(id,question)).Contains("محمد السالم"),"Identity question resolves sender account: "+id);
@@ -73,7 +82,13 @@ var amountStart = registrationTransport.Bodies.Count;
 await registrationApp.HandleAsync(RegistrationPayload("sports-then-five", "خمس", transferPhone), default);
 Check(registrationTransport.Bodies.Count == amountStart + 1 && registrationTransport.Bodies.Last().Contains("cta_url") && registrationTransport.Bodies.Last().Contains("5.00"), "Contact plus colloquial five sends one review CTA, no search cards or reaction");
 await using (var transferSession = await registrationStore.OpenSessionAsync(transferPhone, default))
+{
     Check(transferSession.State.Transfer is { Amount: 5, RequestedField: "review", RecipientPhone: "966500000059" } && transferSession.State.Transfer.ReviewId is not null, "Five-riyal review persists with original recipient");
+    var transferReview = await registrationStore.GetTransferReviewAsync(transferSession.State.Transfer!.ReviewId!, default);
+    Check(transferReview?.Sender.UserId == transferSession.State.UserId && transferReview?.Recipient.UserId is null, "Transfer summary links registered sender by ID without creating an account for unregistered recipient");
+    var publicReview=await TransferReviewEndpoints.GetAsync(transferSession.State.Transfer!.ReviewId!,registrationStore,new Microsoft.AspNetCore.Http.DefaultHttpContext(), default);
+    Check(publicReview is Microsoft.AspNetCore.Http.IValueHttpResult { Value: TransferReview publicData } && publicData.Sender.UserId is null && publicData.Recipient.UserId is null,"Public transfer review does not expose stable account IDs");
+}
 foreach(var amountText in new[] { "خمس", "خمسة", "خمس ريالات", "٥", "5 SAR", "five", "خمس بس" })
     Check(SendAmount.TryParseReply(amountText,out var parsed)&&parsed == 5, "Amount reply understood: " + amountText);
 Check(!SendAmount.TryParseReply("خمس دقائق",out _) && !SendAmount.TryParseReply("خمسة منتجات",out _) && !SendAmount.TryParseReply("كم سعر خمس ريالات؟",out _), "Duration, quantity and questions are not transfer amount replies");
@@ -299,10 +314,40 @@ Check(await registrationStore.FindByMobileAsync("966500000093",default) is null,
 Check((await RegistrationMessage("r-new-user","انا مين","966500000094")).Contains("اسمك الثنائي"),"Fresh sender cannot inherit another account name");
 Check((await RegistrationMessage("r-identity-third-party","Who is John Smith?"))=="Question answered","Third-party question remains ordinary conversation");
 using (var analytics=JsonDocument.Parse(JsonSerializer.Serialize(await registrationStore.AnalyticsAsync(default)))) {
+    var accountRows=analytics.RootElement.GetProperty("userList").EnumerateArray().ToArray();
+    var userIds=accountRows.Select(x=>x.GetProperty("userId").GetString()).ToArray();
+    Check(userIds.All(id=>Guid.TryParseExact(id,"D",out _)) && userIds.Distinct().Count()==accountRows.Length,"OS user rows all have distinct durable IDs including incomplete profiles");
     var registeredRows=analytics.RootElement.GetProperty("userList").EnumerateArray().Where(x=>x.GetProperty("name").GetString()=="محمد السالم").ToArray();
-    Check(registeredRows.Length==1 && registeredRows[0].GetProperty("mobile").GetString()==ConversationLifecycle.MaskPhone(registrationPhone) && registeredRows[0].GetProperty("registeredAt").ValueKind==JsonValueKind.String,"OS analytics exposes one registered row with name and masked phone");
+    Check(registeredRows.Length==1 && registeredRows[0].GetProperty("userId").GetString()==registeredId && registeredRows[0].GetProperty("mobile").GetString()==ConversationLifecycle.MaskPhone(registrationPhone) && registeredRows[0].GetProperty("registeredAt").ValueKind==JsonValueKind.String,"OS analytics exposes one registered row with name and masked phone");
 }
 
+// Exercise actual database migration against a pre-ID conversation, with no
+// changes to its saved JSON, and repeat initialization to simulate deployment.
+const string oldUserPhone="966500000097";
+const string oldUserName="سارة السالم";
+var legacyJson=JsonSerializer.Serialize(new ConversationState{Name=oldUserName,WaitlistNumber=777,MessageCount=4,Preferences=["coffee"]});
+await using (var legacyDb = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={Path.Combine(registrationDir,"repay.db")}"))
+{
+    await legacyDb.OpenAsync();
+    await using var insert=legacyDb.CreateCommand();
+    insert.CommandText="INSERT INTO repay_conversations(phone,state) VALUES ($phone,$state)";
+    insert.Parameters.AddWithValue("$phone",oldUserPhone);
+    insert.Parameters.AddWithValue("$state",legacyJson);
+    await insert.ExecuteNonQueryAsync();
+}
+var identityRestart = new ConversationStore(registrationOptions,registrationEnv);
+await identityRestart.InitializeAsync();
+var oldId = (await identityRestart.FindByMobileAsync(oldUserPhone,default))!.UserId;
+Check(Guid.TryParseExact(oldId,"D",out _) && oldId!=registeredId,"Preexisting user automatically backfilled with a unique ID");
+await identityRestart.InitializeAsync();
+Check((await identityRestart.FindByMobileAsync(oldUserPhone,default))?.UserId==oldId,"Repeated backfill does not change account identity");
+await using (var existing=await identityRestart.OpenSessionAsync(oldUserPhone,default))
+{
+    Check(existing.State.Name==oldUserName&&existing.State.WaitlistNumber==777&&existing.State.MessageCount==4,"Backfill preserves existing profile and queue history");
+    existing.State.Name="سارة العلي"; ConversationMemory.Forget(existing.State); await existing.SaveAsync(default);
+}
+Check((await identityRestart.FindByMobileAsync(oldUserPhone,default))?.UserId==oldId,"Rename and forgetting chat preserve immutable account ID");
+Check((await identityRestart.FindByMobileAsync(registrationPhone,default))?.UserId==registeredId,"Existing new-release ID survives store restart and backfill");
 // General chat survives the operational transfer idle timeout. Preferences are
 // closed values, while private details never enter this memory.
 var memory = new ConversationState { LastMessageAt=DateTimeOffset.UtcNow.AddHours(-2), Transfer=new TransferDraft { Amount=20 }, Turns=[new("user","أبي أزور الرياض"),new("assistant","وش تفضل؟")] };
