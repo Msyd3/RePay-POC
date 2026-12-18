@@ -31,6 +31,8 @@ public static class TransferConversation
     public static bool IsTransferRequest(string input)
     {
         var text=ConversationLifecycle.EnglishDigits(NameConversation.Normalize(input));
+        // "Convert this to PDF/English" or a currency conversion is not a money transfer.
+        if(Regex.IsMatch(text,@"^(?:(?:ابي|ابغى|اريد|ممكن|please)\s+)*(?:حول|حولها|حوله|احول|تحويل|convert)\s+(?:(?:النص|الكلام|الملف|الصوره|القصه|هذا النص|هذا الملف|text|file|image)\b|(?:.{0,60}\s+)?(?:الى|ل|to)\s*(?:pdf|word|excel|الانجليزي[هة]?|الانجليزية|العربي[هة]?|اللغة|صيغه|صيغة|english|arabic|format)(?:\b|$)|\d+(?:[.,]\d+)?\s*(?:دولار|ريال|يورو|جنيه|sar|usd|eur|gbp)\s+(?:الى|to|ل)\s*(?:دولار|ريال|يورو|جنيه|sar|usd|eur|gbp)\b)",RegexOptions.IgnoreCase))return false;
         return !input.TrimEnd().EndsWith('?') && !input.TrimEnd().EndsWith('؟') &&
             (Regex.IsMatch(text, @"^(?:(?:لو سمحت|ممكن|ابي|ابغى|اريد|ودي|please|i want to)\s+)*(?:(?:حول|حوله|احول|transfer)(?:$|\s+(?:\d|فلوس\b|مبلغ\b|money\b|cash\b|ل(?!ي\b)\S+|الى\s+|to\s+))|(?:ابي|ابغى|اريد|ودي)\s+تحويل$|تحويل\s+(?:مالي|مبلغ|فلوس|\d|ل\S+)|(?:ارسل|ابعث|send)\s+(?:فلوس\b|مبلغ\b|money\b|cash\b|\d+\s*(?:ريال|sar|to\b|ل\S+)|.{1,50}\s+\d+\s*(?:ريال|sar)\b))", RegexOptions.IgnoreCase) ||
             (Regex.Match(text, @"^(?:(?:ابي|ابغى|اريد|ودي|please|i want to)\s+)*(?:حول|حوله|احول|send|transfer)\s+(.+)$", RegexOptions.IgnoreCase) is { Success: true } spoken && SendAmount.TryParseReply(spoken.Groups[1].Value, out _)) ||
@@ -193,7 +195,7 @@ public static class TransferConversation
                 { s.Name = newName; s.AwaitingNameChange = false; return draft is null ? Welcome(s) : Next(s); }
                 return Say(s, "وش اسمك الثنائي الجديد؟", "What's your new first and last name?");
             }
-            if (decision.Action == "start_transfer")
+            if (decision.Action == "start_transfer" && IsTransferRequest(input))
             { s.Transfer = new(); s.TransferExamples++; s.AwaitingNameChange = false; if (decision.Value is not null) Extract(s.Transfer, ConversationLifecycle.EnglishDigits(decision.Value), false); return Next(s); }
             if (decision.Action == "cancel") { s.Transfer = null; return Say(s, "تم إلغاء الطلب", "Request cancelled"); }
             if (draft is not null && decision.Action is "edit_recipient" or "edit_amount")

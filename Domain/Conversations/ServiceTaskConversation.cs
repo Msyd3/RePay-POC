@@ -1,7 +1,7 @@
 using System.Text.RegularExpressions;
 namespace RePay.WhatsAppPoc.Services;
 
-public sealed record ServiceTaskState(string Kind,string Request,List<SourceOption> Options,DateTimeOffset ExpiresAt);
+public sealed record ServiceTaskState(string Kind,string Request,List<SourceOption> Options,DateTimeOffset ExpiresAt,List<string>? Details=null,DateTimeOffset? UpdatedAt=null);
 public sealed class ServiceTaskConversation(StudioAgentClient core)
 {
     public IReadOnlyList<SourceOption> LastSources {get;private set;}=[];
@@ -16,11 +16,11 @@ public sealed class ServiceTaskConversation(StudioAgentClient core)
     {
         reply="";selected=null;
         if(state.ServiceTask is not { } task)return false;
-        if(task.ExpiresAt<=now){state.ServiceTask=null;return false;}
+        if(task.ExpiresAt<=now||task.Options.Count==0)return false;
         var normalized=NameConversation.Normalize(ConversationLifecycle.EnglishDigits(input)).Trim().ToLowerInvariant();
-        var match=Regex.Match(normalized,@"^(?:(?:اختار|اختر|ابغى|ابي|احجز|اطلب|خذ|الخيار|option|choose|select|book|order)\s+)*(?:رقم\s+)?([1-3]|الاول|الاولى|الثاني|الثانية|الثالث|الثالثة|first|second|third)[.!؟?]?$");
+        var match=Regex.Match(normalized,@"^(?:(?:اختار|اختر|ابغى|ابي|احجز|اطلب|خذ|الخيار|option|choose|select|book|order)\s+)*(?:رقم\s+)?([1-9]|الاول|الاولى|الثاني|الثانية|الثالث|الثالثة|first|second|third)[.!؟?]?$");
         if(!match.Success)return false;
-        var n=match.Groups[1].Value switch {"1" or "الاول" or "الاولى" or "first"=>1,"2" or "الثاني" or "الثانية" or "second"=>2,_=>3};
+        var n=match.Groups[1].Value switch {"1" or "الاول" or "الاولى" or "first"=>1,"2" or "الثاني" or "الثانية" or "second"=>2,"3" or "الثالث" or "الثالثة" or "third"=>3,_=>int.Parse(match.Groups[1].Value)};
         var en=state.PreferredReplyLanguage=="en"||(!Regex.IsMatch(input,@"[ء-ي]")&&state.Language=="en");
         if(n>task.Options.Count){reply=en?"That option isn't available. Pick one of the displayed options.":"هذا الخيار غير موجود، اختر من الخيارات المعروضة.";return true;}
         var chosen=task.Options[n-1];selected=chosen;
@@ -36,23 +36,32 @@ public sealed class ServiceTaskConversation(StudioAgentClient core)
     {
         ResetSources();
         var now=DateTimeOffset.UtcNow;
+        ServiceTaskMemory.Sanitize(state,now);
         if(TrySelection(state,input,now,out var selection,out var chosen))
         {
             if(chosen?.Card is {Kind:"flight"}){LastReferences=[chosen];return selection;}
             if(chosen is not null){LastSources=[chosen];LastReferences=[chosen];return state.PreferredReplyLanguage=="en"||state.Language=="en"?"Here’s the option you chose. Review the current price and complete it with the provider.":"هذا الخيار اللي اخترته. راجع السعر وكمل الطلب من المصدر.";}
             return selection;
         }
-        if(state.ServiceTask is { ExpiresAt:var expiry } && expiry<=now)state.ServiceTask=null;
+        var control=ServiceTaskMemory.TryControl(state,input,now);
+        if(control is not null)return control;
+        if((state.ServiceTask?.Options.Count is null or 0)&&ServiceTaskMemory.IsSelection(input)&&!SendAmount.TryParseReply(input,out _))
+            return state.Language=="en"?"There are no active options. Tell me which task to resume or search again.":"ما فيه خيارات نشطة، قل لي أي مهمة نكملها أو نبحث من جديد.";
+        var continuing=false;
         if(!Intent(input)) {
-            if(state.ServiceTask is {Options.Count:>0}&&Regex.IsMatch(NameConversation.Normalize(input).Trim(),@"^(?:اي|ايه|نعم|تمام|ابغى|ابي|اكمل|كمل|yes|sure|go ahead)[.!؟?]?$",RegexOptions.IgnoreCase))
+            if(state.ServiceTask is {Options.Count:>0}&&ServiceTaskMemory.IsContinuation(input))
                 return state.Language=="en"?"Which option? Send me its number.":"أكيد، أي خيار تبي؟ اكتب رقمه.";
-            // Let clarification turns use the normal agent and its recent history.
-            if(state.ServiceTask is { Options.Count:>0 } && Regex.IsMatch(NameConversation.Normalize(input),@"^(?:اكد|اكد الحجز|اكد الطلب|تمم الحجز|confirm|confirm booking|confirm order)$",RegexOptions.IgnoreCase))
+            if(state.ServiceTask is {Options.Count:>0}&&Regex.IsMatch(NameConversation.Normalize(input),@"^(?:اكد|اكد الحجز|اكد الطلب|تمم الحجز|confirm|confirm booking|confirm order)$",RegexOptions.IgnoreCase))
                 return state.Language=="en"?"Select a numbered option to continue with the provider. I cannot confirm it yet.":"اختر رقم الخيار عشان أعطيك رابط الجهة. ما أقدر أؤكد الحجز أو الطلب بالنيابة عنك حاليًا.";
-            if(state.ServiceTask is { Options.Count:>0 })state.ServiceTask=null;
-            if(state.ServiceTask is not {Options.Count:0})return null;
-            // Only use short clearly responsive details; unrelated topics route normally.
-            if(input.Length>150||NameConversation.IsRequest(input)||TransferConversation.IsTransferRequest(input)||Regex.IsMatch(input,@"[؟?]|^(?:وش|كيف|هل|ما|why|what|how|hello|hi|هلا|السلام)\b",RegexOptions.IgnoreCase)){state.ServiceTask=null;return null;}
+            // Only affirmative responses or explicit edits continue a task with
+            // existing options. A new topic must never silently reuse its options.
+            continuing=state.ServiceTask is { } active&&(
+                ServiceTaskMemory.IsContinuation(input)||
+                Regex.IsMatch(NameConversation.Normalize(input),@"^(?:غير|عدل|خلها|خله|بدل|ابي نفس|ابغى نفس|change|update|make it|instead|same)",RegexOptions.IgnoreCase)||
+                active.Options.Count==0&&input.Length<=150&&!Regex.IsMatch(NameConversation.Normalize(input),@"[؟?]|^(?:وش|كيف|هل|ما|ابي|ابغى|اريد|دور|ابحث|ذكرني|why|what|how|hello|hi|هلا|السلام|find|search|remind|i want)(?:\s|$)",RegexOptions.IgnoreCase));
+            if(!continuing){ServiceTaskMemory.Pause(state,now);return null;}
+        } else {
+            ServiceTaskMemory.Pause(state,now);
         }
         if(!core.IsConfigured)return null;
         TransferConversation.DetectLanguage(state,input);
@@ -62,13 +71,13 @@ public sealed class ServiceTaskConversation(StudioAgentClient core)
             var result=await core.ReplyDetailedAsync(ContextConversation.Context(state,input),ct);
             var options=StudioAgentClient.SafeSources(result.Results);
             LastSources=options;LastReferences=StudioAgentClient.SafeSources(result.References??result.Results);LastFollowUp=StudioAgentClient.SafeFollowUp(result.FollowUp);
-            var request=state.ServiceTask?.Options.Count==0?state.ServiceTask.Request:ConversationMemory.Redact(input);
+            var request=ConversationMemory.Redact(input);
             var status=result.Service;
-            if(status is not null && status.Kind is ("booking" or "order"))
-                state.ServiceTask=new ServiceTaskState(status.Kind,request,options.Select(StudioAgentClient.PersistedOption).ToList(),now.AddMinutes(30));
-            else state.ServiceTask=null;
+            if(status is not null && status.Kind is ("booking" or "order") && status.Status is ("options_ready" or "clarifying"))
+                ServiceTaskMemory.Set(state,status.Kind,request,options,now,continuing);
+            else ServiceTaskMemory.Pause(state,now);
             return StudioAgentClient.Format(result);
         }
-        catch when(!ct.IsCancellationRequested){state.ServiceTask=null;return state.Language=="en"?"I couldn't check the available options right now. Please try again.":"ما قدرت أتحقق من الخيارات الآن، جرّب مرة ثانية.";}
+        catch when(!ct.IsCancellationRequested){ServiceTaskMemory.Pause(state,now);return state.Language=="en"?"I couldn't check the available options right now. Please try again.":"ما قدرت أتحقق من الخيارات الآن، جرّب مرة ثانية.";}
     }
 }

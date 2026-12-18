@@ -74,7 +74,7 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
                         }
                         else
                         {
-                            state.Transfer=null;state.PendingReviewButton=null;state.ServiceTask=null;
+                            state.Transfer=null;state.PendingReviewButton=null;ServiceTaskMemory.Pause(state,receivedAt);
                             var description=ConversationMemory.Redact(interpreted.Description??"");
                             var options=StudioAgentClient.SafeSources(interpreted.Results);
                             state.PendingSources=options;state.LastReferences=options.Select(o=>o with {Image=null,Card=null}).ToList();state.PendingSourceFollowUp=StudioAgentClient.SafeFollowUp(interpreted.FollowUp);
@@ -82,7 +82,7 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
                             state.PendingRegistrationReply=string.IsNullOrWhiteSpace(description);
                             mediaReply=StudioAgentClient.Format(new AgentChannelReply(interpreted.Reply??"ما قدرت أفهم الصورة، جرّب صورة أوضح.",options,null));
                             if(options.Count>0&&!state.PendingRegistrationReply)
-                                state.ServiceTask=new ServiceTaskState("order",description,options.ToList(),receivedAt.AddMinutes(30));
+                                ServiceTaskMemory.Set(state,"order",description,options,receivedAt);
                         }
                     }
                     catch when(!ct.IsCancellationRequested)
@@ -116,6 +116,7 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
             else if ((await ReminderConversation.TryReplyAsync(store,state,message.Phone,message.Id,message.Text,message.SentAt,receivedAt,ct)) is { } reminderReply)
             {
                 state.PendingRegistrationReply = true; // Reminder text is purpose-limited, not retained as assistant memory.
+                ServiceTaskMemory.Pause(state,receivedAt);
                 state.Transfer = null;
                 state.PendingReviewButton = null;
                 reply = reminderReply;
@@ -132,9 +133,10 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
             else
             {
                 ConversationMemory.Observe(state, message.Text);
+                if(ServiceTaskMemory.IsSpecificResume(message.Text)) {state.Transfer=null;state.PendingReviewButton=null;}
                 // Contacts and financial requests still use their dedicated review
                 // flow, never selecting a commerce result from another task.
-                if(message.Text.StartsWith("contact:")||TransferConversation.IsTransferRequest(message.Text)||TransferConversation.IsPhoneReply(message.Text))state.ServiceTask=null;
+                if(message.Text.StartsWith("contact:")||TransferConversation.IsTransferRequest(message.Text)||TransferConversation.IsPhoneReply(message.Text))ServiceTaskMemory.Pause(state,receivedAt);
                 var service=state.Transfer is null&&services is not null&&!TransferConversation.IsTransferRequest(message.Text)&&!TransferConversation.IsPhoneReply(message.Text)&&!NameConversation.IsRequest(message.Text)&&!message.Text.StartsWith("contact:")?await services.TryReplyAsync(state,message.Text,ct):null;
                 reply=service??await TransferConversation.ReplyAsync(state,message.Text,agent,ct);
                 if(state.Transfer is null&&!state.PendingRegistrationReply)
@@ -151,8 +153,8 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
                             state.PendingSourceFollowUp=reminderQuestion;
                         else state.PendingSourceFollowUp=null;
                     }
-                    if(service is null&&agent.LastService is {Kind: "booking" or "order"} task&&state.PendingSources.Count>0)
-                        state.ServiceTask=new ServiceTaskState(task.Kind,ConversationMemory.Redact(message.Text),state.PendingSources.Select(StudioAgentClient.PersistedOption).ToList(),receivedAt.AddMinutes(30));
+                    if(service is null&&agent.LastService is {Kind: "booking" or "order", Status: "options_ready" or "clarifying"} task)
+                        ServiceTaskMemory.Set(state,task.Kind,message.Text,state.PendingSources,receivedAt);
                 }
                 if(media is not null&&state.Transfer is null&&!state.PendingRegistrationReply&&IsVoiceRequest(message.Text))state.PendingVoiceReply=true;
             }

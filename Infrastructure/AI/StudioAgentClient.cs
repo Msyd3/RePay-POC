@@ -102,7 +102,9 @@ public sealed class StudioAgentClient(HttpClient http, IOptions<RePayOptions> op
             var departure=root.TryGetProperty("preferredDepartureAirport",out var dep)&&dep.ValueKind==JsonValueKind.String?dep.GetString():null;
             var destination=root.TryGetProperty("lastTravelDestination",out var dest)&&dest.ValueKind==JsonValueKind.String?dest.GetString():null;
             var references=root.TryGetProperty("lastReferences",out var refs)&&refs.ValueKind==JsonValueKind.Array?refs.Clone():JsonSerializer.SerializeToElement(Array.Empty<object>());
-            return new { messages, preferences, preferredLanguage = language, preferredDepartureAirport=departure,lastTravelDestination=destination,lastReferences=references };
+            var activeTask=root.TryGetProperty("activeServiceTask",out var task)&&task.ValueKind==JsonValueKind.Object?task.Clone():JsonSerializer.SerializeToElement<object?>(null);
+            var recalled=root.TryGetProperty("recalledMemory",out var memory)&&memory.ValueKind==JsonValueKind.Array?memory.Clone():JsonSerializer.SerializeToElement(Array.Empty<string>());
+            return new { messages, preferences, preferredLanguage = language, preferredDepartureAirport=departure,lastTravelDestination=destination,lastReferences=references,activeServiceTask=activeTask,recalledMemory=recalled };
         }
         catch (JsonException)
         {

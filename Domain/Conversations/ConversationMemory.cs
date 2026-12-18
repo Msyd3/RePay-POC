@@ -65,6 +65,7 @@ public static class ConversationMemory
         if(state.PreferredReplyLanguage is not ("ar" or "en"))state.PreferredReplyLanguage=null;
         if(state.PreferredDepartureAirport is { } airport&&!Airports.ContainsKey(airport))state.PreferredDepartureAirport=null;
         if(state.LastTravelDestination is { } destination&&!Airports.ContainsKey(destination))state.LastTravelDestination=null;
+        ServiceTaskMemory.Sanitize(state,DateTimeOffset.UtcNow);
         state.LastReferences=StudioAgentClient.SafeSources(state.LastReferences).Select(o=>o with {Image=null,Card=null}).ToList();
     }
     public static void Observe(ConversationState state,string input)
@@ -94,9 +95,25 @@ public static class ConversationMemory
         }
         Sanitize(state);
     }
+    // Retrieve only older user-authored facts with a meaningful lexical match.
+    // Never replay old assistant claims as facts or as current instructions.
+    public static List<string> Relevant(ConversationState state,string input)
+    {
+        if(IsSensitive(input))return [];
+        static HashSet<string> Keys(string text)=>Regex.Matches(NameConversation.Normalize(text).ToLowerInvariant(),@"[\p{L}]{3,}")
+            .Select(m=>m.Value).Where(t=>t is not ("ابي" or "ابغى" or "وش" or "كيف" or "ممكن" or "انا" or "تبي" or "the" or "and" or "what" or "you" or "please" or "want")).ToHashSet();
+        var query=Keys(input);
+        if(query.Count==0)return [];
+        return state.Turns.Take(Math.Max(0,state.Turns.Count-8)).Where(t=>t.Role=="user"&&!IsSensitive(t.Text)&&
+                Match(t.Text,@"^(?:انا |أنا |اسكن |أسكن |احب |أحب |افضل |أفضل |i live |i prefer |i like |my favorite |my home airport )"))
+            .Select(t=>new {Text=Redact(t.Text),Score=Keys(t.Text).Count(query.Contains)})
+            .Where(t=>t.Score>0&&!t.Text.Contains("محجوب")&&!t.Text.Contains("https://")).OrderByDescending(t=>t.Score)
+            .Select(t=>t.Text.Length>300?t.Text[..300]:t.Text).Distinct().Take(2).ToList();
+    }
     public static void Forget(ConversationState state)
     {
         state.ServiceTask=null;
+        state.PausedServiceTasks.Clear();
         state.ReminderDraft=null;
         state.Turns.Clear();
         state.Preferences.Clear();

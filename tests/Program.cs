@@ -106,6 +106,37 @@ Check(flightTransport.Bodies.Last().Contains("\"type\":\"text\"")&&flightTranspo
 var flightTask=new ConversationState{ServiceTask=new("booking","flight",cards.Select(StudioAgentClient.PersistedOption).ToList(),DateTimeOffset.UtcNow.AddMinutes(5))};
 Check(flightTask.ServiceTask.Options.All(o=>o.Card?.Data is null)&&ServiceTaskConversation.TrySelection(flightTask,"الخيار ٢",DateTimeOffset.UtcNow,out var flightSelection)&&flightSelection.Contains("1950 SAR")&&!flightSelection.Contains("1750 SAR")&&flightSelection.Contains("ما تم حجز"),"Number selects correct flight even when both share a provider URL; no booking");
 Check(ConversationMemory.Redact("Flight 2027-01-05 return 2027-01-10").Contains("2027-01-05")&&ConversationMemory.Redact("اتصل 0501234567").Contains("محجوب"),"Travel dates survive privacy filter but personal numbers remain redacted");
+// Task shelf: an intentional pause is not deletion, and an explicit resume
+// cannot revive stale fare approval or option indices.
+var taskNow=DateTimeOffset.UtcNow;
+var taskShelf=new ConversationState{Name="محمد الاختبار"};
+ServiceTaskMemory.Set(taskShelf,"booking","رحلة إلى لندن",cards,taskNow);
+ServiceTaskMemory.Set(taskShelf,"booking","يوم 7 يناير",cards,taskNow,true);
+Check(taskShelf.ServiceTask?.Request=="رحلة إلى لندن"&&taskShelf.ServiceTask.Details!.Contains("يوم 7 يناير"),"Task clarifications retain original request");
+ServiceTaskMemory.Pause(taskShelf,taskNow);
+Check(taskShelf.ServiceTask is null&&taskShelf.PausedServiceTasks.Count==1&&!ServiceTaskConversation.TrySelection(taskShelf,"الخيار الثاني",taskNow,out _),"Topic switch suspends booking; old option cannot be selected");
+ServiceTaskMemory.Set(taskShelf,"order","حذاء أبيض",interpreted.Results!,taskNow);
+ServiceTaskMemory.Pause(taskShelf,taskNow);
+Check(taskShelf.PausedServiceTasks.Count==2&&ServiceTaskMemory.TryControl(taskShelf,"مهامي",taskNow)!.Contains("حذاء أبيض"),"Independent service tasks remain available");
+var resumed=ServiceTaskMemory.TryControl(taskShelf,"كمل الحجز",taskNow);
+Check(resumed!.Contains("لندن")&&resumed.Contains("7 يناير")&&taskShelf.ServiceTask?.Options.Count==0&&!ServiceTaskConversation.TrySelection(taskShelf,"الخيار الثاني",taskNow,out _),"Explicit resume restores details but invalidates every old quote");
+Check(taskShelf.PausedServiceTasks.Single().Kind=="order","Resuming booking does not cancel other task");
+var serialized=JsonSerializer.Deserialize<ConversationState>(JsonSerializer.Serialize(taskShelf))!;
+Check(serialized.ServiceTask?.Details?.Contains("يوم 7 يناير")==true&&serialized.PausedServiceTasks.Count==1,"Task shelf survives persisted JSON restart");
+ServiceTaskMemory.TryControl(serialized,"كنسل الطلب",taskNow);
+Check(serialized.PausedServiceTasks.Count==0&&serialized.ServiceTask is not null,"Specific cancellation affects only named service task");
+ServiceTaskMemory.Pause(serialized,taskNow);
+ServiceTaskMemory.Sanitize(serialized,taskNow.AddDays(8));
+Check(serialized.PausedServiceTasks.Count==0,"Task retention expires after seven days");
+ServiceTaskMemory.Set(taskShelf,"order","رقم بطاقتي 4111111111111111",interpreted.Results!,taskNow);
+Check(taskShelf.ServiceTask is null,"Sensitive task text is not persisted");
+ConversationMemory.Forget(taskShelf);
+Check(taskShelf.ServiceTask is null&&taskShelf.PausedServiceTasks.Count==0,"Forget clears active and paused service memory");
+var relevantProfile=new ConversationState{Turns=[new("user","أنا أحب القهوة المختصة"),new("assistant","تمام") ]};
+for(var i=0;i<5;i++){relevantProfile.Turns.Add(new("user","Other topic"));relevantProfile.Turns.Add(new("assistant","Old answer"));}
+Check(ConversationMemory.Relevant(relevantProfile,"وش أفضل القهوة المختصة؟").SequenceEqual(new[]{"أنا أحب القهوة المختصة"})&&ConversationMemory.Relevant(relevantProfile,"متى مباراة الهلال؟").Count==0,"Older relevant user fact is recalled without unrelated assistant turns");
+foreach(var conversion in new[]{"حول النص للانجليزي","حول 10 دولار الى ريال","حول الملف الى PDF"})
+    Check(!TransferConversation.IsTransferRequest(conversion),"Non-financial conversion does not trigger transfer: "+conversion);
 var mediaApp=new WhatsAppOrchestrator(new MetaWhatsAppClient(new HttpClient(registrationTransport),registrationOptions),registrationRouter,registrationStore,registrationStore,mediaConversation);
 string MediaPayload(string id,string kind,string mime,string phone=registrationPhone)
 {

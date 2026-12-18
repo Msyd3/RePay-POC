@@ -15,6 +15,8 @@ public static class ContextConversation
         lastTravelDestination = state.LastTravelDestination,
         lastReferences = state.LastReferences.Select(o=>new { title=o.Title,url=o.Url,domain=o.Domain }),
         preferredLanguage = state.PreferredReplyLanguage,
+        activeServiceTask = state.ServiceTask is { } task ? new { kind=task.Kind, request=task.Request, details=task.Details??[], requiresFreshOptions=true } : null,
+        recalledMemory = ConversationMemory.Relevant(state,input),
         recentConversation = state.Turns.TakeLast(ConversationMemory.MaxTurns).Select(t => new ChatTurn(t.Role, ConversationMemory.Redact(t.Text))),
         currentMessage = ConversationMemory.Redact(input)
     });

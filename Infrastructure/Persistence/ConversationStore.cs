@@ -44,6 +44,7 @@ public sealed class ConversationState
     public string? PendingSourceFollowUp {get;set;}
     public string? PendingReaction {get;set;}
     public ServiceTaskState? ServiceTask { get; set; }
+    public List<ServiceTaskState> PausedServiceTasks { get; set; } = [];
     public ReminderDraft? ReminderDraft { get; set; }
     public string? PendingFollowUp { get; set; }
     public int PendingReplyIndex { get; set; }
