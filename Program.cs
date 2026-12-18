@@ -35,6 +35,12 @@ app.Use(async (context, next) =>
     context.Response.Headers["X-Content-Type-Options"] = "nosniff";
     context.Response.Headers["Referrer-Policy"] = "no-referrer";
     context.Response.Headers["X-Frame-Options"] = "DENY";
+    if(context.Request.Path.StartsWithSegments("/service-review")||context.Request.Path=="/order-review")
+    {
+        context.Response.Headers.CacheControl="no-store, max-age=0";
+        context.Response.Headers["Content-Security-Policy"]="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'";
+        context.Response.Headers["X-Robots-Tag"]="noindex, nofollow, noarchive";
+    }
     await next();
 });
 app.UseCors("wallet-summary");
@@ -47,6 +53,8 @@ app.MapGet("/api/analytics/login-mode", (Microsoft.Extensions.Options.IOptions<R
     return Results.Ok(new { phone = false });
 });
 app.MapGet("/api/analytics", AnalyticsEndpoints.GetAsync).RequireRateLimiting("analytics");
+app.MapGet("/order-review", ServiceReviewEndpoints.Page).RequireRateLimiting("transfer-review");
+app.MapPost("/api/service-reviews/lookup", ServiceReviewEndpoints.LookupAsync).RequireRateLimiting("transfer-review");
 app.MapGet("/api/transfer-reviews/{id}", TransferReviewEndpoints.GetAsync).RequireRateLimiting("transfer-review");
 app.MapPost("/api/transfer-reviews/{id}/opened", DemoEndpoints.NotifyTransferReviewOpenedAsync).RequireRateLimiting("transfer-review");
 // Tarout probes the application root by default. Keep the explicit health

@@ -20,6 +20,17 @@ public sealed class MetaWhatsAppClient(HttpClient http, IOptions<RePayOptions> o
         using var response = await http.SendAsync(request, ct);
         await EnsureMetaSuccessAsync(response, ct);
     }
+    public async Task SendServiceReviewAsync(string to,string text,string token,string language,CancellationToken ct)
+    {
+        if(!ServiceReviewDraft.ValidToken(token))throw new InvalidOperationException("Invalid review token.");
+        // A fragment avoids exposing the capability in a query string or Referer
+        // when the review page first loads. The page reads it in its own origin.
+        var url=new Uri(new Uri(_options.PublicApiBaseUrl.TrimEnd('/')+"/"),"order-review#"+token).AbsoluteUri;
+        var label=language=="en"?"Review option":"مراجعة الخيار";
+        try {await SendPayloadAsync(new {messaging_product="whatsapp",to,type="interactive",interactive=new {type="cta_url",body=new {text},action=new {name="cta_url",parameters=new {url,display_text=label}}}},ct);}
+        catch(HttpRequestException ex) when(!ct.IsCancellationRequested&&ex.StatusCode is not null)
+        {await SendTextAsync(to,text+"\n"+url,ct);}
+    }
     // Use the merchant URL as a native button rather than displaying encoded URLs.
     public async Task SendSourceAsync(string to,SourceOption option,int number,string language,CancellationToken ct)
     {

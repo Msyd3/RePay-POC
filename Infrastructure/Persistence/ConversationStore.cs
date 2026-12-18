@@ -21,6 +21,7 @@ public sealed class ConversationState
     public string Language { get; set; } = "ar";
     public TransferDraft? Transfer { get; set; }
     public string? PendingReviewButton { get; set; }
+    public ServiceReviewDraft? PendingServiceReview { get; set; }
     public bool AwaitingNameChange { get; set; }
     public string? Focus { get; set; }
     public bool AwaitingClarification { get; set; }
@@ -126,6 +127,12 @@ public sealed partial class ConversationStore(IOptions<RePayOptions> options, IH
         cmd.CommandText = $"CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_transfer_reviews (id TEXT PRIMARY KEY, payload TEXT NOT NULL, expires_at TEXT NOT NULL)";
         await cmd.ExecuteNonQueryAsync();
         cmd.CommandText = $"CREATE INDEX IF NOT EXISTS repay_transfer_reviews_expiry ON {SchemaPrefix}repay_transfer_reviews(expires_at)";
+        await cmd.ExecuteNonQueryAsync();
+        cmd.CommandText = $"CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_service_reviews (token_hash TEXT PRIMARY KEY, owner TEXT NOT NULL, payload TEXT NOT NULL, expires_at TEXT NOT NULL)";
+        await cmd.ExecuteNonQueryAsync();
+        cmd.CommandText = $"CREATE INDEX IF NOT EXISTS repay_service_reviews_owner ON {SchemaPrefix}repay_service_reviews(owner)";
+        await cmd.ExecuteNonQueryAsync();
+        cmd.CommandText = $"CREATE INDEX IF NOT EXISTS repay_service_reviews_expiry ON {SchemaPrefix}repay_service_reviews(expires_at)";
         await cmd.ExecuteNonQueryAsync();
         cmd.CommandText = $"CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_transfer_demo_notifications (id TEXT PRIMARY KEY)";
         await cmd.ExecuteNonQueryAsync();

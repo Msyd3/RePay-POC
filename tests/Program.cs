@@ -153,6 +153,49 @@ await using(var resumedSession=await new ConversationStore(registrationOptions,r
     Check(resumedSession.State.PausedServiceTasks.Single().Request=="رحلة إلى دبي","Paused task survives database reopen under original account");
 await using(var differentSession=await registrationStore.OpenSessionAsync("966500000082",default))
     Check(differentSession.State.PausedServiceTasks.Count==0&&differentSession.State.ServiceTask is null,"Task memory is isolated by authenticated user");
+// Chosen service options produce a short-lived read-only review. The bearer
+// capability contains no customer data and cannot approve or execute anything.
+var reviewTaskNow=DateTimeOffset.UtcNow;
+var serviceReviewState=new ConversationState{Name="محمد الاختبار"};
+ServiceTaskMemory.Set(serviceReviewState,"booking","رحلة لندن",cards,reviewTaskNow);
+var reviewReply=await taskFlow.TryReplyAsync(serviceReviewState,"الخيار الثاني",default);
+var serviceDraft=taskFlow.LastReview!;
+Check(serviceDraft is not null&&ServiceReviewDraft.ValidToken(serviceDraft.Token)&&serviceDraft.Review.Status=="review_only"&&!serviceDraft.Review.ExecutionAllowed&&reviewReply!.Contains("ما تم حجز"),"Service selection prepares read-only review, not a booking or payment");
+Check(serviceDraft.Review.DisplayedFare=="1950 SAR"&&serviceDraft.Review.Details!.Contains("2027-01-05 08:00"),"Selected rather than sibling flight fare and itinerary preserved");
+Check(!JsonSerializer.Serialize(serviceDraft.Review).Contains("محمد الاختبار")&&!JsonSerializer.Serialize(serviceDraft.Review).Contains(samplePng),"Public service snapshot has no customer identity or raw card image");
+Check(ServiceReviewDraft.Prepare(serviceReviewState.ServiceTask!,new SourceOption("Unrelated","https://example.com/unrelated"),"ar",reviewTaskNow) is null,"Cannot create review from unselected result");
+Check(ServiceReviewDraft.Prepare(serviceReviewState.ServiceTask! with {ExpiresAt=reviewTaskNow.AddSeconds(-1)},cards[1],"ar",reviewTaskNow) is null,"Expired offer cannot create a review");
+const string reviewOwner="966500000083";
+await registrationStore.PublishServiceReviewAsync(reviewOwner,serviceDraft,default);
+await registrationStore.PublishServiceReviewAsync(reviewOwner,serviceDraft,default);
+Check((await registrationStore.GetServiceReviewAsync(serviceDraft.Token,default))?.DisplayedFare=="1950 SAR","Persisted review is readable and publication retry is idempotent");
+Check(await registrationStore.GetServiceReviewAsync("invalid",default) is null&&await registrationStore.GetServiceReviewAsync(new string('0',64),default) is null,"Malformed or guessed capability rejected");
+try {await registrationStore.PublishServiceReviewAsync(reviewOwner,serviceDraft with {Review=serviceDraft.Review with {Title="Modified"}},default);throw new Exception("Modified review accepted");}
+catch(InvalidOperationException){Console.WriteLine("PASS Immutable snapshot rejects modified publication");}
+var nextServiceReview=ServiceReviewDraft.Prepare(serviceReviewState.ServiceTask!,cards[0],"ar",reviewTaskNow)!;
+await registrationStore.PublishServiceReviewAsync(reviewOwner,nextServiceReview,default);
+Check(await registrationStore.GetServiceReviewAsync(serviceDraft.Token,default) is null&&await registrationStore.GetServiceReviewAsync(nextServiceReview.Token,default) is not null,"New selection revokes previous service review");
+var anotherOwnerReview=ServiceReviewDraft.Prepare(serviceReviewState.ServiceTask!,cards[1],"en",reviewTaskNow)!;
+await registrationStore.PublishServiceReviewAsync("966500000084",anotherOwnerReview,default);
+await registrationStore.ClearServiceReviewsAsync(reviewOwner,default);
+Check(await registrationStore.GetServiceReviewAsync(nextServiceReview.Token,default) is null&&await registrationStore.GetServiceReviewAsync(anotherOwnerReview.Token,default) is not null,"Clear review only affects that account");
+var productTask=new ServiceTaskState("order","حذاء",interpreted.Results!,reviewTaskNow.AddMinutes(30));
+var productReview=ServiceReviewDraft.Prepare(productTask,productTask.Options[0],"ar",reviewTaskNow)!;
+Check(productReview.Review.DisplayedFare is null&&!productReview.Review.ExecutionAllowed,"Product without confirmed fare never invents payable amount");
+var selectionPhone="966500000085";
+await using(var selectionSession=await registrationStore.OpenSessionAsync(selectionPhone,default)){
+    selectionSession.State.Name="عميل الاختبار";
+    ServiceTaskMemory.Set(selectionSession.State,"booking","رحلة لندن",cards,reviewTaskNow);
+    await selectionSession.SaveAsync(default);
+}
+var selectionApp=new WhatsAppOrchestrator(new MetaWhatsAppClient(new HttpClient(registrationTransport),registrationOptions),registrationRouter,registrationStore,registrationStore,mediaConversation,taskFlow);
+await selectionApp.HandleAsync(RegistrationPayload("service-review-selection","الخيار الثاني",selectionPhone),default);
+using(var selectedMessage=JsonDocument.Parse(registrationTransport.Bodies.Last())){
+    var parameters=selectedMessage.RootElement.GetProperty("interactive").GetProperty("action").GetProperty("parameters");
+    var url=new Uri(parameters.GetProperty("url").GetString()!);
+    var selectedReview=await registrationStore.GetServiceReviewAsync(url.Fragment.TrimStart('#'),default);
+    Check(url.AbsolutePath=="/order-review"&&url.Query==""&&selectedReview?.DisplayedFare=="1950 SAR","Actual WhatsApp choice delivers one RePay review button with capability in fragment");
+}
 var mediaApp=new WhatsAppOrchestrator(new MetaWhatsAppClient(new HttpClient(registrationTransport),registrationOptions),registrationRouter,registrationStore,registrationStore,mediaConversation);
 string MediaPayload(string id,string kind,string mime,string phone=registrationPhone)
 {

@@ -10,5 +10,6 @@ public interface IOutboundMessageChannel
     Task SendImageAsync(string to,string imageUrl,string caption,CancellationToken ct);
     Task SendTextAsync(string to, string text, CancellationToken ct);
     Task<string?> SendReminderAsync(string to, string text, CancellationToken ct);
+    Task SendServiceReviewAsync(string to,string text,string token,string language,CancellationToken ct);
     Task SendReviewAsync(string to, string text, string reviewId, string language, CancellationToken ct);
 }

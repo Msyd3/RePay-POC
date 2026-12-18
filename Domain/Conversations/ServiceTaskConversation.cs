@@ -7,7 +7,8 @@ public sealed class ServiceTaskConversation(StudioAgentClient core)
     public IReadOnlyList<SourceOption> LastSources {get;private set;}=[];
     public IReadOnlyList<SourceOption> LastReferences {get;private set;}=[];
     public string? LastFollowUp {get;private set;}
-    public void ResetSources(){LastSources=[];LastReferences=[];LastFollowUp=null;}
+    public ServiceReviewDraft? LastReview {get;private set;}
+    public void ResetSources(){LastSources=[];LastReferences=[];LastFollowUp=null;LastReview=null;}
     private static bool Intent(string input)=>Regex.IsMatch(NameConversation.Normalize(input).Trim(),
         @"^(?:(?:ابي|ابغي|ابغى|اريد|ودي|ممكن|لو سمحت)\s+)?(?:احجز|احجزي|حجز لي|اطلب لي|اطلب|اشتري لي|اشتري|اشتر لي|book|reserve|order|buy me)(?:\s|$)",RegexOptions.IgnoreCase);
     public static bool TrySelection(ConversationState state,string input,DateTimeOffset now,out string reply)
@@ -39,8 +40,15 @@ public sealed class ServiceTaskConversation(StudioAgentClient core)
         ServiceTaskMemory.Sanitize(state,now);
         if(TrySelection(state,input,now,out var selection,out var chosen))
         {
-            if(chosen?.Card is {Kind:"flight"}){LastReferences=[chosen];return selection;}
-            if(chosen is not null){LastSources=[chosen];LastReferences=[chosen];return state.PreferredReplyLanguage=="en"||state.Language=="en"?"Here’s the option you chose. Review the current price and complete it with the provider.":"هذا الخيار اللي اخترته. راجع السعر وكمل الطلب من المصدر.";}
+            if(chosen is not null&&state.ServiceTask is { } task)
+            {
+                var language=state.PreferredReplyLanguage??(Regex.IsMatch(input,@"[ء-ي]")?"ar":state.Language);
+                LastReferences=[chosen];
+                LastReview=ServiceReviewDraft.Prepare(task,chosen,language,now);
+                if(LastReview is not null)
+                    return language=="en"?"Here’s your selected option. Review the details and continue with the provider. No booking or payment has been made.":"جهزت لك الخيار اللي اخترته. راجع التفاصيل وكمل مع الجهة. ما تم حجز أو دفع.";
+                if(chosen.Card is not {Kind:"flight"})LastSources=[chosen];
+            }
             return selection;
         }
         var control=ServiceTaskMemory.TryControl(state,input,now);

@@ -34,7 +34,7 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
                 state.AwaitingNameChange = false;
             string reply;
             var retry = state.PendingMessageId == message.Id && state.PendingReply is not null;
-            if (!retry) { ConversationLifecycle.Expire(state, DateTimeOffset.UtcNow); state.PendingFollowUp = null; state.PendingReplyIndex = 0; state.PendingRegistrationReply = false; state.PendingVoiceReply=false; state.PendingImages=[]; state.PendingSources=[]; state.PendingSourceNumber=1;state.PendingSourceFollowUp=null;state.PendingReaction=null; agent.ResetSources(); services?.ResetSources(); }
+            if (!retry) { ConversationLifecycle.Expire(state, DateTimeOffset.UtcNow); state.PendingFollowUp = null; state.PendingReplyIndex = 0; state.PendingRegistrationReply = false; state.PendingVoiceReply=false; state.PendingImages=[]; state.PendingSources=[]; state.PendingSourceNumber=1;state.PendingSourceFollowUp=null;state.PendingReaction=null;state.PendingServiceReview=null; agent.ResetSources(); services?.ResetSources(); }
             // Start the native typing indicator before any model or search
             // work. Refresh while a slow request is in flight, stop before
             // the first actual reply. An indicator failure never blocks chat.
@@ -99,6 +99,7 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
             else if (ConversationMemory.IsForgetRequest(message.Text))
             {
                 ConversationMemory.Forget(state);
+                await store.ClearServiceReviewsAsync(message.Phone,ct);
                 reply = Regex.IsMatch(message.Text, @"[ء-ي]") ? "تم، مسحت ذاكرة المحادثة وتفضيلاتك المحفوظة. بيانات حسابك وعملياتك منفصلة عنها" : "Done. I cleared your chat memory and preferences. Account and transaction records are separate";
             }
             else if (ConversationMemory.IsSensitive(message.Text))
@@ -139,6 +140,8 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
                 if(message.Text.StartsWith("contact:")||TransferConversation.IsTransferRequest(message.Text)||TransferConversation.IsPhoneReply(message.Text))ServiceTaskMemory.Pause(state,receivedAt);
                 var service=state.Transfer is null&&services is not null&&!TransferConversation.IsTransferRequest(message.Text)&&!TransferConversation.IsPhoneReply(message.Text)&&!NameConversation.IsRequest(message.Text)&&!message.Text.StartsWith("contact:")?await services.TryReplyAsync(state,message.Text,ct):null;
                 reply=service??await TransferConversation.ReplyAsync(state,message.Text,agent,ct);
+                if(service is not null&&services?.LastReview is { } reviewDraft&&state.Transfer is null)state.PendingServiceReview=reviewDraft;
+                if(ServiceTaskMemory.IsSpecificCancel(message.Text))await store.ClearServiceReviewsAsync(message.Phone,ct);
                 if(state.Transfer is null&&!state.PendingRegistrationReply)
                 {
                     state.PendingSources=StudioAgentClient.SafeSources(service is not null?services!.LastSources:agent.LastSources);
@@ -200,6 +203,16 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
                     await store.PublishTransferReviewAsync(review, draft.ReviewExpiresAt.Value, ct);
                     await whatsapp.SendReviewAsync(message.Phone, reply, reviewId, state.Language, ct);
                 }
+                else if(state.PendingServiceReview is { } chosenReview)
+                {
+                    if(chosenReview.Review.ExpiresAt<=DateTimeOffset.UtcNow)
+                        await whatsapp.SendTextAsync(message.Phone,chosenReview.Review.Language=="en"?"This review expired. Ask me to check the option again.":"انتهت صلاحية المراجعة. اطلب مني أتحقق من الخيار مرة ثانية.",ct);
+                    else
+                    {
+                        await store.PublishServiceReviewAsync(message.Phone,chosenReview,ct);
+                        await whatsapp.SendServiceReviewAsync(message.Phone,reply,chosenReview.Token,chosenReview.Review.Language,ct);
+                    }
+                }
                 else await whatsapp.SendTextAsync(message.Phone, reply, ct);
                 state.PendingReplyIndex = 1;
                 await session.SaveAsync(ct);
@@ -259,6 +272,7 @@ public sealed class WhatsAppOrchestrator(IOutboundMessageChannel whatsapp, Agent
             state.PendingMessageId = null;
             state.PendingReply = null;
             state.PendingReviewButton = null;
+            state.PendingServiceReview=null;
             // Keep ordinary chat context only; never put sensitive values or transfer
             // review links in the general assistant's durable memory.
             if (!state.PendingRegistrationReply && state.Transfer is null && !(retry && message.Kind!="text") && !message.Text.StartsWith("contact:") && !NameConversation.IsRequest(message.Text) && !ConversationMemory.IsForgetRequest(message.Text) && !ConversationMemory.IsSensitive(message.Text))
