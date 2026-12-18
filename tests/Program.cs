@@ -121,13 +121,13 @@ Check(taskShelf.PausedServiceTasks.Count==2&&ServiceTaskMemory.TryControl(taskSh
 var resumed=ServiceTaskMemory.TryControl(taskShelf,"كمل الحجز",taskNow);
 Check(resumed!.Contains("لندن")&&resumed.Contains("7 يناير")&&taskShelf.ServiceTask?.Options.Count==0&&!ServiceTaskConversation.TrySelection(taskShelf,"الخيار الثاني",taskNow,out _),"Explicit resume restores details but invalidates every old quote");
 Check(taskShelf.PausedServiceTasks.Single().Kind=="order","Resuming booking does not cancel other task");
-var serialized=JsonSerializer.Deserialize<ConversationState>(JsonSerializer.Serialize(taskShelf))!;
-Check(serialized.ServiceTask?.Details?.Contains("يوم 7 يناير")==true&&serialized.PausedServiceTasks.Count==1,"Task shelf survives persisted JSON restart");
-ServiceTaskMemory.TryControl(serialized,"كنسل الطلب",taskNow);
-Check(serialized.PausedServiceTasks.Count==0&&serialized.ServiceTask is not null,"Specific cancellation affects only named service task");
-ServiceTaskMemory.Pause(serialized,taskNow);
-ServiceTaskMemory.Sanitize(serialized,taskNow.AddDays(8));
-Check(serialized.PausedServiceTasks.Count==0,"Task retention expires after seven days");
+var reloadedTaskShelf=JsonSerializer.Deserialize<ConversationState>(JsonSerializer.Serialize(taskShelf))!;
+Check(reloadedTaskShelf.ServiceTask?.Details?.Contains("يوم 7 يناير")==true&&reloadedTaskShelf.PausedServiceTasks.Count==1,"Task shelf survives persisted JSON restart");
+ServiceTaskMemory.TryControl(reloadedTaskShelf,"كنسل الطلب",taskNow);
+Check(reloadedTaskShelf.PausedServiceTasks.Count==0&&reloadedTaskShelf.ServiceTask is not null,"Specific cancellation affects only named service task");
+ServiceTaskMemory.Pause(reloadedTaskShelf,taskNow);
+ServiceTaskMemory.Sanitize(reloadedTaskShelf,taskNow.AddDays(8));
+Check(reloadedTaskShelf.PausedServiceTasks.Count==0,"Task retention expires after seven days");
 ServiceTaskMemory.Set(taskShelf,"order","رقم بطاقتي 4111111111111111",interpreted.Results!,taskNow);
 Check(taskShelf.ServiceTask is null,"Sensitive task text is not persisted");
 ConversationMemory.Forget(taskShelf);
@@ -137,6 +137,22 @@ for(var i=0;i<5;i++){relevantProfile.Turns.Add(new("user","Other topic"));releva
 Check(ConversationMemory.Relevant(relevantProfile,"وش أفضل القهوة المختصة؟").SequenceEqual(new[]{"أنا أحب القهوة المختصة"})&&ConversationMemory.Relevant(relevantProfile,"متى مباراة الهلال؟").Count==0,"Older relevant user fact is recalled without unrelated assistant turns");
 foreach(var conversion in new[]{"حول النص للانجليزي","حول 10 دولار الى ريال","حول الملف الى PDF"})
     Check(!TransferConversation.IsTransferRequest(conversion),"Non-financial conversion does not trigger transfer: "+conversion);
+var taskFlow=new ServiceTaskConversation(new StudioAgentClient(new HttpClient(mediaHttp),mediaOptions));
+var taskFlowState=new ConversationState{Name="محمد الاختبار"};
+ServiceTaskMemory.Set(taskFlowState,"booking","رحلة من الرياض إلى لندن",cards,taskNow);
+Check(await taskFlow.TryReplyAsync(taskFlowState,"وش أخبارك؟",default) is null&&taskFlowState.ServiceTask is null&&taskFlowState.PausedServiceTasks.Count==1,"Actual task router yields unrelated chat to general agent and saves booking");
+Check((await taskFlow.TryReplyAsync(taskFlowState,"كمل الحجز",default))!.Contains("لندن"),"Actual task router resumes only explicit booking");
+Check((await taskFlow.TryReplyAsync(taskFlowState,"الخيار الثاني",default))!.Contains("ما فيه خيارات"),"Actual task router refuses stale option after resume");
+await using(var taskSession=await registrationStore.OpenSessionAsync("966500000081",default)){
+    taskSession.State.Name="عميل الاختبار";
+    ServiceTaskMemory.Set(taskSession.State,"booking","رحلة إلى دبي",cards,taskNow);
+    ServiceTaskMemory.Pause(taskSession.State,taskNow);
+    await taskSession.SaveAsync(default);
+}
+await using(var resumedSession=await new ConversationStore(registrationOptions,registrationEnv).OpenSessionAsync("966500000081",default))
+    Check(resumedSession.State.PausedServiceTasks.Single().Request=="رحلة إلى دبي","Paused task survives database reopen under original account");
+await using(var differentSession=await registrationStore.OpenSessionAsync("966500000082",default))
+    Check(differentSession.State.PausedServiceTasks.Count==0&&differentSession.State.ServiceTask is null,"Task memory is isolated by authenticated user");
 var mediaApp=new WhatsAppOrchestrator(new MetaWhatsAppClient(new HttpClient(registrationTransport),registrationOptions),registrationRouter,registrationStore,registrationStore,mediaConversation);
 string MediaPayload(string id,string kind,string mime,string phone=registrationPhone)
 {

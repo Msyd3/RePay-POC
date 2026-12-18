@@ -35,7 +35,7 @@ public static class ServiceTaskMemory
         Sanitize(state,now);
         if(state.ServiceTask is not { } task)return;
         state.PausedServiceTasks.RemoveAll(t=>t.Kind==task.Kind);
-        state.PausedServiceTasks.Insert(0,task);
+        state.PausedServiceTasks.Insert(0,task with {Options=[]});
         state.ServiceTask=null;
     }
     public static void Set(ConversationState state,string kind,string request,IEnumerable<SourceOption> options,DateTimeOffset now,bool continuing=false)
