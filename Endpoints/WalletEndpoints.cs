@@ -1,0 +1,128 @@
+using System.Security.Cryptography;
+using System.Text.RegularExpressions;
+using Microsoft.Extensions.Options;
+
+namespace RePay.WhatsAppPoc.Services;
+
+public static class WalletEndpoints
+{
+    private const string Cookie="__Host-repay-wallet";
+    private static bool OnWallet(HttpContext context,RePayOptions options)=>
+        Uri.TryCreate(options.WalletBaseUrl,UriKind.Absolute,out var url) &&
+        url.Scheme=="https" && string.Equals(context.Request.Host.Host,url.Host,StringComparison.OrdinalIgnoreCase);
+    private static bool Enabled(HttpContext ctx,RePayOptions options,ConversationStore db)=>
+        OnWallet(ctx,options) && options.WalletAuthEnabled && db.HasDurableWebhookInbox;
+    private static string? Token(HttpContext ctx)=>ctx.Request.Cookies.TryGetValue(Cookie,out var value)&&ConversationStore.ValidWalletToken(value)?value:null;
+    private static void SetCookie(HttpContext ctx,string token,TimeSpan lifetime)=>ctx.Response.Cookies.Append(Cookie,token,new CookieOptions{HttpOnly=true,Secure=true,SameSite=SameSiteMode.Strict,Path="/",MaxAge=lifetime,IsEssential=true});
+    private static bool Csrf(HttpContext ctx,RePayOptions options,string? token)=>
+        token is not null && string.Equals(ctx.Request.Headers.Origin.ToString(),options.WalletBaseUrl.TrimEnd('/'),StringComparison.Ordinal)
+        && ConversationStore.WalletEqual(ctx.Request.Headers["X-CSRF-Token"].ToString(),ConversationStore.WalletMac(token,"wallet-csrf"));
+    private static string? Normalize(string? input)
+    {
+        var value=ConversationLifecycle.EnglishDigits(input??"").Trim().TrimStart('+');
+        if(Regex.IsMatch(value,@"^05[0-9]{8}$"))value="966"+value[1..];
+        return Regex.IsMatch(value,@"^9665[0-9]{8}$")?value:null;
+    }
+    private static bool ValidCode(string? code)=>code is not null&&Regex.IsMatch(code,@"^[0-9]{6}$");
+    private static async Task<IResult> Challenge(string phone,string token,ConversationStore db,MetaWhatsAppClient channel,CancellationToken ct)
+    {
+        // Unknown account and provider refusal both get the same public response.
+        // Only the registered user's authenticated WhatsApp number is messaged.
+        var id=ConversationStore.NewWalletToken();
+        var profile=await db.FindByMobileAsync(phone,ct);
+        if(profile is not null)
+        {
+            var code=RandomNumberGenerator.GetInt32(0,1000000).ToString("D6");
+            if(await db.CreateWalletChallengeAsync(id,phone,token,code,DateTimeOffset.UtcNow,ct))
+            {
+                try{await channel.SendTextAsync(phone,$"رمز دخول محفظة ري باي: {code}. صالح لمدة ٥ دقائق. لا تشاركه مع أي أحد.",ct);}
+                catch(HttpRequestException){ /* Same generic response; no credentials in logs. */ }
+            }
+            else id=await db.CurrentWalletChallengeAsync(phone,token,DateTimeOffset.UtcNow,ct)??id;
+        }
+        return Results.Ok(new{status="sent",challengeId=id});
+    }
+
+    public static void MapWalletApi(this WebApplication app)
+    {
+        var routes=app.MapGroup("/api");
+        routes.MapGet("/session",(HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db)=>{
+            ctx.Response.Headers.CacheControl="no-store";
+            if(!Enabled(ctx,options.Value,db))return Results.StatusCode(503);
+            var token=Token(ctx);
+            if(token is null){token=ConversationStore.NewWalletToken();SetCookie(ctx,token,TimeSpan.FromMinutes(15));}
+            return Results.Ok(new{csrfToken=ConversationStore.WalletMac(token,"wallet-csrf")});
+        }).RequireRateLimiting("wallet-auth");
+        routes.MapPost("/auth/otp/request",async (WalletPhone request,HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db,MetaWhatsAppClient channel,CancellationToken ct)=>{
+            ctx.Response.Headers.CacheControl="no-store";var token=Token(ctx);var p=Normalize(request.Phone);
+            if(!Enabled(ctx,options.Value,db))return Results.StatusCode(503);
+            if(!Csrf(ctx,options.Value,token))return Results.StatusCode(403);
+            if(p is null)return Results.BadRequest();
+            return await Challenge(p,token!,db,channel,ct);
+        }).RequireRateLimiting("wallet-auth");
+        routes.MapPost("/auth/otp/resend",async (WalletChallenge request,HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db,MetaWhatsAppClient channel,CancellationToken ct)=>{
+            ctx.Response.Headers.CacheControl="no-store";var token=Token(ctx);
+            if(!Enabled(ctx,options.Value,db))return Results.StatusCode(503);
+            if(!Csrf(ctx,options.Value,token))return Results.StatusCode(403);
+            if(!ConversationStore.ValidWalletToken(request.ChallengeId))return Results.BadRequest();
+            var phone=await db.WalletChallengePhoneAsync(request.ChallengeId!,token!,DateTimeOffset.UtcNow,ct);
+            if(phone is null)return Results.Ok(new{status="sent",challengeId=ConversationStore.NewWalletToken()});
+            return await Challenge(phone,token!,db,channel,ct);
+        }).RequireRateLimiting("wallet-auth");
+        routes.MapPost("/auth/otp/verify",async (WalletVerification request,HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db,CancellationToken ct)=>{
+            ctx.Response.Headers.CacheControl="no-store";var token=Token(ctx);
+            if(!Enabled(ctx,options.Value,db))return Results.StatusCode(503);
+            if(!Csrf(ctx,options.Value,token))return Results.StatusCode(403);
+            if(!ConversationStore.ValidWalletToken(request.ChallengeId)||!ValidCode(request.Code))return Results.BadRequest();
+            var next=ConversationStore.NewWalletToken();
+            if(!await db.VerifyWalletChallengeAsync(request.ChallengeId!,token!,request.Code!,next,DateTimeOffset.UtcNow,ct))return Results.Unauthorized();
+            SetCookie(ctx,next,TimeSpan.FromHours(8));return Results.Ok(new{status="verified"});
+        }).RequireRateLimiting("wallet-auth");
+        routes.MapGet("/profile",async (HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db,CancellationToken ct)=>{
+            ctx.Response.Headers.CacheControl="no-store";
+            if(!Enabled(ctx,options.Value,db))return Results.StatusCode(503);
+            var token=Token(ctx);if(token is null)return Results.Unauthorized();
+            var owner=await db.ReadWalletSessionAsync(token,DateTimeOffset.UtcNow,ct);if(owner is null)return Results.Unauthorized();
+            var profile=await db.ReadWalletProfileAsync(owner,ct);return profile is null?Results.Unauthorized():Results.Ok(profile);
+        });
+        routes.MapPatch("/profile",async (WalletProfilePatch request,HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db,CancellationToken ct)=>{
+            ctx.Response.Headers.CacheControl="no-store";var token=Token(ctx);
+            if(!Enabled(ctx,options.Value,db))return Results.StatusCode(503);
+            if(!Csrf(ctx,options.Value,token))return Results.StatusCode(403);
+            var owner=await db.ReadWalletSessionAsync(token!,DateTimeOffset.UtcNow,ct);if(owner is null)return Results.Unauthorized();
+            if(!await db.UpdateWalletProfileAsync(owner,request.FullName,request.Avatar?.Id,ct))return Results.BadRequest();
+            var profile=await db.ReadWalletProfileAsync(owner,ct);return profile is null?Results.Unauthorized():Results.Ok(profile);
+        }).RequireRateLimiting("wallet-auth");
+        routes.MapGet("/wallet/transfer-reviews/{id}",async (string id,HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db,CancellationToken ct)=>{
+            ctx.Response.Headers.CacheControl="no-store";
+            if(!Enabled(ctx,options.Value,db))return Results.StatusCode(503);
+            var token=Token(ctx);if(token is null)return Results.Unauthorized();
+            var owner=await db.ReadWalletSessionAsync(token,DateTimeOffset.UtcNow,ct);
+            if(owner is null)return Results.Unauthorized();
+            var review=await db.GetTransferReviewAsync(id,ct);
+            if(review is null||review.Sender.Phone!=owner.Phone||(review.Sender.UserId is not null&&review.Sender.UserId!=owner.UserId))return Results.NotFound();
+            return Results.Ok(new{id=review.Id,amountMinor=review.AmountMinor,currency=review.Currency,recipient=review.Recipient.Name??ConversationLifecycle.MaskPhone(review.Recipient.Phone),note=review.Note,demo=true});
+        }).RequireRateLimiting("wallet-auth");
+        routes.MapPost("/wallet/transfer-reviews/{id}/acknowledge",async (string id,HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db,MetaWhatsAppClient channel,CancellationToken ct)=>{
+            ctx.Response.Headers.CacheControl="no-store";var token=Token(ctx);
+            if(!Enabled(ctx,options.Value,db))return Results.StatusCode(503);
+            if(!Csrf(ctx,options.Value,token))return Results.StatusCode(403);
+            var owner=await db.ReadWalletSessionAsync(token!,DateTimeOffset.UtcNow,ct);if(owner is null)return Results.Unauthorized();
+            var review=await db.GetTransferReviewAsync(id,ct);
+            if(review is null||review.Sender.Phone!=owner.Phone||(review.Sender.UserId is not null&&review.Sender.UserId!=owner.UserId))return Results.NotFound();
+            return await DemoEndpoints.NotifyTransferReviewOpenedAsync(id,db,channel,ctx,ct);
+        }).RequireRateLimiting("wallet-auth");
+        routes.MapPost("/auth/logout",async (HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db,CancellationToken ct)=>{
+            ctx.Response.Headers.CacheControl="no-store";var token=Token(ctx);
+            if(!Enabled(ctx,options.Value,db))return Results.StatusCode(503);
+            if(!Csrf(ctx,options.Value,token))return Results.StatusCode(403);
+            await db.DeleteWalletSessionAsync(token!,ct);
+            ctx.Response.Cookies.Delete(Cookie,new CookieOptions{Secure=true,HttpOnly=true,SameSite=SameSiteMode.Strict,Path="/"});
+            return Results.NoContent();
+        });
+    }
+    public sealed record WalletPhone(string? Phone);
+    public sealed record WalletChallenge(string? ChallengeId);
+    public sealed record WalletVerification(string? ChallengeId,string? Code);
+    public sealed record WalletProfilePatch(string? FullName,WalletAvatar? Avatar);
+}

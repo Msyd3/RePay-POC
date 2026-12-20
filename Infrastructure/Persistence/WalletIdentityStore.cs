@@ -1,0 +1,138 @@
+using System.Data.Common;
+using System.Security.Cryptography;
+using System.Text;
+
+namespace RePay.WhatsAppPoc.Services;
+
+public sealed record WalletPrincipal(string UserId, string Phone);
+public sealed record WalletAvatar(string Id);
+public sealed record WalletProfile(string UserId, string FullName, string? Email, string Phone, WalletAvatar? Avatar);
+public sealed partial class ConversationStore
+{
+    // No account table duplication. Wallet credentials reference the same
+    // canonical user_id used by WhatsApp and the OS.
+    public async Task InitializeWalletAsync()
+    {
+        await using var db=CreateConnection();
+        await db.OpenAsync();
+        await using var cmd=db.CreateCommand();
+        foreach(var sql in new[]{
+            $"CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_wallet_challenges (id TEXT PRIMARY KEY,phone TEXT NOT NULL UNIQUE,browser_hash TEXT NOT NULL,pin_hash TEXT NOT NULL,created_at TEXT NOT NULL,expires_at TEXT NOT NULL,attempts INTEGER NOT NULL)",
+            $"CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_wallet_sessions (token_hash TEXT PRIMARY KEY,user_id TEXT NOT NULL,expires_at TEXT NOT NULL)",
+            $"CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_wallet_preferences (user_id TEXT PRIMARY KEY,avatar_id TEXT NOT NULL)"
+        }){cmd.CommandText=sql;await cmd.ExecuteNonQueryAsync();}
+    }
+
+    public static string NewWalletToken()=>Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32));
+    public static bool ValidWalletToken(string? value)=>value is {Length:64} && value.All(c=>c is >= '0' and <= '9' or >= 'a' and <= 'f');
+    public static string WalletHash(string token)=>Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(token)));
+    public static string WalletMac(string token,string message)=>Convert.ToHexStringLower(HMACSHA256.HashData(Convert.FromHexString(token),Encoding.UTF8.GetBytes(message)));
+    public static bool WalletEqual(string? a,string? b)=>a is not null && b is not null && a.Length==b.Length && CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(a),Encoding.UTF8.GetBytes(b));
+    private static string WalletTime(DateTimeOffset timestamp)=>timestamp.ToUniversalTime().ToString("O");
+
+    public async Task<bool> CreateWalletChallengeAsync(string id,string phone,string browserToken,string code,DateTimeOffset now,CancellationToken ct)
+    {
+        await using var db=CreateConnection(); await db.OpenAsync(ct);
+        await using var cmd=db.CreateCommand();
+        cmd.CommandText=$"DELETE FROM {SchemaPrefix}repay_wallet_challenges WHERE expires_at <= @now";
+        Add(cmd,"now",WalletTime(now.AddMinutes(-1))); await cmd.ExecuteNonQueryAsync(ct);cmd.Parameters.Clear();
+        cmd.CommandText=$"""
+            INSERT INTO {SchemaPrefix}repay_wallet_challenges(id,phone,browser_hash,pin_hash,created_at,expires_at,attempts)
+            VALUES(@id,@phone,@browser,@pin,@now,@expires,0)
+            ON CONFLICT(phone) DO UPDATE SET id=excluded.id,browser_hash=excluded.browser_hash,pin_hash=excluded.pin_hash,
+                created_at=excluded.created_at,expires_at=excluded.expires_at,attempts=0
+                WHERE repay_wallet_challenges.created_at <= @cutoff
+            """;
+        Add(cmd,"id",id);Add(cmd,"phone",phone);Add(cmd,"browser",WalletHash(browserToken));
+        Add(cmd,"pin",WalletMac(browserToken,"otp:"+id+":"+code));Add(cmd,"now",WalletTime(now));Add(cmd,"expires",WalletTime(now.AddMinutes(5)));Add(cmd,"cutoff",WalletTime(now.AddMinutes(-1)));
+        return await cmd.ExecuteNonQueryAsync(ct)==1;
+    }
+    public async Task<string?> CurrentWalletChallengeAsync(string phone,string browserToken,DateTimeOffset now,CancellationToken ct)
+    {
+        await using var db=CreateConnection();await db.OpenAsync(ct);await using var cmd=db.CreateCommand();
+        cmd.CommandText=$"SELECT id FROM {SchemaPrefix}repay_wallet_challenges WHERE phone=@phone AND browser_hash=@browser AND expires_at>@now";
+        Add(cmd,"phone",phone);Add(cmd,"browser",WalletHash(browserToken));Add(cmd,"now",WalletTime(now));
+        return await cmd.ExecuteScalarAsync(ct) as string;
+    }
+
+    public async Task<string?> WalletChallengePhoneAsync(string id,string browserToken,DateTimeOffset now,CancellationToken ct)
+    {
+        await using var db=CreateConnection();await db.OpenAsync(ct);await using var cmd=db.CreateCommand();
+        cmd.CommandText=$"SELECT phone FROM {SchemaPrefix}repay_wallet_challenges WHERE id=@id AND browser_hash=@browser AND expires_at>@now";
+        Add(cmd,"id",id);Add(cmd,"browser",WalletHash(browserToken));Add(cmd,"now",WalletTime(now));
+        return await cmd.ExecuteScalarAsync(ct) as string;
+    }
+
+    public async Task<bool> VerifyWalletChallengeAsync(string id,string browserToken,string code,string newToken,DateTimeOffset now,CancellationToken ct)
+    {
+        await using var db=CreateConnection(); await db.OpenAsync(ct);await using var tx=await db.BeginTransactionAsync(ct);
+        await using var cmd=db.CreateCommand();cmd.Transaction=tx;
+        // Atomic attempt count limits concurrent guesses across replicas.
+        cmd.CommandText=$"""
+            UPDATE {SchemaPrefix}repay_wallet_challenges SET attempts=attempts+1
+                WHERE id=@id AND browser_hash=@browser AND expires_at>@now AND attempts<5
+                RETURNING phone,pin_hash
+            """;
+        Add(cmd,"id",id); Add(cmd,"browser",WalletHash(browserToken)); Add(cmd,"now",WalletTime(now));
+        string? phone=null,pin=null;
+        await using(var r=await cmd.ExecuteReaderAsync(ct)){if(await r.ReadAsync(ct)){phone=r.GetString(0);pin=r.GetString(1);}}
+        if(phone is null || !WalletEqual(pin,WalletMac(browserToken,"otp:"+id+":"+code))){await tx.CommitAsync(ct);return false;}
+        // Consume challenge before minting session; rollback on any failure.
+        cmd.Parameters.Clear();cmd.CommandText=$"DELETE FROM {SchemaPrefix}repay_wallet_challenges WHERE id=@id AND browser_hash=@browser";
+        Add(cmd,"id",id);Add(cmd,"browser",WalletHash(browserToken));
+        if(await cmd.ExecuteNonQueryAsync(ct)!=1){await tx.RollbackAsync(ct);return false;}
+        cmd.Parameters.Clear();cmd.CommandText=$"SELECT user_id FROM {SchemaPrefix}repay_user_identities WHERE phone=@phone";Add(cmd,"phone",phone);
+        if(await cmd.ExecuteScalarAsync(ct) is not string userId){await tx.CommitAsync(ct);return false;}
+        cmd.Parameters.Clear();cmd.CommandText=$"DELETE FROM {SchemaPrefix}repay_wallet_sessions WHERE expires_at<=@now OR token_hash=@old";Add(cmd,"now",WalletTime(now));Add(cmd,"old",WalletHash(browserToken));await cmd.ExecuteNonQueryAsync(ct);
+        cmd.Parameters.Clear();cmd.CommandText=$"INSERT INTO {SchemaPrefix}repay_wallet_sessions(token_hash,user_id,expires_at) VALUES(@token,@user,@expires)";
+        Add(cmd,"token",WalletHash(newToken));Add(cmd,"user",userId);Add(cmd,"expires",WalletTime(now.AddHours(8)));await cmd.ExecuteNonQueryAsync(ct);await tx.CommitAsync(ct);return true;
+    }
+
+    public async Task<WalletPrincipal?> ReadWalletSessionAsync(string token,DateTimeOffset now,CancellationToken ct)
+    {
+        if(!ValidWalletToken(token))return null;
+        await using var db=CreateConnection();await db.OpenAsync(ct);await using var cmd=db.CreateCommand();
+        cmd.CommandText=$"""
+            SELECT u.user_id,u.phone FROM {SchemaPrefix}repay_wallet_sessions s
+            JOIN {SchemaPrefix}repay_user_identities u ON u.user_id=s.user_id
+            WHERE s.token_hash=@token AND s.expires_at>@now
+            """;
+        Add(cmd,"token",WalletHash(token));Add(cmd,"now",WalletTime(now));
+        await using var r=await cmd.ExecuteReaderAsync(ct);
+        return await r.ReadAsync(ct)?new WalletPrincipal(r.GetString(0),r.GetString(1)):null;
+    }
+    public async Task DeleteWalletSessionAsync(string token,CancellationToken ct)
+    {
+        await using var db=CreateConnection();await db.OpenAsync(ct);await using var cmd=db.CreateCommand();
+        cmd.CommandText=$"DELETE FROM {SchemaPrefix}repay_wallet_sessions WHERE token_hash=@token";Add(cmd,"token",WalletHash(token));await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    public async Task<WalletProfile?> ReadWalletProfileAsync(WalletPrincipal owner,CancellationToken ct)
+    {
+        var customer=await FindByMobileAsync(owner.Phone,ct);
+        if(customer is null||customer.UserId!=owner.UserId)return null;
+        await using var db=CreateConnection();await db.OpenAsync(ct);await using var cmd=db.CreateCommand();
+        cmd.CommandText=$"SELECT avatar_id FROM {SchemaPrefix}repay_wallet_preferences WHERE user_id=@user";Add(cmd,"user",owner.UserId);
+        var avatar=await cmd.ExecuteScalarAsync(ct) as string;
+        return new WalletProfile(owner.UserId,customer.DisplayName,null,ConversationLifecycle.MaskPhone(owner.Phone),avatar is null?null:new WalletAvatar(avatar));
+    }
+
+    public async Task<bool> UpdateWalletProfileAsync(WalletPrincipal owner,string? fullName,string? avatarId,CancellationToken ct)
+    {
+        string? validatedName=null;
+        if(fullName is not null && !NameConversation.TryFullName(fullName,out validatedName))return false;
+        if(avatarId is not null && !Enumerable.Range(1,10).Select(i=>$"remoji-{i:00}").Contains(avatarId))return false;
+        await using(var session=await OpenSessionAsync(owner.Phone,ct))
+        {
+            if(session.State.UserId!=owner.UserId || !RegistrationConversation.HasProfile(session.State))return false;
+            if(validatedName is not null){session.State.Name=validatedName;await session.SaveAsync(ct);}
+        }
+        if(avatarId is not null)
+        {
+            await using var db=CreateConnection();await db.OpenAsync(ct);await using var cmd=db.CreateCommand();
+            cmd.CommandText=$"INSERT INTO {SchemaPrefix}repay_wallet_preferences(user_id,avatar_id) VALUES(@user,@avatar) ON CONFLICT(user_id) DO UPDATE SET avatar_id=excluded.avatar_id";
+            Add(cmd,"user",owner.UserId);Add(cmd,"avatar",avatarId);await cmd.ExecuteNonQueryAsync(ct);
+        }
+        return true;
+    }
+}

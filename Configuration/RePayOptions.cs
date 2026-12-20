@@ -8,6 +8,7 @@ public sealed class RePayOptions
     public string PublicApiBaseUrl { get; init; } = "https://api.repay.sa";
     // Service review is hosted by the gateway. Override with a verified custom domain.
     public string ServiceReviewBaseUrl { get; init; } = "https://repay-whatsapp-gateway-xtnyng.tarout.app";
+    public bool WalletAuthEnabled { get; init; }
     public string WalletBaseUrl { get; init; } = "https://wallet.repay.sa";
     public string[] WalletOrigins { get; init; } = ["https://wallet.repay.sa"];
 

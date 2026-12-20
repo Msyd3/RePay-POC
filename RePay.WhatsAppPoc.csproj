@@ -10,6 +10,8 @@
     <Content Remove="tools/**" />
     <None Remove="tools/**" />
     <Content Remove="tests/**" />
+    <Content Remove="Wallet/**" />
+    <None Remove="Wallet/**" />
     <None Remove="tests/**" />
     <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.3" />
     <PackageReference Include="SQLitePCLRaw.bundle_e_sqlite3" Version="3.0.5" />

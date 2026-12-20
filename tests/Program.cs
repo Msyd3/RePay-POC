@@ -662,7 +662,41 @@ foreach (var sample in new[]
     }
 }
 
-Console.WriteLine("All conversation and analytics checks passed");
+
+// Wallet auth store: isolated test identity and shared canonical user ID, no network.
+await registrationStore.InitializeWalletAsync();
+var browserA=ConversationStore.NewWalletToken();
+var browserB=ConversationStore.NewWalletToken();
+var walletChallenge=ConversationStore.NewWalletToken();
+var walletSession=ConversationStore.NewWalletToken();
+var walletNow=DateTimeOffset.UtcNow;
+Check(await registrationStore.CreateWalletChallengeAsync(walletChallenge,registrationPhone,browserA,"123456",walletNow,default),"Wallet creates a short-lived account-bound challenge");
+Check(!await registrationStore.CreateWalletChallengeAsync(ConversationStore.NewWalletToken(),registrationPhone,browserB,"543210",walletNow.AddSeconds(1),default),"OTP rate limits phone across browsers");
+Check(!await registrationStore.VerifyWalletChallengeAsync(walletChallenge,browserB,"123456",walletSession,walletNow,default),"Copied OTP and challenge cannot be used by a different browser");
+Check(await registrationStore.VerifyWalletChallengeAsync(walletChallenge,browserA,"123456",walletSession,walletNow,default),"OTP mints one authenticated wallet session");
+Check(!await registrationStore.VerifyWalletChallengeAsync(walletChallenge,browserA,"123456",ConversationStore.NewWalletToken(),walletNow,default),"OTP cannot be replayed");
+var walletOwner=await registrationStore.ReadWalletSessionAsync(walletSession,walletNow,default);
+Check(walletOwner?.UserId==registeredId && walletOwner.Phone==registrationPhone,"Wallet resolves the same canonical account and WhatsApp phone");
+Check(await registrationStore.ReadWalletSessionAsync(browserA,walletNow,default) is null,"Pre-auth cookie is not a session credential");
+var walletProfile=await registrationStore.ReadWalletProfileAsync(walletOwner!,default);
+Check(walletProfile?.UserId==registeredId && walletProfile.Phone==ConversationLifecycle.MaskPhone(registrationPhone),"Wallet profile exposes only its own masked phone");
+Check(!await registrationStore.UpdateWalletProfileAsync(walletOwner!,"محمد",null,default),"Reject incomplete wallet profile names");
+Check(!await registrationStore.UpdateWalletProfileAsync(walletOwner!,null,"https://external.example",default),"Avatar ID allowlist rejects external URLs");
+Check(await registrationStore.UpdateWalletProfileAsync(walletOwner!,"محمد أحمد","remoji-01",default),"Persist wallet profile edits");
+Check((await registrationStore.FindByMobileAsync(registrationPhone,default))?.DisplayName=="محمد أحمد","WhatsApp/OS read the same edited name");
+Check((await registrationStore.ReadWalletProfileAsync(walletOwner!,default))?.Avatar?.Id=="remoji-01","Avatar is keyed by canonical user ID");
+Check(await registrationStore.ReadWalletSessionAsync(walletSession,walletNow.AddHours(9),default) is null,"Wallet session expires");
+await registrationStore.DeleteWalletSessionAsync(walletSession,default);
+Check(await registrationStore.ReadWalletSessionAsync(walletSession,walletNow,default) is null,"Logout revokes wallet session server-side");
+var limitedChallenge=ConversationStore.NewWalletToken();
+Check(await registrationStore.CreateWalletChallengeAsync(limitedChallenge,registrationPhone,browserA,"123456",walletNow.AddMinutes(1),default),"New code after cooldown");
+for(var i=0;i<5;i++)Check(!await registrationStore.VerifyWalletChallengeAsync(limitedChallenge,browserA,"000000",walletSession,walletNow.AddMinutes(1),default),"Invalid code rejected");
+Check(!await registrationStore.VerifyWalletChallengeAsync(limitedChallenge,browserA,"123456",walletSession,walletNow.AddMinutes(1),default),"Attempt limit blocks correct code after guessing limit");
+var expiredChallenge=ConversationStore.NewWalletToken();
+Check(await registrationStore.CreateWalletChallengeAsync(expiredChallenge,registrationPhone,browserA,"654321",walletNow.AddMinutes(2),default),"Create replacement challenge");
+Check(!await registrationStore.VerifyWalletChallengeAsync(expiredChallenge,browserA,"654321",walletSession,walletNow.AddMinutes(8),default),"Expired OTP rejected");
+
+Console.WriteLine("All conversation, analytics and wallet identity checks passed");
 
 sealed class TestProvider : IAgentProvider
 {

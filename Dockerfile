@@ -15,6 +15,7 @@ RUN apt-get update \
   && rm -rf /var/lib/apt/lists/*
 COPY --from=build /app/publish ./
 COPY --from=build /app/migration ./migration
+COPY --from=build /src/Wallet/public ./wallet
 
 ENV ASPNETCORE_URLS=http://0.0.0.0:10000
 ENV RePay__DataDirectory=/tmp/repay

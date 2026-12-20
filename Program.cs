@@ -1,3 +1,4 @@
+using Microsoft.Extensions.FileProviders;
 using Microsoft.AspNetCore.RateLimiting;
 using RePay.WhatsAppPoc.Services;
 
@@ -14,6 +15,12 @@ builder.Services.AddCors(options => options.AddPolicy("wallet-summary", policy =
 builder.Services.AddRateLimiter(options =>
 {
     options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
+    options.AddFixedWindowLimiter("wallet-auth", limiter =>
+    {
+        limiter.PermitLimit = 120;
+        limiter.Window = TimeSpan.FromMinutes(1);
+        limiter.QueueLimit = 0;
+    });
     options.AddFixedWindowLimiter("analytics", limiter =>
     {
         limiter.PermitLimit = 30;
@@ -46,6 +53,21 @@ app.Use(async (context, next) =>
 app.UseCors("wallet-summary");
 app.UseRateLimiter();
 app.UseStaticFiles();
+var walletFolder = Path.Combine(app.Environment.ContentRootPath, "wallet");
+if (!Directory.Exists(walletFolder)) walletFolder = Path.Combine(app.Environment.ContentRootPath, "Wallet", "public");
+if (Directory.Exists(walletFolder))
+{
+    app.UseStaticFiles(new StaticFileOptions { FileProvider = new PhysicalFileProvider(walletFolder), RequestPath = "/wallet-static", OnPrepareResponse = context => context.Context.Response.Headers.CacheControl = "no-cache" });
+}
+IResult WalletPage(HttpContext ctx) {
+    ctx.Response.Headers.CacheControl = "no-store";
+    return Results.File(Path.Combine(walletFolder, "index.html"), "text/html; charset=utf-8");
+}
+app.MapWalletApi();
+foreach (var route in new[] { "/wallet", "/profile", "/login", "/otp", "/cards", "/transactions", "/add-card", "/approval" })
+    app.MapGet(route, (HttpContext ctx) => WalletPage(ctx));
+app.MapGet("/summary", (HttpContext ctx) => Results.Redirect("/approval/" + ctx.Request.QueryString));
+
 app.MapGet("/analytics", () => Results.Redirect("/analytics.html"));
 app.MapGet("/api/analytics/login-mode", (Microsoft.Extensions.Options.IOptions<RePayOptions> options, HttpContext context) =>
 {
@@ -60,11 +82,14 @@ app.MapPost("/api/transfer-reviews/{id}/opened", DemoEndpoints.NotifyTransferRev
 // Tarout probes the application root by default. Keep the explicit health
 // endpoint for external monitoring and serve the same non-sensitive status at
 // the root so the hosting provider needs no product-specific configuration.
-app.MapGet("/", () => Results.Ok(new { status = "ok" }));
+app.MapGet("/", (HttpContext ctx) => Uri.TryCreate(repay.WalletBaseUrl, UriKind.Absolute, out var uri)
+    && string.Equals(ctx.Request.Host.Host,uri.Host,StringComparison.OrdinalIgnoreCase)
+    ? WalletPage(ctx) : Results.Ok(new { status = "ok" }));
 app.MapGet("/health", () => Results.Ok(new { status = "ok" }));
 app.MapGet("/webhooks/whatsapp", WebhookEndpoints.VerifyAsync);
 app.MapPost("/webhooks/whatsapp", WebhookEndpoints.ReceiveAsync);
 await app.Services.GetRequiredService<ConversationStore>().InitializeAsync();
+await app.Services.GetRequiredService<ConversationStore>().InitializeWalletAsync();
 app.Logger.LogInformation("WhatsApp sender PhoneNumberId: {PhoneNumberId}",
     app.Services.GetRequiredService<Microsoft.Extensions.Options.IOptions<RePayOptions>>().Value.MetaPhoneNumberId);
 app.Run();
