@@ -708,9 +708,10 @@ if(!string.IsNullOrWhiteSpace(pgEnvironment))
     await pgStore.InitializeAsync();await pgStore.InitializeWalletAsync();await pgStore.InitializeWalletAsync();
     const string pgPhone="966500000076";
     await using(var account=await pgStore.OpenSessionAsync(pgPhone,default))
-    {account.State.Name="Test Customer";await account.SaveAsync(default);}
-    var pgUser=(await pgStore.FindByMobileAsync(pgPhone,default))!;
-    await WalletSecurityChecks.RunAsync(pgStore,pgUser.UserId,pgPhone,Check);
+    {account.State.Name="محمد السالم";await account.SaveAsync(default);}
+    var pgUser=await pgStore.FindByMobileAsync(pgPhone,default);
+    Check(pgUser is not null,"PostgreSQL synthetic account persisted in canonical user directory");
+    await WalletSecurityChecks.RunAsync(pgStore,pgUser!.UserId,pgPhone,Check);
     Console.WriteLine("PASS PostgreSQL wallet security and atomic approval checks");
 }
 Console.WriteLine("All conversation, analytics and wallet identity checks passed");
