@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <base href="/">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#ffffff">
+  <meta name="referrer" content="no-referrer">
+  <title>RePay | قائمة الانتظار</title>
+  <meta name="description" content="تابع ترتيبك في قائمة انتظار RePay واحجز اسم المستخدم الموحد">
+  <link rel="icon" type="image/png" href="../assets/repay-logo.png">
+  <link rel="stylesheet" href="../css/styles.css">
+  <script src="../js/core.js"></script>
+  <script src="../js/config.js"></script>
+  <script src="../js/avatars.js?v=repay-shapes-2"></script>
+  <script src="../js/pages/waitlist.js" defer></script>
+</head>
+<body>
+<main class="waitlist-page">
+  <header class="waitlist-header">
+    <button id="waitlist-language" type="button" class="language-toggle" aria-label="Switch to English">EN</button>
+    <a class="waitlist-brand" href="https://repay.sa" aria-label="RePay"><img src="../assets/repay-logo.png" width="50" height="50" alt="RePay"></a>
+  </header>
+  <h1 id="waitlist-title">قائمة الانتظار</h1>
+  <p id="waitlist-intro" class="waitlist-intro">تابع ترتيبك وشارك دعوتك لتتقدم في القائمة</p>
+  <section class="waitlist-card waitlist-rank" aria-label="بيانات قائمة الانتظار">
+    <div class="waitlist-stats">
+      <div><h2 id="rank-title">ترتيبك الحالي</h2><strong id="waitlist-rank" class="waitlist-rank-value" aria-live="polite">0</strong></div>
+    </div>
+    <p id="waitlist-rank-note">سيظهر ترتيبك عند ربط حسابك بقائمة الانتظار</p>
+  </section>
+  <section class="waitlist-card" aria-labelledby="rewards-title">
+    <h2 id="rewards-title">مكافآت الدعوات</h2>
+    <p id="rewards-copy">كل 10 دعوات مكتملة تضيف 10 ريالات إلى رصيدك بعد الاطلاق</p>
+    <p id="referral-condition" class="waitlist-condition">شرط الاكتمال: التسجيل من رابط الدعوة والقيام بعملية تحويل</p>
+    <div class="waitlist-progress" aria-label="تقدم الدعوات"><span id="referral-progress"></span></div>
+    <div class="waitlist-reward-line"><strong id="referral-count">0 / 10</strong><span id="referral-cycle" class="referral-cycle">الدورة 0</span><span id="referral-status">بانتظار ربط الدعوات</span></div>
+  </section>
+  <section class="waitlist-card" aria-labelledby="username-title">
+    <h2 id="username-title">احجز اسم المستخدم</h2>
+    <p id="username-copy">اسم مستخدم واحد لكل حساباتك وعملياتك المالية</p>
+    <div class="waitlist-username"><input id="username-input" type="text" autocomplete="username" maxlength="20" placeholder="@username" disabled><button id="username-save" type="button" disabled>حجز</button></div>
+  </section>
+  <section class="waitlist-card" aria-labelledby="leaders-title">
+    <h2 id="leaders-title">لوحة المتصدرين 🏆</h2>
+    <div class="waitlist-leader-head" aria-hidden="true"><span id="leaders-name-column">الاسم</span><span id="leaders-number-column">رقم الجوال</span><span id="leaders-invites-column">الدعوات</span><span id="leaders-rank-column">الترتيب</span></div>
+    <div id="waitlist-leaders" class="waitlist-leaders" aria-live="polite"><p class="waitlist-empty">ستظهر القائمة عند تفعيل الدعوات</p></div>
+  </section>
+</main>
+</body>
+</html>

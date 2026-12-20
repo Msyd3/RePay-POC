@@ -1,0 +1,4 @@
+/* Consent banner removed by request. Analytics remains off unless a visitor has already opted in. */
+.rc-consent{display:none!important}
+
+.rc-preferences{position:fixed;z-index:9998;bottom:5px;right:8px;font:inherit;font-size:9px;padding:5px 8px;color:#444;background:#fff;border:1px solid #ddd;border-radius:5px;cursor:pointer}

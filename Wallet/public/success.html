@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <base href="/">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#00E0BA">
+  <meta name="referrer" content="no-referrer">
+  <title>RePay | نتيجة العملية</title>
+  <meta name="description" content="محفظة RePay — أرسل الأموال وادفع بسهولة رسالة وبموافقتك">
+  <link rel="icon" type="image/png" href="assets/repay-logo.png">
+  <link rel="stylesheet" href="css/styles.css">
+  <script src="js/core.js"></script>
+  <script src="js/config.js"></script>
+  <script src="js/pages/success.js" defer></script>
+  <link rel="stylesheet" href="js/control-consent.css">
+  <script src="js/repay-control.js" data-project="wallet" data-endpoint="https://repay-control-api.onrender.com" data-ga-id="G-0HYVR4PYX4" defer></script>
+  <script src="js/control-consent.js" defer></script>
+</head>
+<body class="success-body">
+  <main class="success-page" aria-labelledby="result-message">
+    <section class="success-content" aria-live="polite" aria-busy="true" id="result">
+      <img class="success-icon" id="success-icon" hidden src="assets/circle-check.svg" alt="" width="180" height="180">
+      <p class="success-amount" id="success-amount" hidden><img src="assets/sar.svg" width="28" height="32" alt="ريال سعودي"><bdi id="success-value"></bdi></p>
+      <h1 id="result-message">جارٍ التحقق من حالة العملية…</h1>
+    </section>
+    <a class="return-button" id="return-button" href="https://repay.sa">عودة</a>
+  </main>
+</body>
+</html>

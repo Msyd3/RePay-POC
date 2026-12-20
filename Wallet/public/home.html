@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <base href="/">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#ffffff">
+  <meta name="referrer" content="no-referrer">
+  <title>RePay | الرئيسية</title>
+  <meta name="description" content="محفظة RePay — أرسل الأموال وادفع بسهولة رسالة وبموافقتك">
+  <link rel="icon" type="image/png" href="assets/repay-logo.png">
+  <link rel="stylesheet" href="css/styles.css">
+  <script src="js/core.js"></script>
+  <script src="js/config.js"></script>
+  <script src="js/avatars.js?v=repay-shapes-2"></script>
+  <script src="js/pages/home.js" defer></script>
+  <script src="js/banking.js"></script>
+  <script src="js/pages/bank-account.js" defer></script>
+  <link rel="stylesheet" href="js/control-consent.css">
+  <script src="js/repay-control.js" data-project="wallet" data-endpoint="https://repay-control-api.onrender.com" data-ga-id="G-0HYVR4PYX4" defer></script>
+  <script src="js/control-consent.js" defer></script>
+</head>
+<body>
+<main class="home-page">
+  <header class="home-header"><a href="https://repay.sa" aria-label="RePay"><img src="assets/repay-logo.png" width="48" height="48" alt="RePay"></a><div class="account-control"><button type="button" class="home-avatar" id="account-toggle" aria-label="حساب محمد" aria-expanded="false" aria-controls="account-menu">M</button><div id="account-menu" class="account-menu" hidden><a href="/profile/">الصفحة الشخصية</a><a href="/waitlist/" id="waitlist-link">قائمة الانتظار</a><button type="button" id="logout-button">تسجيل خروج</button><button type="button" id="home-language">English</button></div></div></header>
+  <section class="balance-card" aria-labelledby="balance-title"><h1 id="balance-title">الرصيد</h1><p><img src="assets/sar.svg" width="30" height="34" alt="ريال سعودي"><bdi id="balance-value">0.00</bdi></p></section>
+  <div class="home-actions"><button id="transfer-button" type="button">تحويل سريع</button><button id="withdraw-button" type="button">سحب</button></div>
+  <p id="home-status" role="status" hidden></p>
+  <section class="transactions"><h2>العمليات</h2><div id="transaction-list"></div></section>
+</main>
+<dialog id="bank-sheet" class="bank-sheet" aria-labelledby="bank-title">
+<button class="sheet-handle" id="bank-resize" type="button" aria-label="توسيع الشيت" aria-expanded="false"></button>
+<div class="bank-sheet-header"><h2 id="bank-title">إضافة حساب بنكي</h2><button id="bank-close" type="button" aria-label="إغلاق">×</button></div>
+<div id="bank-saved" hidden><div id="bank-account-list"></div><button type="button" id="bank-add" aria-label="إضافة حساب إضافي"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg></button></div>
+<form id="bank-form">
+<label for="bank-iban">الآيبان</label><div class="iban-input-wrap"><input id="bank-iban" name="iban" type="text" inputmode="text" placeholder="SA00 0000 0000 0000 0000 0000" maxlength="29" autocomplete="off" dir="ltr" required><button type="button" id="bank-paste" aria-label="لصق"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="8" y="3" width="8" height="4" rx="1"/><path d="M8 5H5v16h14V5h-3M8 11h8M8 15h6"/></svg></button></div>
+<label for="bank-holder">الاسم الكامل</label><input id="bank-holder" name="accountHolder" type="text" placeholder="الاسم كما هو مسجّل في البنك" maxlength="120" autocomplete="name" required>
+<button id="bank-save" type="submit" disabled>حفظ الحساب</button>
+<button type="button" id="bank-form-cancel" hidden>رجوع</button>
+</form>
+<p id="bank-status" role="status" hidden></p>
+</dialog>
+</body>
+</html>
