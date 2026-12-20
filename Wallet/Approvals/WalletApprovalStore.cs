@@ -10,6 +10,11 @@ public sealed record WalletApprovalDecision(string? MerchantId, long AmountMinor
 
 public sealed partial class ConversationStore
 {
+    private static void AddApprovalAmount(DbCommand cmd,long amountMinor)
+    {
+        var parameter=cmd.CreateParameter();parameter.ParameterName="@amount";parameter.DbType=System.Data.DbType.Int64;parameter.Value=amountMinor;cmd.Parameters.Add(parameter);
+    }
+
     private async Task InitializeWalletApprovalsAsync(DbConnection db)
     {
         await using var cmd=db.CreateCommand();
@@ -46,7 +51,7 @@ public sealed partial class ConversationStore
             WHERE EXISTS(SELECT 1 FROM {SchemaPrefix}repay_user_identities WHERE user_id=@owner)
             """;
         Add(cmd,"id",quote.Id);Add(cmd,"owner",ownerId);Add(cmd,"merchant",merchantId);Add(cmd,"name",merchantName);
-        Add(cmd,"amount",amountMinor);Add(cmd,"currency",currency);Add(cmd,"version",quote.QuoteVersion);
+        AddApprovalAmount(cmd,amountMinor);Add(cmd,"currency",currency);Add(cmd,"version",quote.QuoteVersion);
         Add(cmd,"now",WalletTime(now));Add(cmd,"expires",WalletTime(quote.ExpiresAt));
         if(await cmd.ExecuteNonQueryAsync(ct)!=1)throw new InvalidOperationException("Approval owner unavailable.");
         await AppendWalletAuditAsync(db,tx,ownerId,"approval.created",now,ct);
@@ -94,7 +99,7 @@ public sealed partial class ConversationStore
               AND currency=@currency AND quote_version=@version AND status=@previous AND expires_at>@now
             """;
         Add(cmd,"next",next);Add(cmd,"now",WalletTime(now));Add(cmd,"id",id);Add(cmd,"owner",ownerId);
-        Add(cmd,"merchant",quote.MerchantId);Add(cmd,"amount",quote.AmountMinor);Add(cmd,"currency",quote.Currency!);
+        Add(cmd,"merchant",quote.MerchantId);AddApprovalAmount(cmd,quote.AmountMinor);Add(cmd,"currency",quote.Currency!);
         Add(cmd,"version",quote.QuoteVersion!);Add(cmd,"previous",previous);
         if(await cmd.ExecuteNonQueryAsync(ct)!=1){await tx.RollbackAsync(ct);return false;}
         await AppendWalletAuditAsync(db,tx,ownerId,"approval."+next,now,ct);
