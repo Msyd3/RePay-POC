@@ -11,6 +11,15 @@ public sealed class RePayOptionsValidator : IValidateOptions<RePayOptions>
         CheckHttps(options.PublicApiBaseUrl, nameof(options.PublicApiBaseUrl), errors);
         CheckHttps(options.ServiceReviewBaseUrl, nameof(options.ServiceReviewBaseUrl), errors);
         CheckHttps(options.WalletBaseUrl, nameof(options.WalletBaseUrl), errors);
+        CheckHttps(options.McpBaseUrl, nameof(options.McpBaseUrl), errors);
+        if (Uri.TryCreate(options.WalletBaseUrl, UriKind.Absolute, out var wallet)
+            && (wallet.AbsolutePath != "/" || !string.IsNullOrEmpty(wallet.Query) || !string.IsNullOrEmpty(wallet.Fragment) || !string.IsNullOrEmpty(wallet.UserInfo)))
+            errors.Add("WalletBaseUrl must be an HTTPS origin without any path or credentials.");
+        if (options.WalletAuthEnabled && (string.IsNullOrWhiteSpace(options.DatabaseConnectionString)
+            || string.IsNullOrWhiteSpace(options.MetaAccessToken) || string.IsNullOrWhiteSpace(options.MetaPhoneNumberId)))
+            errors.Add("Wallet authentication requires durable database and a configured verification channel.");
+        if (options.WalletApprovalReadEnabled && !options.WalletAuthEnabled)
+            errors.Add("Wallet approval reads require wallet authentication.");
         CheckHttps(options.MetaGraphBaseUrl, nameof(options.MetaGraphBaseUrl), errors);
         CheckHttps(options.GroqBaseUrl, nameof(options.GroqBaseUrl), errors);
         CheckHttps(options.GeminiBaseUrl, nameof(options.GeminiBaseUrl), errors);

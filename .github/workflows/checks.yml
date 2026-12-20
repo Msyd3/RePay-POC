@@ -5,6 +5,22 @@ permissions:
 jobs:
   checks:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: repay_ci
+          POSTGRES_PASSWORD: repay_ci_only
+          POSTGRES_DB: repay_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U repay_ci -d repay_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      REPAY_TEST_POSTGRES: "Host=127.0.0.1;Port=5432;Database=repay_ci;Username=repay_ci;Password=repay_ci_only;SSL Mode=Disable"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4

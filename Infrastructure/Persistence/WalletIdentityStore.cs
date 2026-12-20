@@ -19,8 +19,14 @@ public sealed partial class ConversationStore
         foreach(var sql in new[]{
             $"CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_wallet_challenges (id TEXT PRIMARY KEY,phone TEXT NOT NULL UNIQUE,browser_hash TEXT NOT NULL,pin_hash TEXT NOT NULL,created_at TEXT NOT NULL,expires_at TEXT NOT NULL,attempts INTEGER NOT NULL)",
             $"CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_wallet_sessions (token_hash TEXT PRIMARY KEY,user_id TEXT NOT NULL,expires_at TEXT NOT NULL)",
-            $"CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_wallet_preferences (user_id TEXT PRIMARY KEY,avatar_id TEXT NOT NULL)"
+            $"CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_wallet_preferences (user_id TEXT PRIMARY KEY,avatar_id TEXT NOT NULL)",
+            $"CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_wallet_session_activity (token_hash TEXT PRIMARY KEY,last_seen TEXT NOT NULL)",
+            $"CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_wallet_otp_budget (phone TEXT NOT NULL,bucket TEXT NOT NULL,window_start TEXT NOT NULL,used INTEGER NOT NULL,PRIMARY KEY(phone,bucket,window_start))",
+            $"CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_wallet_audit_events (id TEXT PRIMARY KEY,user_id TEXT NOT NULL,action TEXT NOT NULL,occurred_at TEXT NOT NULL)",
+            $"CREATE INDEX IF NOT EXISTS repay_wallet_audit_time ON {SchemaPrefix}repay_wallet_audit_events(occurred_at)",
+            $"CREATE INDEX IF NOT EXISTS repay_wallet_otp_budget_time ON {SchemaPrefix}repay_wallet_otp_budget(window_start)"
         }){cmd.CommandText=sql;await cmd.ExecuteNonQueryAsync();}
+        await InitializeWalletApprovalsAsync(db);
     }
 
     public static string NewWalletToken()=>Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32));
@@ -33,7 +39,8 @@ public sealed partial class ConversationStore
     public async Task<bool> CreateWalletChallengeAsync(string id,string phone,string browserToken,string code,DateTimeOffset now,CancellationToken ct)
     {
         await using var db=CreateConnection(); await db.OpenAsync(ct);
-        await using var cmd=db.CreateCommand();
+        await using var tx=await db.BeginTransactionAsync(ct);
+        await using var cmd=db.CreateCommand();cmd.Transaction=tx;
         cmd.CommandText=$"DELETE FROM {SchemaPrefix}repay_wallet_challenges WHERE expires_at <= @now";
         Add(cmd,"now",WalletTime(now.AddMinutes(-1))); await cmd.ExecuteNonQueryAsync(ct);cmd.Parameters.Clear();
         cmd.CommandText=$"""
@@ -44,8 +51,27 @@ public sealed partial class ConversationStore
                 WHERE repay_wallet_challenges.created_at <= @cutoff
             """;
         Add(cmd,"id",id);Add(cmd,"phone",phone);Add(cmd,"browser",WalletHash(browserToken));
-        Add(cmd,"pin",WalletMac(browserToken,"otp:"+id+":"+code));Add(cmd,"now",WalletTime(now));Add(cmd,"expires",WalletTime(now.AddMinutes(5)));Add(cmd,"cutoff",WalletTime(now.AddMinutes(-1)));
-        return await cmd.ExecuteNonQueryAsync(ct)==1;
+        Add(cmd,"pin",WalletMac(browserToken,"otp:"+id+":"+code));Add(cmd,"now",WalletTime(now));Add(cmd,"expires",WalletTime(now.Add(WalletSecurity.ChallengeLifetime)));Add(cmd,"cutoff",WalletTime(now.AddMinutes(-1)));
+        if(await cmd.ExecuteNonQueryAsync(ct)!=1){await tx.RollbackAsync(ct);return false;}
+        // Shared database quota is atomic across instances and independent of browser or IP.
+        var utc=now.ToUniversalTime();
+        var hour=new DateTimeOffset(utc.Year,utc.Month,utc.Day,utc.Hour,0,0,TimeSpan.Zero);
+        var day=new DateTimeOffset(utc.Year,utc.Month,utc.Day,0,0,0,TimeSpan.Zero);
+        foreach(var entry in new[]{(Name:"hour",Start:hour,Limit:WalletSecurity.OtpSendsPerHour),(Name:"day",Start:day,Limit:WalletSecurity.OtpSendsPerDay)})
+        {
+            cmd.Parameters.Clear();
+            cmd.CommandText=$"""
+                INSERT INTO {SchemaPrefix}repay_wallet_otp_budget(phone,bucket,window_start,used)
+                VALUES(@phone,@bucket,@start,1)
+                ON CONFLICT(phone,bucket,window_start) DO UPDATE SET used=repay_wallet_otp_budget.used+1
+                WHERE repay_wallet_otp_budget.used<@limit
+                """;
+            Add(cmd,"phone",phone);Add(cmd,"bucket",entry.Name);Add(cmd,"start",WalletTime(entry.Start));Add(cmd,"limit",entry.Limit);
+            if(await cmd.ExecuteNonQueryAsync(ct)!=1){await tx.RollbackAsync(ct);return false;}
+        }
+        cmd.Parameters.Clear();cmd.CommandText=$"DELETE FROM {SchemaPrefix}repay_wallet_otp_budget WHERE window_start<@cutoff";
+        Add(cmd,"cutoff",WalletTime(day.AddDays(-1)));await cmd.ExecuteNonQueryAsync(ct);
+        await tx.CommitAsync(ct);return true;
     }
     public async Task<string?> CurrentWalletChallengeAsync(string phone,string browserToken,DateTimeOffset now,CancellationToken ct)
     {
@@ -85,26 +111,56 @@ public sealed partial class ConversationStore
         if(await cmd.ExecuteScalarAsync(ct) is not string userId){await tx.CommitAsync(ct);return false;}
         cmd.Parameters.Clear();cmd.CommandText=$"DELETE FROM {SchemaPrefix}repay_wallet_sessions WHERE expires_at<=@now OR token_hash=@old";Add(cmd,"now",WalletTime(now));Add(cmd,"old",WalletHash(browserToken));await cmd.ExecuteNonQueryAsync(ct);
         cmd.Parameters.Clear();cmd.CommandText=$"INSERT INTO {SchemaPrefix}repay_wallet_sessions(token_hash,user_id,expires_at) VALUES(@token,@user,@expires)";
-        Add(cmd,"token",WalletHash(newToken));Add(cmd,"user",userId);Add(cmd,"expires",WalletTime(now.AddHours(8)));await cmd.ExecuteNonQueryAsync(ct);await tx.CommitAsync(ct);return true;
+        Add(cmd,"token",WalletHash(newToken));Add(cmd,"user",userId);Add(cmd,"expires",WalletTime(now.Add(WalletSecurity.SessionLifetime)));await cmd.ExecuteNonQueryAsync(ct);
+        cmd.Parameters.Clear();cmd.CommandText=$"DELETE FROM {SchemaPrefix}repay_wallet_session_activity WHERE token_hash NOT IN (SELECT token_hash FROM {SchemaPrefix}repay_wallet_sessions)";
+        await cmd.ExecuteNonQueryAsync(ct);
+        cmd.Parameters.Clear();cmd.CommandText=$"INSERT INTO {SchemaPrefix}repay_wallet_session_activity(token_hash,last_seen) VALUES(@token,@now)";
+        Add(cmd,"token",WalletHash(newToken));Add(cmd,"now",WalletTime(now));await cmd.ExecuteNonQueryAsync(ct);
+        await AppendWalletAuditAsync(db,tx,userId,"session.login",now,ct);
+        await tx.CommitAsync(ct);return true;
     }
 
     public async Task<WalletPrincipal?> ReadWalletSessionAsync(string token,DateTimeOffset now,CancellationToken ct)
     {
         if(!ValidWalletToken(token))return null;
-        await using var db=CreateConnection();await db.OpenAsync(ct);await using var cmd=db.CreateCommand();
+        await using var db=CreateConnection();await db.OpenAsync(ct);await using var tx=await db.BeginTransactionAsync(ct);
+        await using var cmd=db.CreateCommand();cmd.Transaction=tx;
+        cmd.CommandText=$"""
+            UPDATE {SchemaPrefix}repay_wallet_session_activity SET last_seen=CASE WHEN last_seen<@now THEN @now ELSE last_seen END
+            WHERE token_hash=@token AND last_seen>@idle AND EXISTS
+                (SELECT 1 FROM {SchemaPrefix}repay_wallet_sessions s WHERE s.token_hash=@token AND s.expires_at>@now)
+            """;
+        Add(cmd,"token",WalletHash(token));Add(cmd,"idle",WalletTime(now-WalletSecurity.SessionIdleTimeout));Add(cmd,"now",WalletTime(now));
+        if(await cmd.ExecuteNonQueryAsync(ct)!=1){await tx.RollbackAsync(ct);return null;}
+        cmd.Parameters.Clear();
         cmd.CommandText=$"""
             SELECT u.user_id,u.phone FROM {SchemaPrefix}repay_wallet_sessions s
             JOIN {SchemaPrefix}repay_user_identities u ON u.user_id=s.user_id
             WHERE s.token_hash=@token AND s.expires_at>@now
             """;
         Add(cmd,"token",WalletHash(token));Add(cmd,"now",WalletTime(now));
-        await using var r=await cmd.ExecuteReaderAsync(ct);
-        return await r.ReadAsync(ct)?new WalletPrincipal(r.GetString(0),r.GetString(1)):null;
+        WalletPrincipal? owner=null;
+        await using(var r=await cmd.ExecuteReaderAsync(ct)){if(await r.ReadAsync(ct))owner=new WalletPrincipal(r.GetString(0),r.GetString(1));}
+        await tx.CommitAsync(ct);return owner;
     }
     public async Task DeleteWalletSessionAsync(string token,CancellationToken ct)
     {
-        await using var db=CreateConnection();await db.OpenAsync(ct);await using var cmd=db.CreateCommand();
-        cmd.CommandText=$"DELETE FROM {SchemaPrefix}repay_wallet_sessions WHERE token_hash=@token";Add(cmd,"token",WalletHash(token));await cmd.ExecuteNonQueryAsync(ct);
+        if(!ValidWalletToken(token))return;
+        await using var db=CreateConnection();await db.OpenAsync(ct);await using var tx=await db.BeginTransactionAsync(ct);
+        await using var cmd=db.CreateCommand();cmd.Transaction=tx;
+        // Keep lock order consistent with session refresh: activity first.
+        cmd.CommandText=$"DELETE FROM {SchemaPrefix}repay_wallet_session_activity WHERE token_hash=@token";Add(cmd,"token",WalletHash(token));await cmd.ExecuteNonQueryAsync(ct);
+        cmd.Parameters.Clear();cmd.CommandText=$"DELETE FROM {SchemaPrefix}repay_wallet_sessions WHERE token_hash=@token RETURNING user_id";Add(cmd,"token",WalletHash(token));
+        if(await cmd.ExecuteScalarAsync(ct) is string userId)await AppendWalletAuditAsync(db,tx,userId,"session.logout",DateTimeOffset.UtcNow,ct);
+        await tx.CommitAsync(ct);
+    }
+
+    private async Task AppendWalletAuditAsync(DbConnection db,DbTransaction? tx,string userId,string action,DateTimeOffset now,CancellationToken ct)
+    {
+        await using var cmd=db.CreateCommand();cmd.Transaction=tx;
+        cmd.CommandText=$"INSERT INTO {SchemaPrefix}repay_wallet_audit_events(id,user_id,action,occurred_at) VALUES(@id,@user,@action,@at)";
+        Add(cmd,"id",Guid.NewGuid().ToString("N"));Add(cmd,"user",userId);Add(cmd,"action",action);Add(cmd,"at",WalletTime(now));
+        await cmd.ExecuteNonQueryAsync(ct);
     }
 
     public async Task<WalletProfile?> ReadWalletProfileAsync(WalletPrincipal owner,CancellationToken ct)
@@ -132,6 +188,11 @@ public sealed partial class ConversationStore
             await using var db=CreateConnection();await db.OpenAsync(ct);await using var cmd=db.CreateCommand();
             cmd.CommandText=$"INSERT INTO {SchemaPrefix}repay_wallet_preferences(user_id,avatar_id) VALUES(@user,@avatar) ON CONFLICT(user_id) DO UPDATE SET avatar_id=excluded.avatar_id";
             Add(cmd,"user",owner.UserId);Add(cmd,"avatar",avatarId);await cmd.ExecuteNonQueryAsync(ct);
+        }
+        if(validatedName is not null || avatarId is not null)
+        {
+            await using var auditDb=CreateConnection();await auditDb.OpenAsync(ct);
+            await AppendWalletAuditAsync(auditDb,null,owner.UserId,"profile.updated",DateTimeOffset.UtcNow,ct);
         }
         return true;
     }

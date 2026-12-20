@@ -9,6 +9,11 @@ public sealed class RePayOptions
     // Service review is hosted by the gateway. Override with a verified custom domain.
     public string ServiceReviewBaseUrl { get; init; } = "https://repay-whatsapp-gateway-xtnyng.tarout.app";
     public bool WalletAuthEnabled { get; init; }
+    // Transitional masked POC legacy endpoint, automatically refused whenever WalletAuthEnabled is true.
+    public bool LegacyTransferPreviewEnabled { get; init; } = true;
+    // No browser-accessible payment execution. Approval records can be exercised only in test/internal code.
+    public bool WalletApprovalReadEnabled { get; init; }
+    public string McpBaseUrl { get; init; } = "https://mcp.repay.sa";
     public string WalletBaseUrl { get; init; } = "https://wallet.repay.sa";
     public string[] WalletOrigins { get; init; } = ["https://wallet.repay.sa"];
 

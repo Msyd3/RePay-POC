@@ -1,0 +1,53 @@
+using RePay.WhatsAppPoc.Services;
+using Microsoft.AspNetCore.Http;
+
+internal static class WalletSecurityChecks
+{
+    public static async Task RunAsync(ConversationStore db,string owner,string phone,Action<bool,string> check)
+    {
+        var now=new DateTimeOffset(2031,1,1,11,0,0,TimeSpan.Zero);
+        var browser=ConversationStore.NewWalletToken();
+        var session=ConversationStore.NewWalletToken();
+        var challenge=ConversationStore.NewWalletToken();
+        check(await db.CreateWalletChallengeAsync(challenge,phone,browser,"123456",now,default),"Create new quota-window OTP");
+        check(await db.VerifyWalletChallengeAsync(challenge,browser,"123456",session,now,default),"Authenticate test wallet");
+        check(await db.ReadWalletSessionAsync(session,now.AddMinutes(29),default) is not null,"Idle boundary accepts recent session");
+        check(await db.ReadWalletSessionAsync(session,now.AddMinutes(60),default) is null,"Idle expired session rejected");
+        for(int i=1;i<WalletSecurity.OtpSendsPerHour;i++)
+            check(await db.CreateWalletChallengeAsync(ConversationStore.NewWalletToken(),phone,browser,"123456",now.AddMinutes(i),default),"OTP quota slot");
+        check(!await db.CreateWalletChallengeAsync(ConversationStore.NewWalletToken(),phone,ConversationStore.NewWalletToken(),"123456",now.AddMinutes(10),default),"Durable per-phone hourly OTP quota blocks browser rotation");
+
+        var q=await db.CreateWalletApprovalAsync(owner,"merchant_demo","Test merchant",24900,"SAR",now,TimeSpan.FromMinutes(5),default);
+        var request=new WalletApprovalDecision(q.MerchantId,q.AmountMinor,q.Currency,q.QuoteVersion,"approve");
+        string other=Guid.NewGuid().ToString("D");
+        check(await db.ReadWalletApprovalAsync(other,q.Id,now,default) is null,"Cross-account approval read rejected");
+        check(!await db.DecideWalletApprovalAsync(other,q.Id,request,now,default),"Cross-account decision rejected");
+        check(!await db.ConsumeWalletApprovalAsync(owner,q.Id,request,now,default),"Pending approval cannot be consumed");
+        check(!await db.DecideWalletApprovalAsync(owner,q.Id,request with {AmountMinor=q.AmountMinor+1},now,default),"Changed amount requires new approval");
+        check(!await db.DecideWalletApprovalAsync(owner,q.Id,request with {MerchantId="other_merchant"},now,default),"Changed merchant requires new approval");
+        check(!await db.DecideWalletApprovalAsync(owner,q.Id,request with {Currency="USD"},now,default),"Changed currency requires new approval");
+        check(!await db.DecideWalletApprovalAsync(owner,q.Id,request with {QuoteVersion=Guid.NewGuid().ToString("N")},now,default),"Stale quote rejected");
+        check(await db.DecideWalletApprovalAsync(owner,q.Id,request,now,default),"Exact quote can be approved");
+        check(!await db.DecideWalletApprovalAsync(owner,q.Id,request,now,default),"Second decision rejected");
+        var replay=await Task.WhenAll(db.ConsumeWalletApprovalAsync(owner,q.Id,request,now,default),db.ConsumeWalletApprovalAsync(owner,q.Id,request,now,default));
+        check(replay.Count(x=>x)==1,"Concurrent execution reservation can succeed only once");
+        check((await db.ReadWalletApprovalAsync(owner,q.Id,now,default))?.Status=="consumed","Reservation is not a paid receipt");
+        var denied=await db.CreateWalletApprovalAsync(owner,"merchant_demo","Test merchant",24900,"SAR",now,TimeSpan.FromMinutes(5),default);
+        var deniedRequest=request with {QuoteVersion=denied.QuoteVersion,Decision="deny"};
+        check(await db.DecideWalletApprovalAsync(owner,denied.Id,deniedRequest,now,default),"Customer denial recorded");
+        check(!await db.ConsumeWalletApprovalAsync(owner,denied.Id,deniedRequest,now,default),"Denied approval cannot execute");
+        var expired=await db.CreateWalletApprovalAsync(owner,"merchant_demo","Test merchant",24900,"SAR",now,TimeSpan.FromMinutes(5),default);
+        check(!await db.DecideWalletApprovalAsync(owner,expired.Id,request with {QuoteVersion=expired.QuoteVersion},now.AddMinutes(5),default),"Expired approval rejected");
+
+        var http=new DefaultHttpContext();http.Request.Host=new HostString("wallet.repay.sa");
+        var opts=new RePayOptions();
+        check(WalletSecurity.IsWalletHost(http,opts),"Exact wallet host recognized");
+        WalletSecurity.ApplyHeaders(http,opts);
+        check(http.Response.Headers["Content-Security-Policy"].ToString().Contains("frame-ancestors 'none'") &&
+            http.Response.Headers.CacheControl.ToString().Contains("no-store"),"Wallet response headers prevent embedding and caching");
+        http.Request.Host=new HostString("wallet.repay.sa.attacker.example");
+        check(!WalletSecurity.IsWalletHost(http,opts),"Attacker-controlled host not accepted");
+        check(!WalletSecurity.IsLegacyPreviewAllowed(new RePayOptions{WalletAuthEnabled=true}),"Legacy masked route disabled at authenticated cutover");
+        check(new RePayOptionsValidator().Validate(null,new RePayOptions{WalletAuthEnabled=true}).Failed,"Auth cannot start without durable database and verification delivery");
+    }
+}

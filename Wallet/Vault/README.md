@@ -1,0 +1,5 @@
+# Vault boundary (not enabled)
+No PAN, expiry, CVV, PIN, bank OTP or card credential is accepted by the wallet API or chat. The Figma card screen is read-only demonstration. Real vault operation requires isolation from chat/AI storage, a dedicated least-privilege service identity and database, managed encryption keys and rotation, a reviewed retention policy, verified merchant binding, and independent PCI/security review before accepting card numbers.
+Never retain CVV for future use. Never send full card data to an LLM, agent, MCP client, browser automation log or the application audit log. An authenticated wallet records only opaque credential references and the display metadata necessary for its owner (brand and last four). Do not implement generic browser extraction or an endpoint that exports vault plaintext.
+Production release is intentionally disabled pending actual approved vault implementation and compliant payment method.
+Reference: https://www.pcisecuritystandards.org/faqs/1280/

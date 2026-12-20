@@ -685,6 +685,9 @@ Check(!await registrationStore.UpdateWalletProfileAsync(walletOwner!,null,"https
 Check(await registrationStore.UpdateWalletProfileAsync(walletOwner!,"محمد أحمد","remoji-01",default),"Persist wallet profile edits");
 Check((await registrationStore.FindByMobileAsync(registrationPhone,default))?.DisplayName=="محمد أحمد","WhatsApp/OS read the same edited name");
 Check((await registrationStore.ReadWalletProfileAsync(walletOwner!,default))?.Avatar?.Id=="remoji-01","Avatar is keyed by canonical user ID");
+Check(await registrationStore.ReadWalletSessionAsync(walletSession,walletNow.AddMinutes(20),default) is not null,"Recent activity extends idle window");
+Check(await registrationStore.ReadWalletSessionAsync(walletSession,walletNow.AddMinutes(40),default) is not null,"Idle activity remains renewable within absolute expiry");
+Check(await registrationStore.ReadWalletSessionAsync(walletSession,walletNow.AddMinutes(71),default) is null,"Idle wallet session expires after 30 minutes");
 Check(await registrationStore.ReadWalletSessionAsync(walletSession,walletNow.AddHours(9),default) is null,"Wallet session expires");
 await registrationStore.DeleteWalletSessionAsync(walletSession,default);
 Check(await registrationStore.ReadWalletSessionAsync(walletSession,walletNow,default) is null,"Logout revokes wallet session server-side");
@@ -696,6 +699,20 @@ var expiredChallenge=ConversationStore.NewWalletToken();
 Check(await registrationStore.CreateWalletChallengeAsync(expiredChallenge,registrationPhone,browserA,"654321",walletNow.AddMinutes(2),default),"Create replacement challenge");
 Check(!await registrationStore.VerifyWalletChallengeAsync(expiredChallenge,browserA,"654321",walletSession,walletNow.AddMinutes(8),default),"Expired OTP rejected");
 
+await WalletSecurityChecks.RunAsync(registrationStore,registeredId,registrationPhone,Check);
+var pgEnvironment=Environment.GetEnvironmentVariable("REPAY_TEST_POSTGRES");
+if(!string.IsNullOrWhiteSpace(pgEnvironment))
+{
+    // CI uses a disposable PostgreSQL service and synthetic users only.
+    var pgStore=new ConversationStore(Options.Create(new RePayOptions{DatabaseConnectionString=pgEnvironment}),registrationEnv);
+    await pgStore.InitializeAsync();await pgStore.InitializeWalletAsync();await pgStore.InitializeWalletAsync();
+    const string pgPhone="966500000076";
+    await using(var account=await pgStore.OpenSessionAsync(pgPhone,default))
+    {account.State.Name="Test Customer";await account.SaveAsync(default);}
+    var pgUser=(await pgStore.FindByMobileAsync(pgPhone,default))!;
+    await WalletSecurityChecks.RunAsync(pgStore,pgUser.UserId,pgPhone,Check);
+    Console.WriteLine("PASS PostgreSQL wallet security and atomic approval checks");
+}
 Console.WriteLine("All conversation, analytics and wallet identity checks passed");
 
 sealed class TestProvider : IAgentProvider
