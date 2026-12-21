@@ -18,6 +18,20 @@ public sealed class RePayOptionsValidator : IValidateOptions<RePayOptions>
         if (options.WalletAuthEnabled && (string.IsNullOrWhiteSpace(options.DatabaseConnectionString)
             || string.IsNullOrWhiteSpace(options.MetaAccessToken) || string.IsNullOrWhiteSpace(options.MetaPhoneNumberId)))
             errors.Add("Wallet authentication requires durable database and a configured verification channel.");
+        if (options.WalletSplitFrontendEnabled)
+        {
+            if (!options.WalletAuthEnabled)
+                errors.Add("Split wallet frontend requires wallet authentication.");
+            if (!Uri.TryCreate(options.WalletSplitApiBaseUrl, UriKind.Absolute, out var api)
+                || api.Scheme != Uri.UriSchemeHttps || api.AbsolutePath != "/"
+                || api.Query.Length != 0 || api.Fragment.Length != 0 || api.UserInfo.Length != 0
+                || string.Equals(api.GetLeftPart(UriPartial.Authority),options.WalletBaseUrl.TrimEnd('/'),StringComparison.OrdinalIgnoreCase))
+                errors.Add("Split wallet API must be a distinct HTTPS origin.");
+            if (!options.WalletOrigins.Contains(options.WalletBaseUrl.TrimEnd('/'),StringComparer.Ordinal))
+                errors.Add("Split wallet frontend must be explicitly allowed by CORS.");
+            if (options.WalletApprovalReadEnabled)
+                errors.Add("Split frontend is for the identity and transfer-preview pilot only.");
+        }
         if (options.WalletApprovalReadEnabled && !options.WalletAuthEnabled)
             errors.Add("Wallet approval reads require wallet authentication.");
         CheckHttps(options.MetaGraphBaseUrl, nameof(options.MetaGraphBaseUrl), errors);

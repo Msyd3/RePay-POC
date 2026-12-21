@@ -47,6 +47,17 @@ internal static class WalletSecurityChecks
             http.Response.Headers.CacheControl.ToString().Contains("no-store"),"Wallet response headers prevent embedding and caching");
         http.Request.Host=new HostString("wallet.repay.sa.attacker.example");
         check(!WalletSecurity.IsWalletHost(http,opts),"Attacker-controlled host not accepted");
+        var split=new RePayOptions{WalletAuthEnabled=true,WalletSplitFrontendEnabled=true};
+        http.Request.Host=new HostString("repay-whatsapp-gateway-xtnyng.tarout.app");
+        http.Request.Headers.Origin="https://wallet.repay.sa";
+        http.Request.Headers.Authorization="Bearer "+browser;
+        check(WalletSecurity.IsSplitFrontend(http,split)&&WalletSecurity.ReadWalletToken(http,split)==browser,"Split pilot accepts explicit valid bearer only from configured origin and host");
+        http.Request.Headers.Origin="https://wallet.repay.sa.attacker.example";
+        check(!WalletSecurity.IsSplitFrontend(http,split)&&WalletSecurity.ReadWalletToken(http,split) is null,"Lookalike origin rejected");
+        http.Request.Headers.Origin="https://wallet.repay.sa";
+        http.Request.Headers.Authorization="";
+        http.Request.Headers.Cookie=WalletSecurity.Cookie+"="+browser;
+        check(WalletSecurity.ReadWalletToken(http,split) is null,"Split frontend never accepts ambient cookies");
         check(!WalletSecurity.IsLegacyPreviewAllowed(new RePayOptions{WalletAuthEnabled=true}),"Legacy masked route disabled at authenticated cutover");
         check(new RePayOptionsValidator().Validate(null,new RePayOptions{WalletAuthEnabled=true}).Failed,"Auth cannot start without durable database and verification delivery");
     }
