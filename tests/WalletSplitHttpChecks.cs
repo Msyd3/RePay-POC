@@ -17,7 +17,7 @@ internal static class WalletSplitHttpChecks
     public static async Task RunAsync(ConversationStore db,string pg,string phone,Action<bool,string> check)
     {
         const string origin="https://wallet.repay.sa", host="repay-whatsapp-gateway-xtnyng.tarout.app";
-        var options=new RePayOptions { WalletAuthEnabled=true,WalletSplitFrontendEnabled=true,WalletTestCardsEnabled=true,WalletOtpTemplateName="repay_test_otp",DatabaseConnectionString=pg,MetaAccessToken="test-only",MetaPhoneNumberId="test" };
+        var options=new RePayOptions { WalletAuthEnabled=true,WalletSplitFrontendEnabled=true,WalletTestCardsEnabled=true,WalletOtpProvider="meta",WalletOtpTemplateName="repay_test_otp",DatabaseConnectionString=pg,MetaAccessToken="test-only",MetaPhoneNumberId="test" };
         var transport=new RecordingHandler();
         var wrapped=Options.Create(options);
         var builder=WebApplication.CreateBuilder();

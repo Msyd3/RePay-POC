@@ -10,6 +10,8 @@ public sealed class RePayOptions
     public string ServiceReviewBaseUrl { get; init; } = "https://repay-whatsapp-gateway-xtnyng.tarout.app";
     public bool WalletAuthEnabled { get; init; }
     public bool WalletTestCardsEnabled { get; init; }
+    // Wallet verification is independent of the WhatsApp conversation transport.
+    public string WalletOtpProvider { get; init; } = "disabled";
     public string WalletOtpTemplateName { get; init; } = "";
     public string WalletOtpTemplateLanguage { get; init; } = "ar";
     // Opt-in read/profile pilot for GitHub Pages. No cross-site cookies or payment execution.

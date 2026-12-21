@@ -25,6 +25,8 @@ public static class WalletEndpoints
     private static bool ValidCode(string? code)=>code is not null&&Regex.IsMatch(code,@"^[0-9]{6}$");
     private static async Task<IResult> Challenge(string phone,string token,ConversationStore db,MetaWhatsAppClient channel,RePayOptions options,CancellationToken ct)
     {
+        // No verification message is sent until an explicit delivery provider is selected.
+        if(!string.Equals(options.WalletOtpProvider,"meta",StringComparison.OrdinalIgnoreCase))return Results.StatusCode(503);
         // Unknown account and provider refusal both get the same public response.
         // New web-only numbers require the approved authentication template.
         var id=ConversationStore.NewWalletToken();
@@ -70,6 +72,7 @@ public static class WalletEndpoints
             if(!Enabled(ctx,options.Value,db))return Results.StatusCode(503);
             if(!Csrf(ctx,options.Value,token))return Results.StatusCode(403);
             if(!ConversationStore.ValidWalletToken(request.ChallengeId))return Results.BadRequest();
+            if(!string.Equals(options.Value.WalletOtpProvider,"meta",StringComparison.OrdinalIgnoreCase))return Results.StatusCode(503);
             var phone=await db.WalletChallengePhoneAsync(request.ChallengeId!,token!,DateTimeOffset.UtcNow,ct);
             if(phone is null)return Results.Ok(new{status="sent",challengeId=ConversationStore.NewWalletToken()});
             return await Challenge(phone,token!,db,channel,options.Value,ct);
