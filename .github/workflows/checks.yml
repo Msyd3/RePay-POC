@@ -58,3 +58,5 @@ jobs:
         with:
           dotnet-version: '10.0.x'
       - run: dotnet run --project Wallet/Vault/Checks/RePay.Vault.Checks.csproj
+      - run: dotnet build Wallet/Vault/Host/RePay.Vault.Host.csproj
+      - run: docker build -t repay-vault-sandbox Wallet/Vault

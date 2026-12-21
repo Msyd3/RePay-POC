@@ -4,7 +4,7 @@ The vault is owned and operated by RePay, not a third-party card vault. This
 branch introduces a separate .NET 10 core project and PostgreSQL persistence
 for **synthetic fixtures only**. No real PAN, expiry, CVV, PIN, bank OTP or
 customer-entered payment credential is accepted. There is no payment executor,
-HTTP route, public capture form, integration with the wallet gateway, or access
+card-data HTTP route, public capture form, integration with the wallet gateway, or access
 from chat, agents, MCP or OS. The existing live wallet stays unchanged.
 
 ## Implemented
@@ -24,8 +24,8 @@ from chat, agents, MCP or OS. The existing live wallet stays unchanged.
   identifiers, action and timestamp and commit in the same transaction.
 
 The authenticated canonical UUID must come from a trusted RePay identity
-service, never directly from an untrusted request. This project itself has no
-network listener or user authentication. A future host must enforce that
+service, never directly from an untrusted request. The core library itself has no
+network listener or user authentication; the sandbox host exposes health only. A future private API must enforce that
 boundary, step-up authentication on sensitive mutations, rate limits and
 service-to-service authentication before connecting it to the wallet.
 
@@ -70,3 +70,19 @@ PCI SSC references:
 
 This phase is neither PCI certification nor authorization to collect real
 payment data. Production enrollment and payments remain disabled.
+
+## Dedicated sandbox host (Tarout)
+The separate Dockerfile builds the vault host only. Deploy this directory to a
+new sandbox application in Saudi Arabia with a dedicated PostgreSQL database;
+never reuse the gateway database or its application. Set
+`REPAY_VAULT_MODE=synthetic-only` and inject a newly generated 256-bit key as
+base64 in secret `REPAY_VAULT_KEY_V1` before starting the application. Database
+connection details come from its own Tarout database attachment. The host
+requires encrypted PostgreSQL transport; set `REPAY_VAULT_DB_CA_PATH` to a trusted
+database CA file to enforce full certificate and hostname verification. The
+sandbox initializes its isolated schema and exposes only generic read-only
+readiness at / and /health. Database readiness is sampled in the background.
+No card or payment route exists, even when the sandbox mode is set.
+Do not interpret this sandbox container or a public health endpoint as a
+production-ready private service. Production network policy, roles, key
+management, certificate verification and compliance remain release gates.

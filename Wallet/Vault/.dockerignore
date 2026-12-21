@@ -1,0 +1,10 @@
+**/bin/
+**/obj/
+Checks/
+.tarout/
+.git/
+.env
+.env.*
+*.pem
+*.key
+credentials*.json
