@@ -29,3 +29,26 @@
 .fig-page .fig-dialog p:not(.fig-text){line-height:1.35!important}
 
 .fig-page.fig-auth.fig-desktop{display:flow-root}
+
+/* Latest approved layout: physical left back, right action, centered sign-up. */
+.fig-page[data-screen="4"] [data-name="Identity"]{margin-bottom:12px}
+.fig-page .fig-phone-row .fig-profile-value{direction:ltr}
+.fig-page .fig-nav-fixed{height:44px;display:flex;direction:ltr;justify-content:space-between;align-items:center;flex-shrink:0}
+.fig-page .fig-card-list{background:transparent!important;border-radius:0!important;gap:8px!important;overflow:visible!important;width:100%}
+.fig-page .card-record{direction:rtl}
+.fig-page[data-locale="en"] .card-record{direction:ltr}
+.fig-page .card-record small{font-family:"Tajarib Typeface:Medium"}
+.fig-page .card-record .text-danger{font-family:"Tajarib Typeface:Medium"}
+.fig-page .fig-readonly-transaction{cursor:default!important}
+.fig-page .fig-debit,.fig-page .fig-debit p{color:#ff3b30!important}
+.fig-page .fig-debit img{filter:brightness(0) saturate(100%) invert(35%) sepia(91%) saturate(2678%) hue-rotate(337deg) brightness(104%) contrast(106%)}
+.fig-page.fig-auth{display:flex!important;flex-direction:column;justify-content:center;align-items:center;min-height:100dvh!important;height:auto!important;padding:24px;gap:12px}
+.fig-page.fig-auth>[data-name="Content"]{margin:0 auto!important;width:min(480px,100%)!important;flex:none}
+.fig-page.fig-auth.fig-mobile>div,.fig-page.fig-auth.fig-mobile>a{max-width:100%;flex-shrink:0}
+.fig-page.fig-auth .fig-preview-label{position:static;transform:none;margin-top:8px}
+.fig-page[data-screen="2"] .fig-side-actions,.fig-page[data-screen="8"] .fig-side-actions{position:static;transform:none;max-width:100%;width:100%;margin-top:4px}
+.fig-page[data-screen="2"] .test-card-picker{direction:rtl}.fig-page[data-screen="2"][data-locale="en"] .test-card-picker{direction:ltr}
+
+.fig-page.fig-auth .fig-auth-back{position:absolute;top:16px;left:max(24px,calc((100% - 480px)/2));width:44px;z-index:2}
+.fig-page[data-screen="4"]:has(.fig-preview-label) [data-name="Identity"]{margin-top:20px}
+.fig-page[data-screen="4"] .fig-preview-label{top:3px}

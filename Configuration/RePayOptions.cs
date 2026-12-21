@@ -9,6 +9,9 @@ public sealed class RePayOptions
     // Service review is hosted by the gateway. Override with a verified custom domain.
     public string ServiceReviewBaseUrl { get; init; } = "https://repay-whatsapp-gateway-xtnyng.tarout.app";
     public bool WalletAuthEnabled { get; init; }
+    public bool WalletTestCardsEnabled { get; init; }
+    public string WalletOtpTemplateName { get; init; } = "";
+    public string WalletOtpTemplateLanguage { get; init; } = "ar";
     // Opt-in read/profile pilot for GitHub Pages. No cross-site cookies or payment execution.
     public bool WalletSplitFrontendEnabled { get; init; }
     public string WalletSplitApiBaseUrl { get; init; } = "https://repay-whatsapp-gateway-xtnyng.tarout.app";

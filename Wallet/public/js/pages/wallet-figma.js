@@ -10,7 +10,7 @@
     for(const n of f.querySelectorAll("[style]")){n.removeAttribute("style");n.classList.add("fig-sar-font")}
     f.classList.add("fig-page",forceMobile?"fig-mobile":"fig-desktop");f.dataset.screen=index;f.dir="ltr";
     // Figma status bar is presentation-only; keep its layout space, remove simulated time.
-    if(forceMobile)for(const p of f.querySelectorAll("p"))if(p.textContent.trim()==="9:41"){p.parentElement.classList.add("time-placeholder");p.remove()}
+    if(forceMobile)for(const p of f.querySelectorAll("p"))if(p.textContent.trim()==="9:41"){p.parentElement.remove()}
     // Explicitly normalize background and dialog positions to viewport.
     if([5,6,7,10,11,12,13].includes(index)){
       const ch=[...f.children];const panel=ch.at(-1),scrim=ch.at(-2);
@@ -27,7 +27,7 @@
       }
     }
     if(index===0||index===1){
-      f.classList.add("fig-auth");
+      f.classList.add("fig-auth");for(const n of qa(f,"Upper flexible space"))n.remove();
       const content=q(f,"Content")||f;
       for(const child of [...content.children])if(child.classList.contains("flex-[1_0_0]"))child.remove();
       const heading=q(f,"Heading");if(index===0&&heading)heading.querySelector("p").textContent=lang==="ar"?"التسجيل":"Sign up";
@@ -56,7 +56,7 @@
     const rows=[...old.querySelectorAll(".row")];const keys=["Name","Email","Phone","Cards","Transactions","Language","Privacy policy","Terms & conditions"];
     keys.forEach((key,i)=>{
       const node=q(f,key),row=rows[i]; if(!node||!row)return;
-      if(i!==2)bind(node,row);
+      if(i!==2)bind(node,row);else node.classList.add("fig-phone-row");
       if([0,1,2].includes(i)){
         const value=row.querySelector(".value span")?.textContent||"—";
         const ps=[...node.querySelectorAll("p")];const out=lang==="ar"?ps[0]:ps.at(-1);if(!out)return;
@@ -76,16 +76,20 @@
     if(!extras.length)return;
     const area=document.createElement("div");area.className="fig-side-actions";area.dir=lang==="ar"?"rtl":"ltr";
     extras.forEach(x=>{if(x.classList.contains("notice")&&preview) return;area.append(x)});
-    if(area.childNodes.length)(f.classList.contains("fig-auth")?(q(f,"Content")||f):f).append(area);
+    if(area.childNodes.length)(f.classList.contains("fig-auth")||screen===2||screen===8?(q(f,"Content")||f):f).append(area);
   }
   function project(root,screen,lang,preview,approved){
     const index={login:0,otp:1,"add-card":2,approval:3,profile:4,cards:8,transactions:9}[screen];
     // Unverified wallet services and legacy transfers keep their existing safe state screens.
-    const canProject=preview||screen==="login"||screen==="otp"||screen==="profile"&&!!root.querySelector(".actions .text-danger");
-    if(!canProject||screen==="approval"&&approved||screen==="cards"&&!root.querySelector(".card-tile")){root.classList.remove("fig-shell");return}
+    const canProject=preview||screen==="login"||screen==="otp"||screen==="profile"&&!!root.querySelector(".actions .text-danger")||screen==="cards"&&!!root.querySelector(".card-record")||screen==="add-card"&&!!root.querySelector(".test-card-picker");
+    if(!canProject||screen==="approval"&&approved){root.classList.remove("fig-shell");return}
     const f=frame(lang,index);if(!f)return;
     const old=document.createElement("div");old.append(...root.childNodes);
     root.classList.add("fig-shell");
+    if([1,2,3,8,9].includes(index)){
+      const bar=old.querySelector(".nav"), existing=q(f,"‹ Back");
+      if(bar){bar.classList.add("fig-nav-fixed");if(index===1){bar.classList.add("fig-auth-back");f.append(bar);}bar.dir="ltr";if(existing)existing.replaceWith(bar);else if(index!==1)(q(f,"Content")||f).prepend(bar)}
+    }
     if(index===4)profileData(f,old,lang,preview);
     if(index===0){
       const phone=q(f,"Mobile number"),p=phone?.querySelector("p:last-child");
@@ -95,23 +99,20 @@
     if(index===1){
       const group=q(f,"Six digit code"),src=old.querySelector("input");const boxes=[...(group?.children||[])],inputs=[];
       boxes.forEach((b,i)=>{const p=b.querySelector("p")||b;const inp=document.createElement("input");inp.className="fig-otp";inp.setAttribute("aria-label",(lang==="ar"?"رقم ":"Digit ")+(i+1));inp.inputMode="numeric";inp.maxLength=1;inp.autocomplete=i===0?"one-time-code":"off";inp.readOnly=src.readOnly;inp.placeholder=p.textContent.trim();inp.value=src.readOnly?"":src.value[i]||"";p.replaceChildren(inp);if(p!==b)p.classList.add("w-full","h-full");inputs.push(inp);inp.addEventListener("input",()=>{inp.value=inp.value.replace(/[^0-9٠-٩]/g,"").slice(-1);src.value=inputs.map(a=>a.value).join("");if(inp.value)inputs[i+1]?.focus()});inp.addEventListener("keydown",e=>{if(e.key==="Backspace"&&!inp.value)inputs[i-1]?.focus()});inp.addEventListener("paste",e=>{e.preventDefault();const value=e.clipboardData.getData("text").replace(/\D/g,"").slice(0,6);inputs.forEach((a,j)=>a.value=value[j]||"");src.value=value})});
-      bind(q(f,"Verify"),old.querySelector(".pill.primary"));const resend=old.querySelector(".link-button");bind(q(f,"Resend"),resend);resend?.remove();if(!preview){const desc=q(f,"Heading")?.querySelector("p:last-child"),message=old.querySelector(".auth-heading .muted");if(desc&&message)desc.textContent=message.textContent;const r=q(f,"Resend")?.querySelector("p");if(r&&resend)r.textContent=resend.textContent;}
+      bind(q(f,"Verify"),old.querySelector(".pill.primary"));const resend=old.querySelector(".link-button");bind(q(f,"Resend"),resend);resend?.remove();{const desc=q(f,"Heading")?.querySelector("p:last-child"),message=old.querySelector(".auth-heading .muted");if(desc&&message)desc.textContent=message.textContent;const r=q(f,"Resend")?.querySelector("p");if(r&&resend)r.textContent=resend.textContent;}
     }
     if(index===2){
       const src=[...old.querySelectorAll("input")];["Cardholder name","Card number","Expiry date","CVV"].forEach((n,i)=>{const node=q(f,n);if(node)replaceInput([...node.querySelectorAll("p")].at(-1),src[i],{dir:i?"ltr":"auto",align:lang==="ar"?"right":"left"})});
-      bind(q(f,"Save card"),old.querySelector(".pill.primary"));
+      const save=q(f,"Save card"),picker=old.querySelector(".test-card-picker");
+      const safety=[...f.querySelectorAll("p")].find(p=>/بطاقتك محمية|Your card is protected|Your card is secure/i.test(p.textContent));if(safety)safety.textContent=lang==="ar"?"لا تدخل بيانات بطاقة حقيقية. هذه تجربة فقط.":"Do not enter real card details. Test only.";
+      if(save&&picker){save.parentElement.insertBefore(picker,save);const p=save.querySelector("p");if(p)p.textContent=lang==="ar"?"حفظ البطاقة التجريبية":"Save test card"}
+      bind(save,old.querySelector(".pill.primary"));
     }
     if(index===3){bind(q(f,"Approve"),old.querySelector(".approval-actions .primary"));bind(q(f,"Deny"),old.querySelector(".approval-actions button"))}
-    if(index===8||index===9){
-      bind(q(f,"Back arrow")||q(f,"‹ Back"),old.querySelector(".nav .back"));bind(q(f,"Add card"),old.querySelector(".nav button:last-child"));
-      if(index===8){
-        const cardNames=[...old.querySelectorAll(".card-tile")];const deletions=[...old.querySelectorAll(".text-danger")];
-        const template=q(f,"Visa"),list=q(f,"Cards list");if(template&&list&&cardNames.length){
-          const deleteNode=q(f,"Delete card");
-          cardNames.forEach((c,i)=>{const item=i?template.cloneNode(true):template;const p=[...item.querySelectorAll("p")].find(x=>x.textContent.includes("4242"));if(p)p.textContent=c.querySelector("small")?.textContent||"XXXX";if(i){list.append(item);const del=deleteNode.cloneNode(true);list.append(del);bind(del,deletions[i])}else bind(deleteNode,deletions[0])});
-        }
-      } else {const link=old.querySelector(".link-button");if(link)for(const x of qa(f,"Agent transaction"))bind(x,link)}
+    if(index===8){
+      const list=q(f,"Cards list");if(list){list.classList.add("fig-card-list");list.replaceChildren(...old.querySelectorAll(".card-record,.empty"));}
     }
+    if(index===9){for(const x of qa(f,"Agent transaction")){x.removeAttribute("role");x.removeAttribute("tabindex");x.classList.add("fig-readonly-transaction");const a=q(x,"Amount · SAR symbol");if(a)a.classList.add("fig-debit")}}
     extra(f,old,preview,index,lang);
     root.replaceChildren(f);
   }

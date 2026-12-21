@@ -15,7 +15,70 @@ window.RePay = (() => {
     if (!data || data.id !== id || data.currency !== "SAR" || !Number.isSafeInteger(data.amountMinor) || data.amountMinor <= 0 || !["pending", "paid", "failed", "cancelled"].includes(data.status)) throw new Error("Invalid receipt");
     return data;
   };
+  // GitHub Pages is a static origin. The pilot uses short-lived, server-issued
+  // opaque credentials in memory only, not cross-site cookies or browser storage.
+  const split = location.origin === "https://wallet.repay.sa";
+  const splitOrigin = "https://repay-whatsapp-gateway-xtnyng.tarout.app";
+  const tokenPattern = /^[0-9a-f]{64}$/;
+  const splitRoutes = /^\/api\/(?:session|profile|auth\/(?:logout|register|otp\/(?:request|resend|verify))|wallet\/(?:test-cards(?:\/remove)?|transfer-reviews\/[0-9a-f]{32}(?:\/acknowledge)?))$/;
+  let access = null, csrf = null, bootstrap = null, verified = false, deadline = 0, sessionTimer = null;
+  const reset = () => { if(sessionTimer!==null)window.clearTimeout?.(sessionTimer);sessionTimer=null;access=null;csrf=null;bootstrap=null;verified=false;deadline=0; };
+  const expire = () => { reset();window.dispatchEvent?.(new Event("repay-session-expired")); };
+  const checkExpiry = () => { if(verified && Date.now()>=deadline)expire(); };
+  if(split){window.addEventListener?.("focus",checkExpiry);window.addEventListener?.("pageshow",checkExpiry);}
+
+  async function splitRequest(path, method, data) {
+    if (!splitRoutes.test(path)) throw Error("Unsupported wallet API route");
+    const url = new URL(path, splitOrigin);
+    const headers = { Accept: "application/json" };
+    if (access) headers.Authorization = "Bearer " + access;
+    if (method !== "GET") {
+      if (!access || !csrf) throw Error("Missing session");
+      headers["X-CSRF-Token"] = csrf;
+      headers["Content-Type"] = "application/json";
+    }
+    const response = await fetch(url, { method, headers, credentials: "omit", mode: "cors",
+      redirect: "error", cache: "no-store", ...(data ? { body: JSON.stringify(data) } : {}), signal: AbortSignal.timeout(15000) });
+    if (!response.ok) {
+      if (verified && response.status === 401 && path !== "/api/auth/otp/verify") {
+        expire();
+      }
+      const error = new Error("API request failed"); error.status = response.status; throw error;
+    }
+    const result = response.status === 204 ? {} : await response.json();
+    if (path === "/api/session") {
+      if (!tokenPattern.test(result.csrfToken || "")) throw Error("Invalid CSRF");
+      if (!access) {
+        if (!tokenPattern.test(result.sessionToken || "")) throw Error("Invalid session");
+        access = result.sessionToken;
+      } else if (result.sessionToken) throw Error("Unexpected session");
+      csrf = result.csrfToken;
+      return { csrfToken: csrf };
+    }
+    if (path === "/api/auth/otp/verify") {
+      if (result.status !== "verified" || !tokenPattern.test(result.sessionToken || "")) throw Error("Invalid verification response");
+      access = result.sessionToken; csrf = null; verified = true;deadline=Date.now()+15*60*1000;sessionTimer=window.setTimeout?.(expire,15*60*1000)??null;
+      return { status: "verified" };
+    }
+    if (path === "/api/auth/logout") reset();
+    return result;
+  }
+  async function splitSession() {
+    if (access && csrf) return { csrfToken: csrf };
+    if (!bootstrap) bootstrap = splitRequest("/api/session", "GET").finally(() => { bootstrap = null; });
+    return bootstrap;
+  }
   async function api(path, { method = "GET", data } = {}) {
+    if (split) {
+      checkExpiry();
+      if (typeof path !== "string" || !splitRoutes.test(path)) throw Error("Invalid wallet API destination");
+      if (path === "/api/session") {
+        if (method !== "GET") throw Error("Invalid session method");
+        return splitSession();
+      }
+      await splitSession();
+      return splitRequest(path, method, data);
+    }
     const url = new URL(path, location.origin);
     if (url.origin !== location.origin || !url.pathname.startsWith("/api/")) throw new Error("Invalid API destination");
     const headers = { Accept: "application/json" };
