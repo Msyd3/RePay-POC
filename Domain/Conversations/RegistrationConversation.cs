@@ -84,7 +84,7 @@ public static class RegistrationConversation
         var english = state.PreferredReplyLanguage == "en" || (state.PreferredReplyLanguage is null && Regex.IsMatch(text, @"[A-Za-z]") && !Regex.IsMatch(text, @"[ء-ي]"));
         if (IsUserIdQuestion(input))
         {
-            reply = state.UserId is { } id
+            reply = state.PublicId is { } id
                 ? (english ? $"Your RePay ID: {id}" : $"معرّفك في ري باي: {id}")
                 : (english ? "Your account ID is being prepared. Please ask again." : "جاري تجهيز معرّف حسابك، اسألني مرة ثانية.");
             return true;

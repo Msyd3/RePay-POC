@@ -49,8 +49,10 @@ await using (var savedRegistration = await new ConversationStore(registrationOpt
 }
 var registeredId = (await registrationStore.FindByMobileAsync(registrationPhone,default))!.UserId;
 Check(Guid.TryParseExact(registeredId,"D",out _) && registeredId==pendingUserId && !registeredId.Contains(registrationPhone),"Registered user ID is an opaque UUID, not the mobile number");
-Check((await RegistrationMessage("r-id","وش معرفي؟")).Contains(registeredId),"User can retrieve only their own RePay ID");
-Check((await RegistrationMessage("r-id-en","What is my user ID?")).Contains(registeredId),"English profile ID retrieval works without model or search");
+var shortId=(await registrationStore.FindByMobileAsync(registrationPhone,default))!.PublicId!;
+Check(System.Text.RegularExpressions.Regex.IsMatch(shortId,"^[0-9A-F]{10}$"),"Public ID is a distinct 10-character code");
+Check((await RegistrationMessage("r-id","وش معرفي؟")).Contains(shortId),"User can retrieve only their own RePay ID");
+Check((await RegistrationMessage("r-id-en","What is my user ID?")).Contains(shortId),"English profile ID retrieval works without model or search");
 Check((await RegistrationMessage("r6","وش اسمي؟")).Contains("محمد السالم"),"Conversation reads name from the same account record");
 foreach (var (id,question) in new[]{("r-who","انا مين"),("r-who2","من أنا؟"),("r-remember","تتذكرني؟"),("r-know","هل تعرفني؟"),("r-who-en","Who am I?"),("r-name-en","What’s my name?")})
     Check((await RegistrationMessage(id,question)).Contains("محمد السالم"),"Identity question resolves sender account: "+id);
@@ -316,6 +318,8 @@ Check((await RegistrationMessage("r-identity-third-party","Who is John Smith?"))
 using (var analytics=JsonDocument.Parse(JsonSerializer.Serialize(await registrationStore.AnalyticsAsync(default)))) {
     var accountRows=analytics.RootElement.GetProperty("userList").EnumerateArray().ToArray();
     var userIds=accountRows.Select(x=>x.GetProperty("userId").GetString()).ToArray();
+    var publicIds=accountRows.Select(x=>x.GetProperty("publicId").GetString()).ToArray();
+    Check(publicIds.All(id=>id!=null&&System.Text.RegularExpressions.Regex.IsMatch(id,"^[0-9A-F]{10}$"))&&publicIds.Distinct().Count()==accountRows.Length,"Every OS account has a distinct public short ID");
     Check(userIds.All(id=>Guid.TryParseExact(id,"D",out _)) && userIds.Distinct().Count()==accountRows.Length,"OS user rows all have distinct durable IDs including incomplete profiles");
     var registeredRows=analytics.RootElement.GetProperty("userList").EnumerateArray().Where(x=>x.GetProperty("name").GetString()=="محمد السالم").ToArray();
     var avatarKey=Convert.ToHexString(System.Security.Cryptography.HMACSHA256.HashData(System.Text.Encoding.UTF8.GetBytes("legacy-avatar-key"),System.Text.Encoding.UTF8.GetBytes("repay-avatar-phone:"+registrationPhone))).ToLowerInvariant();
@@ -711,6 +715,9 @@ if(!string.IsNullOrWhiteSpace(pgEnvironment))
     {account.State.Name="محمد السالم";await account.SaveAsync(default);}
     var pgUser=await pgStore.FindByMobileAsync(pgPhone,default);
     Check(pgUser is not null,"PostgreSQL synthetic account persisted in canonical user directory");
+    Check(pgUser?.PublicId is {Length:10},"PostgreSQL stores short public ID");
+    await pgStore.InitializeAsync();
+    Check((await pgStore.FindByMobileAsync(pgPhone,default))?.PublicId==pgUser?.PublicId,"Public ID survives repeat migration");
     await WalletSecurityChecks.RunAsync(pgStore,pgUser!.UserId,pgPhone,Check);
     Console.WriteLine("PASS PostgreSQL wallet security and atomic approval checks");
 }

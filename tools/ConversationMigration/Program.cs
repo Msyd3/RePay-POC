@@ -15,6 +15,8 @@ var tables = new (string Name, string Key, (string Name, NpgsqlDbType Type)[] Co
 {
     ("repay_user_identities", "phone", [("user_id", NpgsqlDbType.Text), ("phone", NpgsqlDbType.Text), ("created_at", NpgsqlDbType.Text)],
         "user_id TEXT PRIMARY KEY, phone TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL"),
+    ("repay_user_public_ids", "user_id", [("user_id", NpgsqlDbType.Text), ("public_id", NpgsqlDbType.Text)],
+        "user_id TEXT PRIMARY KEY, public_id TEXT NOT NULL UNIQUE CHECK(length(public_id)=10)"),
     ("repay_conversations", "phone", [("phone", NpgsqlDbType.Text), ("state", NpgsqlDbType.Text)],
         "phone TEXT PRIMARY KEY, state TEXT NOT NULL"),
     ("repay_webhook_inbox", "id", [("id", NpgsqlDbType.Text), ("payload", NpgsqlDbType.Text), ("status", NpgsqlDbType.Text), ("attempts", NpgsqlDbType.Integer), ("available_at", NpgsqlDbType.Text), ("created_at", NpgsqlDbType.Text), ("lease_until", NpgsqlDbType.Text), ("last_error", NpgsqlDbType.Text)],
@@ -65,6 +67,13 @@ try
             var affected = await insert.ExecuteNonQueryAsync();
             inserted += affected;
             // Do not silently merge two account IDs during a future move.
+            if (table.Name == "repay_user_public_ids" && affected == 0)
+            {
+                await using var verify = new NpgsqlCommand("SELECT public_id FROM repay_chat.repay_user_public_ids WHERE user_id=@id", target, targetTx);
+                verify.Parameters.AddWithValue("id", reader.GetString(0));
+                if (!string.Equals(await verify.ExecuteScalarAsync() as string, reader.GetString(1), StringComparison.Ordinal))
+                    throw new InvalidOperationException("Conflicting existing public account identifier.");
+            }
             if (table.Name == "repay_user_identities" && affected == 0)
             {
                 await using var verify = new NpgsqlCommand("SELECT user_id FROM repay_chat.repay_user_identities WHERE phone=@phone", target, targetTx);

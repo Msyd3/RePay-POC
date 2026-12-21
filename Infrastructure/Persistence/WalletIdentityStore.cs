@@ -6,7 +6,7 @@ namespace RePay.WhatsAppPoc.Services;
 
 public sealed record WalletPrincipal(string UserId, string Phone);
 public sealed record WalletAvatar(string Id);
-public sealed record WalletProfile(string UserId, string FullName, string? Email, string Phone, WalletAvatar? Avatar);
+public sealed record WalletProfile(string UserId, string FullName, string? Email, string Phone, WalletAvatar? Avatar, string? PublicId);
 public sealed partial class ConversationStore
 {
     // No account table duplication. Wallet credentials reference the same
@@ -170,7 +170,7 @@ public sealed partial class ConversationStore
         await using var db=CreateConnection();await db.OpenAsync(ct);await using var cmd=db.CreateCommand();
         cmd.CommandText=$"SELECT avatar_id FROM {SchemaPrefix}repay_wallet_preferences WHERE user_id=@user";Add(cmd,"user",owner.UserId);
         var avatar=await cmd.ExecuteScalarAsync(ct) as string;
-        return new WalletProfile(owner.UserId,customer.DisplayName,null,ConversationLifecycle.MaskPhone(owner.Phone),avatar is null?null:new WalletAvatar(avatar));
+        return new WalletProfile(owner.UserId,customer.DisplayName,null,ConversationLifecycle.MaskPhone(owner.Phone),avatar is null?null:new WalletAvatar(avatar),customer.PublicId);
     }
 
     public async Task<bool> UpdateWalletProfileAsync(WalletPrincipal owner,string? fullName,string? avatarId,CancellationToken ct)

@@ -16,6 +16,25 @@
       const ch=[...f.children];const panel=ch.at(-1),scrim=ch.at(-2);
       panel.classList.add("fig-dialog");scrim.classList.add("fig-scrim");
     }
+
+    f.dataset.locale=lang;
+    // Figma exported text boxes were sized to the font bounds; HTML needs
+    // room for glyph overhang and dynamic text.
+    for(const name of ["Name","Email","Phone","Cards","Transactions","Language","Privacy policy","Terms & conditions"]){
+      for(const n of qa(f,name)){
+        n.classList.add("fig-profile-row");
+        for(const p of n.querySelectorAll("p"))p.textContent=p.textContent.replace(/[‹›\u200e\u200f]/g,"").trim();
+      }
+    }
+    if(index===0||index===1){
+      f.classList.add("fig-auth");
+      const content=q(f,"Content")||f;
+      for(const child of [...content.children])if(child.classList.contains("flex-[1_0_0]"))child.remove();
+      const heading=q(f,"Heading");if(index===0&&heading)heading.querySelector("p").textContent=lang==="ar"?"التسجيل":"Sign up";
+      const phone=q(f,"Mobile number");if(phone){
+        const parts=phone.querySelectorAll("p");if(parts.length>1){parts[0].remove();parts[1].textContent="05X XXX XXXX";}
+      }
+    }
     // The 72px badge is centered within its icon container.
     return f;
   }
@@ -41,9 +60,8 @@
       if([0,1,2].includes(i)){
         const value=row.querySelector(".value span")?.textContent||"—";
         const ps=[...node.querySelectorAll("p")];const out=lang==="ar"?ps[0]:ps.at(-1);if(!out)return;
-        if(i===2)out.textContent=value;
-        else out.textContent=lang==="ar"?"‎‹‎  "+value:value+"  ›";
-        out.classList.add("fig-text");
+        out.textContent=value;
+        out.classList.add("fig-text","fig-profile-value");
       }
     });
     const identity=q(f,"Identity");bind(identity,old.querySelector(".identity"));
@@ -58,7 +76,7 @@
     if(!extras.length)return;
     const area=document.createElement("div");area.className="fig-side-actions";area.dir=lang==="ar"?"rtl":"ltr";
     extras.forEach(x=>{if(x.classList.contains("notice")&&preview) return;area.append(x)});
-    if(area.childNodes.length)f.append(area);
+    if(area.childNodes.length)(f.classList.contains("fig-auth")?(q(f,"Content")||f):f).append(area);
   }
   function project(root,screen,lang,preview,approved){
     const index={login:0,otp:1,"add-card":2,approval:3,profile:4,cards:8,transactions:9}[screen];
@@ -71,7 +89,7 @@
     if(index===4)profileData(f,old,lang,preview);
     if(index===0){
       const phone=q(f,"Mobile number"),p=phone?.querySelector("p:last-child");
-      const input=replaceInput(p,old.querySelector("input"),{dir:"ltr"});if(input){input.parentElement.classList.add("fig-phone-entry");input.setAttribute("aria-label",lang==="ar"?"رقم الجوال":"Mobile number")}
+      const input=replaceInput(p,old.querySelector("input"),{dir:"ltr",placeholder:"05X XXX XXXX",align:"left"});if(input){input.parentElement.classList.add("fig-phone-entry");input.setAttribute("aria-label",lang==="ar"?"رقم الجوال":"Mobile number")}
       const next=preview?old.querySelector(".link-button"):old.querySelector(".pill.primary");bind(q(f,"Continue"),next);if(preview)next?.remove();
     }
     if(index===1){
@@ -106,9 +124,13 @@
     }else if([10,11,12].includes(index)){
       bind(q(dialog,index===10?"Sign out":index===11?"Continue to delete":"Delete card"),oldButtons[0]);bind(q(dialog,"Cancel"),cancel);
     }else if(index===13){
-      for(const [name,code] of [["English","en"],["العربية","ar"]]){
-        const n=q(dialog,name),b=panel.querySelector('[data-code="'+code+'"]');bind(n,b,()=>{qa(dialog,"English").concat(qa(dialog,"العربية")).forEach(k=>{const ps=[...k.querySelectorAll("p")];const label=ps.find(p=>p.className.includes("text-[14px]"));if(label)label.textContent=k===n?(lang==="ar"?"محددة":"Selected"):"\u200b"})});
-      }bind(q(dialog,"Done"),primary);
+      const choices=[["English","en"],["العربية","ar"]].map(([name,code])=>({node:q(dialog,name),code,source:panel.querySelector('[data-code="'+code+'"]')}));
+      function indicate(selected){
+        for(const {node,code} of choices){if(!node)continue;const label=[...node.querySelectorAll("p")].find(p=>p.className.includes("text-[14px]"));if(label){label.textContent=code===selected?"✓":"";label.classList.add("fig-language-check");label.setAttribute("aria-hidden","true")}node.setAttribute("aria-pressed",String(code===selected));}
+      }
+      indicate(lang);
+      for(const {node,code,source} of choices)bind(node,source,()=>indicate(code));
+      bind(q(dialog,"Done"),primary);
     }else if(index===5){
       const done=q(dialog,"Done")||[...dialog.children].at(-1);const opts=qa(dialog,"Avatar option");const order=lang==="ar"?[4,3,2,1,0,9,8,7,6,5]:[0,1,2,3,4,5,6,7,8,9];const originals=[...panel.querySelectorAll(".avatar-option")];
       if(opts.length===originals.length){opts.forEach((n,i)=>bind(n,originals[order[i]],()=>{opts.forEach(x=>x.classList.toggle("fig-active-avatar",x===n))}))}
