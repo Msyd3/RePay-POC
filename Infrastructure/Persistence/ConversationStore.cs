@@ -339,6 +339,13 @@ public sealed partial class ConversationStore(IOptions<RePayOptions> options, IH
             }
             if (existed && state.UserId is null)
                 state.UserId = await EnsureUserIdAsync(db, null, phone, ct);
+            if (!existed)
+            {
+                cmd.Parameters.Clear();
+                cmd.CommandText=$"SELECT user_id FROM {SchemaPrefix}repay_user_identities WHERE phone=@phone";
+                Add(cmd,"phone",phone);
+                state.UserId=await cmd.ExecuteScalarAsync(ct) as string;
+            }
             if (state.UserId is not null) state.PublicId = await EnsurePublicIdAsync(db, null, state.UserId, ct);
             ConversationMemory.Sanitize(state);
             state.RecordTransferAmount(); // Preserve an available legacy summary before idle expiry/new requests.

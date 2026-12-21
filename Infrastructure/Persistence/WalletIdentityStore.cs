@@ -6,7 +6,8 @@ namespace RePay.WhatsAppPoc.Services;
 
 public sealed record WalletPrincipal(string UserId, string Phone);
 public sealed record WalletAvatar(string Id);
-public sealed record WalletProfile(string UserId, string FullName, string? Email, string Phone, WalletAvatar? Avatar, string? PublicId);
+public sealed record WalletProfile(string UserId, string FullName, string? Email, string Phone, WalletAvatar? Avatar, string? PublicId,bool RegistrationRequired=false);
+public sealed record WalletTestCard(string Id,string Brand,string Last4);
 public sealed partial class ConversationStore
 {
     // No account table duplication. Wallet credentials reference the same
@@ -19,6 +20,7 @@ public sealed partial class ConversationStore
         foreach(var sql in new[]{
             $"CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_wallet_challenges (id TEXT PRIMARY KEY,phone TEXT NOT NULL UNIQUE,browser_hash TEXT NOT NULL,pin_hash TEXT NOT NULL,created_at TEXT NOT NULL,expires_at TEXT NOT NULL,attempts INTEGER NOT NULL)",
             $"CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_wallet_sessions (token_hash TEXT PRIMARY KEY,user_id TEXT NOT NULL,expires_at TEXT NOT NULL)",
+            $"CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_wallet_test_cards (id TEXT PRIMARY KEY,user_id TEXT NOT NULL,fixture TEXT NOT NULL,created_at TEXT NOT NULL,UNIQUE(user_id,fixture))",
             $"CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_wallet_preferences (user_id TEXT PRIMARY KEY,avatar_id TEXT NOT NULL)",
             $"CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_wallet_session_activity (token_hash TEXT PRIMARY KEY,last_seen TEXT NOT NULL)",
             $"CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_wallet_otp_budget (phone TEXT NOT NULL,bucket TEXT NOT NULL,window_start TEXT NOT NULL,used INTEGER NOT NULL,PRIMARY KEY(phone,bucket,window_start))",
@@ -107,8 +109,8 @@ public sealed partial class ConversationStore
         cmd.Parameters.Clear();cmd.CommandText=$"DELETE FROM {SchemaPrefix}repay_wallet_challenges WHERE id=@id AND browser_hash=@browser";
         Add(cmd,"id",id);Add(cmd,"browser",WalletHash(browserToken));
         if(await cmd.ExecuteNonQueryAsync(ct)!=1){await tx.RollbackAsync(ct);return false;}
-        cmd.Parameters.Clear();cmd.CommandText=$"SELECT user_id FROM {SchemaPrefix}repay_user_identities WHERE phone=@phone";Add(cmd,"phone",phone);
-        if(await cmd.ExecuteScalarAsync(ct) is not string userId){await tx.CommitAsync(ct);return false;}
+        var userId=await EnsureUserIdAsync(db,tx,phone,ct);
+        await EnsurePublicIdAsync(db,tx,userId,ct);
         cmd.Parameters.Clear();cmd.CommandText=$"DELETE FROM {SchemaPrefix}repay_wallet_sessions WHERE expires_at<=@now OR token_hash=@old";Add(cmd,"now",WalletTime(now));Add(cmd,"old",WalletHash(browserToken));await cmd.ExecuteNonQueryAsync(ct);
         cmd.Parameters.Clear();cmd.CommandText=$"INSERT INTO {SchemaPrefix}repay_wallet_sessions(token_hash,user_id,expires_at) VALUES(@token,@user,@expires)";
         Add(cmd,"token",WalletHash(newToken));Add(cmd,"user",userId);Add(cmd,"expires",WalletTime(now.Add(splitFrontend?WalletSecurity.SplitSessionLifetime:WalletSecurity.SessionLifetime)));await cmd.ExecuteNonQueryAsync(ct);
@@ -166,11 +168,11 @@ public sealed partial class ConversationStore
     public async Task<WalletProfile?> ReadWalletProfileAsync(WalletPrincipal owner,CancellationToken ct)
     {
         var customer=await FindByMobileAsync(owner.Phone,ct);
-        if(customer is null||customer.UserId!=owner.UserId)return null;
+        if(customer is not null&&customer.UserId!=owner.UserId)return null;
         await using var db=CreateConnection();await db.OpenAsync(ct);await using var cmd=db.CreateCommand();
         cmd.CommandText=$"SELECT avatar_id FROM {SchemaPrefix}repay_wallet_preferences WHERE user_id=@user";Add(cmd,"user",owner.UserId);
         var avatar=await cmd.ExecuteScalarAsync(ct) as string;
-        return new WalletProfile(owner.UserId,customer.DisplayName,null,ConversationLifecycle.MaskPhone(owner.Phone),avatar is null?null:new WalletAvatar(avatar),customer.PublicId);
+        return new WalletProfile(owner.UserId,customer?.DisplayName??"",null,ConversationLifecycle.MaskPhone(owner.Phone),avatar is null?null:new WalletAvatar(avatar),customer?.PublicId??await EnsurePublicIdAsync(db,null,owner.UserId,ct),customer is null);
     }
 
     public async Task<bool> UpdateWalletProfileAsync(WalletPrincipal owner,string? fullName,string? avatarId,CancellationToken ct)
@@ -195,5 +197,59 @@ public sealed partial class ConversationStore
             await AppendWalletAuditAsync(auditDb,null,owner.UserId,"profile.updated",DateTimeOffset.UtcNow,ct);
         }
         return true;
+    }
+
+    public async Task<bool> HasWalletIdentityAsync(string phone,CancellationToken ct)
+    {
+        await using var db=CreateConnection();await db.OpenAsync(ct);await using var cmd=db.CreateCommand();
+        cmd.CommandText=$"SELECT user_id FROM {SchemaPrefix}repay_user_identities WHERE phone=@phone";Add(cmd,"phone",phone);
+        return await cmd.ExecuteScalarAsync(ct) is string;
+    }
+    public async Task<bool> CompleteWalletRegistrationAsync(WalletPrincipal owner,string? name,CancellationToken ct)
+    {
+        if(!NameConversation.TryFullName(name??"",out var validated))return false;
+        await using var session=await OpenSessionAsync(owner.Phone,ct);
+        if(session.State.UserId!=owner.UserId)return false;
+        // Idempotent even if registration was completed via WhatsApp.
+        if(RegistrationConversation.HasProfile(session.State))return true;
+        session.State.Name=validated;
+        session.State.RegisteredAt??=DateTimeOffset.UtcNow;
+        session.State.ProfileNameRequested=false;
+        session.State.Welcomed=true;
+        session.State.AwaitingNameChange=false;
+        session.State.Transfer=null;session.State.PendingReviewButton=null;session.State.Focus=null;session.State.Demo=null;
+        await session.SaveAsync(ct);
+        return true;
+    }
+    // FIXTURES ONLY. No primary account number, expiry or CVV is accepted or stored.
+    private static (string Brand,string Last4)? TestCardFixture(string? fixture)=>fixture switch
+    {
+        "visa"=>("Visa","4242"),"mada"=>("mada","0002"),"mastercard"=>("Mastercard","4444"),_=>null
+    };
+    public static bool ValidTestCardFixture(string? key)=>TestCardFixture(key) is not null;
+    public async Task<List<WalletTestCard>> ReadWalletTestCardsAsync(string userId,CancellationToken ct)
+    {
+        await using var db=CreateConnection();await db.OpenAsync(ct);await using var cmd=db.CreateCommand();
+        cmd.CommandText=$"SELECT id,fixture FROM {SchemaPrefix}repay_wallet_test_cards WHERE user_id=@user ORDER BY created_at,id";Add(cmd,"user",userId);
+        var cards=new List<WalletTestCard>();
+        await using var reader=await cmd.ExecuteReaderAsync(ct);
+        while(await reader.ReadAsync(ct))if(TestCardFixture(reader.GetString(1)) is {} fixture)cards.Add(new WalletTestCard(reader.GetString(0),fixture.Brand,fixture.Last4));
+        return cards;
+    }
+    public async Task<bool> AddWalletTestCardAsync(string userId,string fixture,CancellationToken ct)
+    {
+        if(!ValidTestCardFixture(fixture))return false;
+        await using var db=CreateConnection();await db.OpenAsync(ct);await using var tx=await db.BeginTransactionAsync(ct);await using var cmd=db.CreateCommand();cmd.Transaction=tx;
+        cmd.CommandText=$"INSERT INTO {SchemaPrefix}repay_wallet_test_cards(id,user_id,fixture,created_at) VALUES(@id,@user,@fixture,@at) ON CONFLICT(user_id,fixture) DO NOTHING";
+        Add(cmd,"id",Guid.NewGuid().ToString("N"));Add(cmd,"user",userId);Add(cmd,"fixture",fixture);Add(cmd,"at",WalletTime(DateTimeOffset.UtcNow));
+        if(await cmd.ExecuteNonQueryAsync(ct)!=1){await tx.RollbackAsync(ct);return false;}
+        await AppendWalletAuditAsync(db,tx,userId,"test-card.added",DateTimeOffset.UtcNow,ct);await tx.CommitAsync(ct);return true;
+    }
+    public async Task<bool> RemoveWalletTestCardAsync(string userId,string id,CancellationToken ct)
+    {
+        await using var db=CreateConnection();await db.OpenAsync(ct);await using var tx=await db.BeginTransactionAsync(ct);await using var cmd=db.CreateCommand();cmd.Transaction=tx;
+        cmd.CommandText=$"DELETE FROM {SchemaPrefix}repay_wallet_test_cards WHERE user_id=@user AND id=@id";Add(cmd,"user",userId);Add(cmd,"id",id);
+        if(await cmd.ExecuteNonQueryAsync(ct)!=1){await tx.RollbackAsync(ct);return false;}
+        await AppendWalletAuditAsync(db,tx,userId,"test-card.removed",DateTimeOffset.UtcNow,ct);await tx.CommitAsync(ct);return true;
     }
 }

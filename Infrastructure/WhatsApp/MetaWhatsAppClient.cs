@@ -113,6 +113,21 @@ public sealed class MetaWhatsAppClient(HttpClient http, IOptions<RePayOptions> o
         using var response=await http.SendAsync(request,ct);
         await EnsureMetaSuccessAsync(response,ct);
     }
+    public async Task SendWalletOtpTemplateAsync(string to,string code,CancellationToken ct)
+    {
+        if(string.IsNullOrWhiteSpace(_options.WalletOtpTemplateName))throw new InvalidOperationException("Authentication template not configured.");
+        using var request=new HttpRequestMessage(HttpMethod.Post,BuildMessagesUri());
+        request.Headers.Authorization=new AuthenticationHeaderValue("Bearer",_options.MetaAccessToken);
+        request.Content=JsonContent.Create(new {messaging_product="whatsapp",to,type="template",template=new {
+            name=_options.WalletOtpTemplateName,language=new {code=_options.WalletOtpTemplateLanguage},
+            components=new object[]{
+                new {type="body",parameters=new[]{new {type="text",text=code}}},
+                new {type="button",sub_type="url",index="0",parameters=new[]{new {type="text",text=code}}}
+            }}});
+        await request.Content.LoadIntoBufferAsync(ct);
+        using var response=await http.SendAsync(request,ct);
+        await EnsureMetaSuccessAsync(response,ct);
+    }
     public async Task SendTextAsync(string to, string text, CancellationToken ct) =>
         _ = await SendTextWithIdAsync(to, text, false, ct);
     public Task<string?> SendReminderAsync(string to, string text, CancellationToken ct) => SendTextWithIdAsync(to, text, true, ct);

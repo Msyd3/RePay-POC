@@ -17,7 +17,7 @@ internal static class WalletSplitHttpChecks
     public static async Task RunAsync(ConversationStore db,string pg,string phone,Action<bool,string> check)
     {
         const string origin="https://wallet.repay.sa", host="repay-whatsapp-gateway-xtnyng.tarout.app";
-        var options=new RePayOptions { WalletAuthEnabled=true,WalletSplitFrontendEnabled=true,DatabaseConnectionString=pg,MetaAccessToken="test-only",MetaPhoneNumberId="test" };
+        var options=new RePayOptions { WalletAuthEnabled=true,WalletSplitFrontendEnabled=true,WalletTestCardsEnabled=true,WalletOtpTemplateName="repay_test_otp",DatabaseConnectionString=pg,MetaAccessToken="test-only",MetaPhoneNumberId="test" };
         var transport=new RecordingHandler();
         var wrapped=Options.Create(options);
         var builder=WebApplication.CreateBuilder();
@@ -71,8 +71,9 @@ internal static class WalletSplitHttpChecks
         using var requested=await Send(HttpMethod.Post,"/api/auth/otp/request",token,csrf,new{phone});
         check(requested.IsSuccessStatusCode && transport.Bodies.Count==1,"Registered synthetic user's OTP reaches mocked WhatsApp");
         var challenge=(await requested.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("challengeId").GetString();
-        var body=JsonDocument.Parse(transport.Bodies.Single()).RootElement.GetProperty("text").GetProperty("body").GetString()!;
-        var code=Regex.Match(body,"[0-9]{6}").Value;
+        var template=JsonDocument.Parse(transport.Bodies.Single()).RootElement.GetProperty("template");
+        var code=template.GetProperty("components")[0].GetProperty("parameters")[0].GetProperty("text").GetString()!;
+        check(template.GetProperty("components")[1].GetProperty("parameters")[0].GetProperty("text").GetString()==code,"Authentication template includes matching body and copy code");
         check(code.Length==6,"Mock transport receives six-digit OTP");
         using var verified=await Send(HttpMethod.Post,"/api/auth/otp/verify",token,csrf,new{challengeId=challenge,code});
         check(verified.IsSuccessStatusCode && !verified.Headers.Contains("Set-Cookie"),"Verified split login rotates opaque bearer");
@@ -94,6 +95,45 @@ internal static class WalletSplitHttpChecks
         var renewed=(await refreshing.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("csrfToken").GetString()!;
         using(var patch=await Send(HttpMethod.Patch,"/api/profile",authenticated,renewed,new{fullName="محمد سالم"}))
             check(patch.IsSuccessStatusCode && (await db.FindByMobileAsync(phone,default))?.DisplayName=="محمد سالم","Profile edit uses the shared account directory");
+        using(var saveCard=await Send(HttpMethod.Post,"/api/wallet/test-cards",authenticated,renewed,new{fixture="visa"}))
+            check(saveCard.StatusCode==HttpStatusCode.NoContent,"Verified owner saves a test card");
+        using(var duplicate=await Send(HttpMethod.Post,"/api/wallet/test-cards",authenticated,renewed,new{fixture="visa"}))
+            check(duplicate.StatusCode==HttpStatusCode.Conflict,"Database rejects duplicate test card");
+        using(var raw=await Send(HttpMethod.Post,"/api/wallet/test-cards",authenticated,renewed,new{fixture="invalid"}))
+            check(raw.StatusCode==HttpStatusCode.BadRequest,"Only fixed test fixtures are accepted");
+        string cardId;
+        using(var listed=await Send(HttpMethod.Get,"/api/wallet/test-cards",authenticated))
+        {
+            var all=(await listed.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("cards");
+            check(all.GetArrayLength()==1&&all[0].GetProperty("last4").GetString()=="4242","Test cards persisted; only metadata returned");
+            cardId=all[0].GetProperty("id").GetString()!;
+        }
+        var newPhone="9665"+Random.Shared.Next(10000000,99999999).ToString();
+        using var newStart=await Send(HttpMethod.Get,"/api/session");
+        var newBootstrap=await newStart.Content.ReadFromJsonAsync<JsonElement>();
+        var freshToken=newBootstrap.GetProperty("sessionToken").GetString()!;
+        var freshCsrf=newBootstrap.GetProperty("csrfToken").GetString()!;
+        using var newRequest=await Send(HttpMethod.Post,"/api/auth/otp/request",freshToken,freshCsrf,new{phone=newPhone});
+        check(newRequest.IsSuccessStatusCode&&await db.FindByMobileAsync(newPhone,default) is null,"Unverified registration is not counted");
+        var newChallenge=(await newRequest.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("challengeId").GetString();
+        var newCode=JsonDocument.Parse(transport.Bodies.Last()).RootElement.GetProperty("template").GetProperty("components")[0].GetProperty("parameters")[0].GetProperty("text").GetString();
+        using var newVerify=await Send(HttpMethod.Post,"/api/auth/otp/verify",freshToken,freshCsrf,new{challengeId=newChallenge,code=newCode});
+        var newToken=(await newVerify.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("sessionToken").GetString()!;
+        using var newRefresh=await Send(HttpMethod.Get,"/api/session",newToken);
+        var newCsrf=(await newRefresh.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("csrfToken").GetString()!;
+        using(var pending=await Send(HttpMethod.Get,"/api/profile",newToken))
+            check((await pending.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("registrationRequired").GetBoolean(),"New verified user completes name registration");
+        using(var register=await Send(HttpMethod.Post,"/api/auth/register",newToken,newCsrf,new{fullName="سالم أحمد"}))
+            check(register.IsSuccessStatusCode,"Wallet establishes a canonical profile");
+        var firstProfile=await db.FindByMobileAsync(newPhone,default);
+        using(var repeat=await Send(HttpMethod.Post,"/api/auth/register",newToken,newCsrf,new{fullName="علي محمد"}))
+            check(repeat.IsSuccessStatusCode,"Registration retry is idempotent");
+        var sameProfile=await db.FindByMobileAsync(newPhone,default);
+        check(firstProfile is not null&&sameProfile?.UserId==firstProfile.UserId&&sameProfile.DisplayName=="سالم أحمد","Existing identity and name survive registration retry");
+        using(var otherCard=await Send(HttpMethod.Post,"/api/wallet/test-cards/remove",newToken,newCsrf,new{id=cardId}))
+            check(otherCard.StatusCode==HttpStatusCode.NotFound,"Other account cannot remove owner's card");
+        using(var remove=await Send(HttpMethod.Post,"/api/wallet/test-cards/remove",authenticated,renewed,new{id=cardId}))
+            check(remove.StatusCode==HttpStatusCode.NoContent,"Owner can delete saved test card");
         using(var logout=await Send(HttpMethod.Post,"/api/auth/logout",authenticated,renewed))
             check(logout.StatusCode==HttpStatusCode.NoContent,"Split logout revokes server session");
         using(var revoked=await Send(HttpMethod.Get,"/api/profile",authenticated))
