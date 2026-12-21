@@ -48,3 +48,7 @@
 .fig-page.fig-auth .fig-preview-label{position:static;transform:none;margin-top:8px}
 .fig-page[data-screen="2"] .fig-side-actions,.fig-page[data-screen="8"] .fig-side-actions{position:static;transform:none;max-width:100%;width:100%;margin-top:4px}
 .fig-page[data-screen="2"] .test-card-picker{direction:rtl}.fig-page[data-screen="2"][data-locale="en"] .test-card-picker{direction:ltr}
+
+.fig-page.fig-auth .fig-auth-back{position:absolute;top:16px;left:max(24px,calc((100% - 480px)/2));width:44px;z-index:2}
+.fig-page[data-screen="4"]:has(.fig-preview-label) [data-name="Identity"]{margin-top:20px}
+.fig-page[data-screen="4"] .fig-preview-label{top:3px}

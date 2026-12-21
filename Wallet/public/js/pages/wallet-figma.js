@@ -86,9 +86,9 @@
     const f=frame(lang,index);if(!f)return;
     const old=document.createElement("div");old.append(...root.childNodes);
     root.classList.add("fig-shell");
-    if([2,3,8,9].includes(index)){
+    if([1,2,3,8,9].includes(index)){
       const bar=old.querySelector(".nav"), existing=q(f,"‹ Back");
-      if(bar){bar.classList.add("fig-nav-fixed");bar.dir="ltr";if(existing)existing.replaceWith(bar);else (q(f,"Content")||f).prepend(bar)}
+      if(bar){bar.classList.add("fig-nav-fixed");if(index===1){bar.classList.add("fig-auth-back");f.append(bar);}bar.dir="ltr";if(existing)existing.replaceWith(bar);else if(index!==1)(q(f,"Content")||f).prepend(bar)}
     }
     if(index===4)profileData(f,old,lang,preview);
     if(index===0){
@@ -99,11 +99,12 @@
     if(index===1){
       const group=q(f,"Six digit code"),src=old.querySelector("input");const boxes=[...(group?.children||[])],inputs=[];
       boxes.forEach((b,i)=>{const p=b.querySelector("p")||b;const inp=document.createElement("input");inp.className="fig-otp";inp.setAttribute("aria-label",(lang==="ar"?"رقم ":"Digit ")+(i+1));inp.inputMode="numeric";inp.maxLength=1;inp.autocomplete=i===0?"one-time-code":"off";inp.readOnly=src.readOnly;inp.placeholder=p.textContent.trim();inp.value=src.readOnly?"":src.value[i]||"";p.replaceChildren(inp);if(p!==b)p.classList.add("w-full","h-full");inputs.push(inp);inp.addEventListener("input",()=>{inp.value=inp.value.replace(/[^0-9٠-٩]/g,"").slice(-1);src.value=inputs.map(a=>a.value).join("");if(inp.value)inputs[i+1]?.focus()});inp.addEventListener("keydown",e=>{if(e.key==="Backspace"&&!inp.value)inputs[i-1]?.focus()});inp.addEventListener("paste",e=>{e.preventDefault();const value=e.clipboardData.getData("text").replace(/\D/g,"").slice(0,6);inputs.forEach((a,j)=>a.value=value[j]||"");src.value=value})});
-      bind(q(f,"Verify"),old.querySelector(".pill.primary"));const resend=old.querySelector(".link-button");bind(q(f,"Resend"),resend);resend?.remove();if(!preview){const desc=q(f,"Heading")?.querySelector("p:last-child"),message=old.querySelector(".auth-heading .muted");if(desc&&message)desc.textContent=message.textContent;const r=q(f,"Resend")?.querySelector("p");if(r&&resend)r.textContent=resend.textContent;}
+      bind(q(f,"Verify"),old.querySelector(".pill.primary"));const resend=old.querySelector(".link-button");bind(q(f,"Resend"),resend);resend?.remove();{const desc=q(f,"Heading")?.querySelector("p:last-child"),message=old.querySelector(".auth-heading .muted");if(desc&&message)desc.textContent=message.textContent;const r=q(f,"Resend")?.querySelector("p");if(r&&resend)r.textContent=resend.textContent;}
     }
     if(index===2){
       const src=[...old.querySelectorAll("input")];["Cardholder name","Card number","Expiry date","CVV"].forEach((n,i)=>{const node=q(f,n);if(node)replaceInput([...node.querySelectorAll("p")].at(-1),src[i],{dir:i?"ltr":"auto",align:lang==="ar"?"right":"left"})});
       const save=q(f,"Save card"),picker=old.querySelector(".test-card-picker");
+      const safety=[...f.querySelectorAll("p")].find(p=>/بطاقتك محمية|Your card is protected|Your card is secure/i.test(p.textContent));if(safety)safety.textContent=lang==="ar"?"لا تدخل بيانات بطاقة حقيقية. هذه تجربة فقط.":"Do not enter real card details. Test only.";
       if(save&&picker){save.parentElement.insertBefore(picker,save);const p=save.querySelector("p");if(p)p.textContent=lang==="ar"?"حفظ البطاقة التجريبية":"Save test card"}
       bind(save,old.querySelector(".pill.primary"));
     }
