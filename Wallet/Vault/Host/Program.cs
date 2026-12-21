@@ -36,18 +36,32 @@ using (keys)
         // The sandbox database is exclusively owned by this sandbox. In production
         // the migration identity and runtime identity must be separate.
         using var startupTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        var startupPhase = "database connection";
         try
         {
+            // Test the TLS connection before running DDL. Distinguish transport and
+            // authentication errors from schema initialization without logging credentials.
+            await using (var probe = await dataSource.OpenConnectionAsync(startupTimeout.Token))
+            {
+                startupPhase = "database identity";
+                await using var cmd = probe.CreateCommand();
+                cmd.CommandText = "SELECT current_database()";
+                var database = await cmd.ExecuteScalarAsync(startupTimeout.Token) as string;
+                var expected = Environment.GetEnvironmentVariable("REPAY_VAULT_DB_NAME");
+                if (string.IsNullOrWhiteSpace(expected) || !string.Equals(expected, database, StringComparison.Ordinal))
+                    throw new InvalidOperationException("Database identity mismatch.");
+            }
+            startupPhase = "schema initialization";
             await new VaultStore(dataSource, keys).InitializeAsync(startupTimeout.Token);
         }
         catch (PostgresException ex)
         {
-            Console.Error.WriteLine("Vault schema initialization failed (SQLSTATE " + ex.SqlState + " ).");
+            Console.Error.WriteLine("Vault " + startupPhase + " failed (SQLSTATE " + ex.SqlState + "; " + ClassifyDatabaseError(ex.MessageText) + ").");
             return 1;
         }
         catch
         {
-            Console.Error.WriteLine("Vault schema initialization failed: database unavailable.");
+            Console.Error.WriteLine("Vault " + startupPhase + " failed: unavailable or unexpected database identity.");
             return 1;
         }
 
@@ -91,12 +105,14 @@ static string BuildConnectionString()
     var cs = new NpgsqlConnectionStringBuilder
     {
         SslMode = SslMode.Require,
+        // Tarout's external endpoint uses a connection pooler; keep TLS mandatory
+        // while avoiding Kerberos negotiation and redundant client-side pooling.
+        GssEncryptionMode = GssEncryptionMode.Disable,
+        Pooling = false,
         Timeout = 10,
         CommandTimeout = 10,
-        MaxPoolSize = 5,
         IncludeErrorDetail = false,
-        PersistSecurityInfo = false,
-        ApplicationName = "repay-vault-sandbox"
+        PersistSecurityInfo = false
     };
     if (Uri.TryCreate(uriText, UriKind.Absolute, out var uri) &&
         uri.Scheme is "postgres" or "postgresql")
@@ -129,6 +145,19 @@ static string BuildConnectionString()
     // Require encrypted transport even in the sandbox. Without the private CA,
     // certificate/hostname verification is not guaranteed: production blocked.
     return cs.ConnectionString;
+}
+
+static string ClassifyDatabaseError(string message)
+{
+    // Emit only a fixed category; Postgres error details may contain sensitive data.
+    if (message.Contains("unsupported startup parameter", StringComparison.OrdinalIgnoreCase)) return "unsupported startup parameter";
+    if (message.Contains("unsupported protocol", StringComparison.OrdinalIgnoreCase)) return "unsupported protocol";
+    if (message.Contains("password authentication", StringComparison.OrdinalIgnoreCase) || message.Contains("server login failed", StringComparison.OrdinalIgnoreCase)) return "authentication rejected";
+    if (message.Contains("no such database", StringComparison.OrdinalIgnoreCase) || message.Contains("database does not exist", StringComparison.OrdinalIgnoreCase)) return "database rejected";
+    if (message.Contains("prepared statement", StringComparison.OrdinalIgnoreCase)) return "prepared statement protocol";
+    if (message.Contains("TLS", StringComparison.OrdinalIgnoreCase) || message.Contains("SSL", StringComparison.OrdinalIgnoreCase)) return "TLS negotiation";
+    if (message.Contains("permission denied", StringComparison.OrdinalIgnoreCase)) return "insufficient permissions";
+    return "server protocol or database error";
 }
 
 sealed class ReadinessProbe(NpgsqlDataSource database) : BackgroundService
