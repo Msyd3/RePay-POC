@@ -7,6 +7,7 @@
   <ItemGroup>
     <Compile Remove="tests/**/*.cs" />
     <Compile Remove="tools/**/*.cs" />
+    <Compile Remove="Wallet/Vault/**/*.cs" />
     <Content Remove="tools/**" />
     <None Remove="tools/**" />
     <Content Remove="tests/**" />
@@ -18,4 +19,3 @@
     <PackageReference Include="Npgsql" Version="10.0.3" />
   </ItemGroup>
 </Project>
-
