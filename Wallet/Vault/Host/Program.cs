@@ -114,6 +114,7 @@ static string BuildConnectionString()
         IncludeErrorDetail = false,
         PersistSecurityInfo = false
     };
+    var channelBindingSpecified = false;
     if (Uri.TryCreate(uriText, UriKind.Absolute, out var uri) &&
         uri.Scheme is "postgres" or "postgresql")
     {
@@ -124,6 +125,33 @@ static string BuildConnectionString()
         cs.Database = Uri.UnescapeDataString(uri.AbsolutePath.TrimStart('/'));
         cs.Username = Uri.UnescapeDataString(userInfo[0]);
         cs.Password = Uri.UnescapeDataString(userInfo[1]);
+        // Preserve the provider's supported connection options, as the existing
+        // RePay gateway does. Never accept arbitrary startup parameters.
+        foreach (var segment in uri.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            var pair = segment.Split('=', 2);
+            var name = DecodeUriQuery(pair[0]).ToLowerInvariant();
+            var value = pair.Length == 2 ? DecodeUriQuery(pair[1]) : "";
+            switch (name)
+            {
+                case "sslmode": case "ssl_mode":
+                    if (value.Replace("-", "", StringComparison.Ordinal).ToLowerInvariant() is not ("require" or "verifyca" or "verifyfull"))
+                        throw new InvalidOperationException("Insecure TLS mode rejected.");
+                    break; // The pinned provider certificate always upgrades this to VerifyFull.
+                case "channel_binding":
+                    cs["Channel Binding"] = value;
+                    channelBindingSpecified = true;
+                    break;
+                case "sslrootcert":
+                    break; // Use the certificate packaged by the deployment, not an arbitrary path.
+                case "connect_timeout":
+                    if (int.TryParse(value, out var seconds)) cs.Timeout = Math.Clamp(seconds, 3, 30);
+                    break;
+                case "application_name":
+                    break; // Do not send arbitrary startup metadata from the connection URI.
+                default: throw new InvalidOperationException("Unrecognized database URI option.");
+            }
+        }
     }
     else
     {
@@ -136,16 +164,23 @@ static string BuildConnectionString()
     if (string.IsNullOrEmpty(cs.Host) || string.IsNullOrEmpty(cs.Database)
         || string.IsNullOrEmpty(cs.Username) || string.IsNullOrEmpty(cs.Password))
         throw new InvalidOperationException("Missing database configuration.");
+    var expected = Environment.GetEnvironmentVariable("REPAY_VAULT_DB_NAME");
+    if (string.IsNullOrWhiteSpace(expected) || !string.Equals(expected, cs.Database, StringComparison.Ordinal))
+        throw new InvalidOperationException("Wrong database target.");
     var caPath = Environment.GetEnvironmentVariable("REPAY_VAULT_DB_CA_PATH");
-    if (!string.IsNullOrEmpty(caPath))
-    {
-        cs.SslMode = SslMode.VerifyFull;
-        cs.RootCertificate = caPath;
-    }
-    // Require encrypted transport even in the sandbox. Without the private CA,
-    // certificate/hostname verification is not guaranteed: production blocked.
+    if (string.IsNullOrWhiteSpace(caPath) || !File.Exists(caPath))
+        throw new InvalidOperationException("A pinned database certificate is required.");
+    cs.SslMode = SslMode.VerifyFull;
+    cs.RootCertificate = caPath;
+    // For Tarout's external pooler, the provider's verified TLS certificate is
+    // mandatory. If no explicit SASL channel-binding setting was supplied,
+    // use the pooler-compatible mode rather than negotiating SCRAM-PLUS.
+    if (string.Equals(cs.Host, "db.tarout.app", StringComparison.OrdinalIgnoreCase)
+        && !channelBindingSpecified) cs["Channel Binding"] = "Disable";
     return cs.ConnectionString;
 }
+
+static string DecodeUriQuery(string value) => Uri.UnescapeDataString(value.Replace("+", " ", StringComparison.Ordinal));
 
 static string ClassifyDatabaseError(string message)
 {
@@ -157,7 +192,9 @@ static string ClassifyDatabaseError(string message)
     if (message.Contains("prepared statement", StringComparison.OrdinalIgnoreCase)) return "prepared statement protocol";
     if (message.Contains("TLS", StringComparison.OrdinalIgnoreCase) || message.Contains("SSL", StringComparison.OrdinalIgnoreCase)) return "TLS negotiation";
     if (message.Contains("permission denied", StringComparison.OrdinalIgnoreCase)) return "insufficient permissions";
-    return "server protocol or database error";
+    // A fixed allowlist of diagnostic words, never the raw error, user, host, or credential.
+    string[] tags = ["startup", "parameter", "auth", "login", "sasl", "scram", "channel binding", "unknown", "invalid", "packet", "protocol", "pool", "user", "database", "server", "client", "tls", "ssl", "permission", "closed", "connection", "not allowed", "not found", "not exist"];
+    return "server protocol or database error [" + string.Join(",", tags.Where(tag => message.Contains(tag, StringComparison.OrdinalIgnoreCase))) + "]";
 }
 
 sealed class ReadinessProbe(NpgsqlDataSource database) : BackgroundService
