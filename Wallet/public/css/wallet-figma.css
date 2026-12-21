@@ -27,3 +27,5 @@
 .fig-page.fig-auth [data-name="Continue"],.fig-page.fig-auth [data-name="Verify"]{margin-top:8px}
 .fig-page .fig-otp{line-height:1.4!important}
 .fig-page .fig-dialog p:not(.fig-text){line-height:1.35!important}
+
+.fig-page.fig-auth.fig-desktop{display:flow-root}

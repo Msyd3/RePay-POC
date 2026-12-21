@@ -718,6 +718,7 @@ if(!string.IsNullOrWhiteSpace(pgEnvironment))
     Check(pgUser?.PublicId is {Length:10},"PostgreSQL stores short public ID");
     await pgStore.InitializeAsync();
     Check((await pgStore.FindByMobileAsync(pgPhone,default))?.PublicId==pgUser?.PublicId,"Public ID survives repeat migration");
+    await WalletSplitHttpChecks.RunAsync(pgStore,pgEnvironment,pgPhone,Check);
     await WalletSecurityChecks.RunAsync(pgStore,pgUser!.UserId,pgPhone,Check);
     Console.WriteLine("PASS PostgreSQL wallet security and atomic approval checks");
 }

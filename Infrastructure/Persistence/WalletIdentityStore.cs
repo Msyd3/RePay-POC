@@ -89,7 +89,7 @@ public sealed partial class ConversationStore
         return await cmd.ExecuteScalarAsync(ct) as string;
     }
 
-    public async Task<bool> VerifyWalletChallengeAsync(string id,string browserToken,string code,string newToken,DateTimeOffset now,CancellationToken ct)
+    public async Task<bool> VerifyWalletChallengeAsync(string id,string browserToken,string code,string newToken,DateTimeOffset now,CancellationToken ct,bool splitFrontend=false)
     {
         await using var db=CreateConnection(); await db.OpenAsync(ct);await using var tx=await db.BeginTransactionAsync(ct);
         await using var cmd=db.CreateCommand();cmd.Transaction=tx;
@@ -111,7 +111,7 @@ public sealed partial class ConversationStore
         if(await cmd.ExecuteScalarAsync(ct) is not string userId){await tx.CommitAsync(ct);return false;}
         cmd.Parameters.Clear();cmd.CommandText=$"DELETE FROM {SchemaPrefix}repay_wallet_sessions WHERE expires_at<=@now OR token_hash=@old";Add(cmd,"now",WalletTime(now));Add(cmd,"old",WalletHash(browserToken));await cmd.ExecuteNonQueryAsync(ct);
         cmd.Parameters.Clear();cmd.CommandText=$"INSERT INTO {SchemaPrefix}repay_wallet_sessions(token_hash,user_id,expires_at) VALUES(@token,@user,@expires)";
-        Add(cmd,"token",WalletHash(newToken));Add(cmd,"user",userId);Add(cmd,"expires",WalletTime(now.Add(WalletSecurity.SessionLifetime)));await cmd.ExecuteNonQueryAsync(ct);
+        Add(cmd,"token",WalletHash(newToken));Add(cmd,"user",userId);Add(cmd,"expires",WalletTime(now.Add(splitFrontend?WalletSecurity.SplitSessionLifetime:WalletSecurity.SessionLifetime)));await cmd.ExecuteNonQueryAsync(ct);
         cmd.Parameters.Clear();cmd.CommandText=$"DELETE FROM {SchemaPrefix}repay_wallet_session_activity WHERE token_hash NOT IN (SELECT token_hash FROM {SchemaPrefix}repay_wallet_sessions)";
         await cmd.ExecuteNonQueryAsync(ct);
         cmd.Parameters.Clear();cmd.CommandText=$"INSERT INTO {SchemaPrefix}repay_wallet_session_activity(token_hash,last_seen) VALUES(@token,@now)";

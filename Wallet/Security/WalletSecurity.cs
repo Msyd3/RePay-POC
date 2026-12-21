@@ -8,6 +8,8 @@ public static class WalletSecurity
     public static readonly TimeSpan ChallengeLifetime = TimeSpan.FromMinutes(5);
     public static readonly TimeSpan SessionLifetime = TimeSpan.FromHours(8);
     public static readonly TimeSpan SessionIdleTimeout = TimeSpan.FromMinutes(30);
+    // The split frontend has no persistent browser credentials.
+    public static readonly TimeSpan SplitSessionLifetime = TimeSpan.FromMinutes(15);
     public const int OtpSendsPerHour = 5;
     public const int OtpSendsPerDay = 15;
     public const string Cookie = "__Host-repay-wallet";
@@ -17,6 +19,32 @@ public static class WalletSecurity
         && url.Scheme == Uri.UriSchemeHttps
         && string.Equals(context.Request.Host.Host, url.IdnHost, StringComparison.OrdinalIgnoreCase)
         && (context.Request.Host.Port is null || context.Request.Host.Port == url.Port);
+
+    public static bool IsSplitFrontend(HttpContext context, RePayOptions options) =>
+        options.WalletSplitFrontendEnabled
+        && Uri.TryCreate(options.WalletSplitApiBaseUrl, UriKind.Absolute, out var api)
+        && api.Scheme == Uri.UriSchemeHttps
+        && string.Equals(context.Request.Host.Host, api.IdnHost, StringComparison.OrdinalIgnoreCase)
+        && (context.Request.Host.Port is null || context.Request.Host.Port == api.Port)
+        && string.Equals(context.Request.Headers.Origin.ToString(), options.WalletBaseUrl.TrimEnd('/'), StringComparison.Ordinal);
+
+    public static string? ReadWalletToken(HttpContext context, RePayOptions options)
+    {
+        // The GitHub Pages mode accepts only an explicit authorization header.
+        // Never fall back to ambient cookies across origins or accept query tokens.
+        string? token;
+        if (IsSplitFrontend(context, options))
+        {
+            var values = context.Request.Headers.Authorization;
+            if (values.Count != 1) return null;
+            var header = values.ToString();
+            token = header.StartsWith("Bearer ", StringComparison.Ordinal) ? header[7..] : null;
+        }
+        else if (IsWalletHost(context, options))
+            token = context.Request.Cookies.TryGetValue(Cookie, out var value) ? value : null;
+        else return null;
+        return ConversationStore.ValidWalletToken(token) ? token : null;
+    }
 
     public static bool IsLegacyPreviewAllowed(RePayOptions options) =>
         options.LegacyTransferPreviewEnabled && !options.WalletAuthEnabled;
