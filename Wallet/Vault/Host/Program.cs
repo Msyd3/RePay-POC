@@ -1,6 +1,8 @@
 using System.Security.Cryptography;
 using Npgsql;
 using RePay.Vault;
+using RePay.Vault.Bridge;
+using Microsoft.AspNetCore.RateLimiting;
 
 if (Environment.GetEnvironmentVariable("REPAY_VAULT_MODE") != "synthetic-only")
 {
@@ -65,7 +67,20 @@ using (keys)
             return 1;
         }
 
+        var bridgeKey = VaultBridgeProtocol.ParseKey(Environment.GetEnvironmentVariable("REPAY_VAULT_BRIDGE_KEY_V1"));
+        using var verifier = bridgeKey is null ? null : new VaultBridgeVerifier(bridgeKey);
+        if (bridgeKey is not null) CryptographicOperations.ZeroMemory(bridgeKey);
         var builder = WebApplication.CreateBuilder(args);
+        builder.Services.AddRateLimiter(options =>
+        {
+            options.RejectionStatusCode = 429;
+            options.AddFixedWindowLimiter("vault-bridge", limiter =>
+            {
+                limiter.PermitLimit = 120;
+                limiter.Window = TimeSpan.FromMinutes(1);
+                limiter.QueueLimit = 0;
+            });
+        });
         builder.Logging.ClearProviders();
         builder.Logging.AddSimpleConsole();
         builder.Logging.AddFilter("Microsoft.AspNetCore", LogLevel.Warning);
@@ -87,7 +102,11 @@ using (keys)
             ctx.Response.Headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'";
             await next();
         });
-        // Health only. No enrollment, list, mutation, plaintext, or payment routes.
+        app.UseRouting();
+        app.UseRateLimiter();
+        // Authenticated server-to-server test fixtures only. The bridge does not
+        // exist without an independent key; no real-card or payment API exists.
+        if (verifier is not null) app.MapSandboxCardBridge(new VaultStore(dataSource, keys), verifier);
         app.MapGet("/", (ReadinessProbe probe) => probe.Ready
             ? Results.Ok(new { status = "ok" }) : Results.StatusCode(503));
         app.MapGet("/health", (ReadinessProbe probe) => probe.Ready

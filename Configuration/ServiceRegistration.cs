@@ -11,6 +11,12 @@ public static class ServiceRegistration
             .ValidateOnStart();
         services.AddSingleton<IValidateOptions<RePayOptions>, RePayOptionsValidator>();
         services.AddHttpClient<MetaWhatsAppClient>();
+        services.AddHttpClient<VaultSandboxClient>(client =>
+        {
+            client.Timeout=TimeSpan.FromSeconds(8);
+            client.MaxResponseContentBufferSize=8192;
+        }).RemoveAllLoggers().ConfigurePrimaryHttpMessageHandler(() =>
+            new HttpClientHandler { AllowAutoRedirect=false, UseCookies=false });
         services.AddHttpClient<MetaMediaClient>(client=>client.Timeout=TimeSpan.FromSeconds(30))
             .RemoveAllLoggers()
             .ConfigurePrimaryHttpMessageHandler(()=>new HttpClientHandler { AllowAutoRedirect=false });
@@ -39,3 +45,4 @@ public static class ServiceRegistration
         return services;
     }
 }
+

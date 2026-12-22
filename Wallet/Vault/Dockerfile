@@ -5,6 +5,7 @@ COPY Host/RePay.Vault.Host.csproj Host/
 RUN dotnet restore Host/RePay.Vault.Host.csproj
 COPY Core ./Core
 COPY Host ./Host
+COPY Bridge ./Bridge
 RUN dotnet publish Host/RePay.Vault.Host.csproj -c Release -o /app/publish --no-restore
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS runtime

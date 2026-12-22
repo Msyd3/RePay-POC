@@ -127,4 +127,5 @@ await using (var checkDeleted = dataSource.CreateCommand("SELECT count(*) FROM r
     checkDeleted.Parameters.AddWithValue("owner", owner);
     Check((long)(await checkDeleted.ExecuteScalarAsync())! == 0, "Deleted live database records absent");
 }
+await VaultBridgeHttpChecks.RunAsync(reopened, Check);
 Console.WriteLine($"RePay vault sandbox: {count} checks passed. No real-card or payment capability.");

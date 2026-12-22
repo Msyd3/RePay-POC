@@ -10,6 +10,9 @@ public sealed class RePayOptions
     public string ServiceReviewBaseUrl { get; init; } = "https://repay-whatsapp-gateway-xtnyng.tarout.app";
     public bool WalletAuthEnabled { get; init; }
     public bool WalletTestCardsEnabled { get; init; }
+    // Opt-in synthetic-only storage bridge. Independent key, environment only.
+    public bool WalletVaultSandboxEnabled { get; init; }
+    public string WalletVaultSandboxBridgeKey { get; init; } = "";
     // Wallet verification is independent of the WhatsApp conversation transport.
     public string WalletOtpProvider { get; init; } = "disabled";
     public string WalletOtpTemplateName { get; init; } = "";
@@ -66,3 +69,4 @@ public sealed class RePayOptions
     public string AiDataOwner { get; init; } = "Tarout";
     public string CustomerDataOwner { get; init; } = "Tarout";
 }
+

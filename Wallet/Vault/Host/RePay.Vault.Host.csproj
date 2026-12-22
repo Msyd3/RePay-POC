@@ -6,5 +6,6 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../Core/RePay.Vault.Core.csproj" />
+    <Compile Include="../Bridge/VaultBridgeProtocol.cs" Link="VaultBridgeProtocol.cs" />
   </ItemGroup>
 </Project>

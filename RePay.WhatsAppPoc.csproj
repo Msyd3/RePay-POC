@@ -8,6 +8,7 @@
     <Compile Remove="tests/**/*.cs" />
     <Compile Remove="tools/**/*.cs" />
     <Compile Remove="Wallet/Vault/**/*.cs" />
+    <Compile Include="Wallet/Vault/Bridge/VaultBridgeProtocol.cs" />
     <Content Remove="tools/**" />
     <None Remove="tools/**" />
     <Content Remove="tests/**" />

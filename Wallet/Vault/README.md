@@ -1,11 +1,11 @@
 # RePay-operated vault — phase 1 (isolated sandbox)
 
-The vault is owned and operated by RePay, not a third-party card vault. This
-branch introduces a separate .NET 10 core project and PostgreSQL persistence
+The vault is owned and operated by RePay, not a third-party card vault. Phase 1
+introduced a separate .NET 10 core project and PostgreSQL persistence
 for **synthetic fixtures only**. No real PAN, expiry, CVV, PIN, bank OTP or
 customer-entered payment credential is accepted. There is no payment executor,
-card-data HTTP route, public capture form, integration with the wallet gateway, or access
-from chat, agents, MCP or OS. The existing live wallet stays unchanged.
+real-card HTTP route, public capture form, or access
+from chat, agents, MCP or OS. Phase 2 below adds an optional synthetic-only wallet bridge; the live setting remains off by default.
 
 ## Implemented
 - Dedicated schema intended for a separate database and service identity;
@@ -25,7 +25,7 @@ from chat, agents, MCP or OS. The existing live wallet stays unchanged.
 
 The authenticated canonical UUID must come from a trusted RePay identity
 service, never directly from an untrusted request. The core library itself has no
-network listener or user authentication; the sandbox host exposes health only. A future private API must enforce that
+network listener or user authentication; the sandbox host exposes health and an opt-in signed fixture bridge. A production private API must enforce that
 boundary, step-up authentication on sensitive mutations, rate limits and
 service-to-service authentication before connecting it to the wallet.
 
@@ -82,7 +82,34 @@ requires encrypted PostgreSQL transport; set `REPAY_VAULT_DB_CA_PATH` to a trust
 database CA file to enforce full certificate and hostname verification. The
 sandbox initializes its isolated schema and exposes only generic read-only
 readiness at / and /health. Database readiness is sampled in the background.
-No card or payment route exists, even when the sandbox mode is set.
+No real-card or payment route exists. The optional signed synthetic bridge is described below.
 Do not interpret this sandbox container or a public health endpoint as a
 production-ready private service. Production network policy, roles, key
 management, certificate verification and compliance remain release gates.
+
+## Phase 2: optional wallet bridge (sandbox only)
+
+The host now supports an optional signed server-to-server test-fixture bridge.
+It stays absent unless `REPAY_VAULT_BRIDGE_KEY_V1` is a valid, independently
+generated 32-byte base64 key. The wallet gateway must be configured with the
+same value as `RePay__WalletVaultSandboxBridgeKey` and explicitly opt in via
+`RePay__WalletVaultSandboxEnabled=true` (plus the existing wallet auth and test
+card flags). No bridge key is sent to the browser or included in source control.
+
+The gateway validates its wallet session, registration, origin and CSRF for
+mutations, obtains the immutable account UUID server-side, and signs strictly
+bounded requests to the pinned RePay sandbox HTTPS endpoint. The vault checks
+HMAC-SHA256, timestamp, nonce/replay, action schema and ownership. The list
+contains only test-card ID, brand, last four, primary and agent preference.
+No card data entry, payment execution, agent credentials, or external-agent API
+is enabled. The replay cache is single-instance, in-memory and not suitable
+for production. Production requires a private network, durable replay
+protection, independent service identity, least-privilege database role,
+reauthentication, managed keys, and compliance reviews described above.
+
+If the bridge is enabled but unavailable, card routes fail closed (no fallback
+writes to the chat database). With the flag disabled, the existing test-card
+store remains unchanged. Existing legacy test fixtures are not migrated or
+deleted; switching stores may temporarily hide them. Keep the flag disabled
+until tested with the approved sandbox, and confirm the cutover separately
+before restarting the shared gateway.

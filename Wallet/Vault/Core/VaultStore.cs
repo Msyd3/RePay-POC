@@ -236,7 +236,7 @@ public sealed class VaultStore(NpgsqlDataSource dataSource, VaultKeyRing keys)
     {
         VaultFixture.Visa => ("Visa", "4242"),
         VaultFixture.Mastercard => ("Mastercard", "4444"),
-        VaultFixture.Mada => ("mada", "0000"),
+        VaultFixture.Mada => ("mada", "0002"),
         _ => throw new ArgumentOutOfRangeException(nameof(fixture))
     };
 
