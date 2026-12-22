@@ -1,0 +1,7 @@
+.tarout/
+**/bin/
+**/obj/
+.env
+.env.*
+*.pem
+*.key

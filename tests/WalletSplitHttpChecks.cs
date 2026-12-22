@@ -10,6 +10,8 @@ using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using RePay.WhatsAppPoc.Services;
+using RePay.Vault.Bridge;
+using System.Security.Cryptography;
 
 // Real HTTP routing/CORS and real PostgreSQL identity store. Meta is mocked.
 internal static class WalletSplitHttpChecks
@@ -19,12 +21,16 @@ internal static class WalletSplitHttpChecks
         const string origin="https://wallet.repay.sa", host="repay-whatsapp-gateway-xtnyng.tarout.app";
         var options=new RePayOptions { WalletAuthEnabled=true,WalletSplitFrontendEnabled=true,WalletTestCardsEnabled=true,WalletOtpProvider="meta",WalletOtpTemplateName="repay_test_otp",DatabaseConnectionString=pg,MetaAccessToken="test-only",MetaPhoneNumberId="test" };
         var transport=new RecordingHandler();
-        var wrapped=Options.Create(options);
+        var wrapped=new SwitchableOptions(options);
+        var bridgeKey=RandomNumberGenerator.GetBytes(32);
+        using var bridgeVerifier=new VaultBridgeVerifier(bridgeKey);
+        var bridgeTransport=new SandboxRecordingHandler(bridgeVerifier);
         var builder=WebApplication.CreateBuilder();
         builder.WebHost.UseUrls("http://127.0.0.1:0");
         builder.Services.AddSingleton(db);
         builder.Services.AddSingleton<IOptions<RePayOptions>>(wrapped);
         builder.Services.AddSingleton(new MetaWhatsAppClient(new HttpClient(transport),wrapped));
+        builder.Services.AddSingleton(new VaultSandboxClient(new HttpClient(bridgeTransport),wrapped));
         builder.Services.AddCors(o=>o.AddPolicy("wallet-summary",p=>p.WithOrigins(options.WalletOrigins).WithMethods("GET","POST","PATCH").WithHeaders("Accept","Authorization","Content-Type","X-CSRF-Token")));
         builder.Services.AddRateLimiter(o=>{
             o.AddPolicy("wallet-auth",ctx=>WalletSecurity.IpLimit(ctx,120));
@@ -134,10 +140,57 @@ internal static class WalletSplitHttpChecks
             check(otherCard.StatusCode==HttpStatusCode.NotFound,"Other account cannot remove owner's card");
         using(var remove=await Send(HttpMethod.Post,"/api/wallet/test-cards/remove",authenticated,renewed,new{id=cardId}))
             check(remove.StatusCode==HttpStatusCode.NoContent,"Owner can delete saved test card");
-        using(var logout=await Send(HttpMethod.Post,"/api/auth/logout",authenticated,renewed))
+        // Switch only the test app's options. Production remains opt-in.
+        wrapped.Value=new RePayOptions { WalletAuthEnabled=true,WalletSplitFrontendEnabled=true,WalletTestCardsEnabled=true,WalletVaultSandboxEnabled=true,WalletVaultSandboxBridgeKey=Convert.ToBase64String(bridgeKey),WalletOtpProvider="meta",WalletOtpTemplateName="repay_test_otp",DatabaseConnectionString=pg,MetaAccessToken="test-only",MetaPhoneNumberId="test" };
+        CryptographicOperations.ZeroMemory(bridgeKey);
+        int before=bridgeTransport.Requests.Count;
+        using(var anonymousVault=await Send(HttpMethod.Get,"/api/wallet/test-cards",token))
+            check(anonymousVault.StatusCode==HttpStatusCode.Unauthorized&&bridgeTransport.Requests.Count==before,"Anonymous session cannot reach vault");
+        using(var csrfVault=await Send(HttpMethod.Post,"/api/wallet/test-cards/agent",authenticated,data:new{id=cardId,enabled=true}))
+            check(csrfVault.StatusCode==HttpStatusCode.Forbidden&&bridgeTransport.Requests.Count==before,"Vault mutation requires CSRF");
+        using(var rawVault=await Send(HttpMethod.Post,"/api/wallet/test-cards",authenticated,renewed,new{fixture="visa",pan="forbidden"}))
+            check(rawVault.StatusCode==HttpStatusCode.BadRequest&&bridgeTransport.Requests.Count==before,"Raw card fields cannot reach vault");
+        using(var addVault=await Send(HttpMethod.Post,"/api/wallet/test-cards",authenticated,renewed,new{fixture="visa"}))
+            check(addVault.StatusCode==HttpStatusCode.NoContent,"Authenticated gateway forwards signed synthetic add");
+        check((await db.ReadWalletTestCardsAsync((await db.FindByMobileAsync(phone,default))!.UserId,default)).Count==0,"Vault mode does not write the legacy card store");
+        using(var listVault=await Send(HttpMethod.Get,"/api/wallet/test-cards",authenticated))
+        {
+            var result=await listVault.Content.ReadFromJsonAsync<JsonElement>();
+            check(listVault.IsSuccessStatusCode&&result.GetProperty("backend").GetString()=="vault"&&result.GetProperty("cards").GetArrayLength()==1,"Authenticated wallet returns only vault metadata");
+        }
+        using(var preference=await Send(HttpMethod.Post,"/api/wallet/test-cards/agent",authenticated,renewed,new{id=cardId,enabled=true}))
+            check(preference.StatusCode==HttpStatusCode.NoContent,"Gateway forwards agent preference only");
+        var canonical=Guid.Parse((await db.FindByMobileAsync(phone,default))!.UserId);
+        check(bridgeTransport.Requests.All(r=>r.Owner==canonical),"Gateway derives immutable owner from session; no phone sent");
+        using(var removeVault=await Send(HttpMethod.Post,"/api/wallet/test-cards/remove",authenticated,renewed,new{id=cardId}))
+            check(removeVault.StatusCode==HttpStatusCode.NoContent,"Gateway forwards signed synthetic deletion");
+                using(var logout=await Send(HttpMethod.Post,"/api/auth/logout",authenticated,renewed))
             check(logout.StatusCode==HttpStatusCode.NoContent,"Split logout revokes server session");
         using(var revoked=await Send(HttpMethod.Get,"/api/profile",authenticated))
             check(revoked.StatusCode==HttpStatusCode.Unauthorized,"Revoked split session rejected");
         await app.StopAsync();
     }
+
+    private sealed class SwitchableOptions(RePayOptions options) : IOptions<RePayOptions>
+    {
+        public RePayOptions Value {get;set;}=options;
+    }
+    private sealed class SandboxRecordingHandler(VaultBridgeVerifier verifier) : HttpMessageHandler
+    {
+        public List<VaultBridgeRequest> Requests {get;}=[];
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken ct)
+        {
+            var body=await request.Content!.ReadAsByteArrayAsync(ct);
+            string Header(string name)=>request.Headers.GetValues(name).Single();
+            if(request.RequestUri?.AbsoluteUri!="https://repay-vault-sandbox-xafzm7.tarout.app"+VaultBridgeProtocol.Path||
+               request.Method!=HttpMethod.Post||!verifier.Accept(Header(VaultBridgeProtocol.TimestampHeader),Header(VaultBridgeProtocol.NonceHeader),Header(VaultBridgeProtocol.SignatureHeader),body,DateTimeOffset.UtcNow))
+                return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+            var value=JsonSerializer.Deserialize<VaultBridgeRequest>(body,VaultBridgeProtocol.Json)!;
+            if(!value.Valid())return new HttpResponseMessage(HttpStatusCode.BadRequest);
+            Requests.Add(value);
+            if(value.Operation=="list")return new HttpResponseMessage(HttpStatusCode.OK){Content=JsonContent.Create(new VaultBridgeList([new VaultBridgeCard(new string('a',32),"Visa","4242",true,false,true)]),options:VaultBridgeProtocol.Json)};
+            return new HttpResponseMessage(HttpStatusCode.NoContent);
+        }
+    }
 }
+

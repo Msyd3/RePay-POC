@@ -15,3 +15,9 @@ work/
 *.key
 credentials*.json
 service-account*.json
+
+# Vault is a separate project; never package it in the chat gateway.
+Wallet/Vault/Core/
+Wallet/Vault/Checks/
+Wallet/Vault/Host/
+**/.tarout/

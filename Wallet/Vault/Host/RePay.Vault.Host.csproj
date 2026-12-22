@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Core/RePay.Vault.Core.csproj" />
+    <Compile Include="../Bridge/VaultBridgeProtocol.cs" Link="VaultBridgeProtocol.cs" />
+  </ItemGroup>
+</Project>

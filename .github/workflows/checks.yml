@@ -33,3 +33,30 @@ jobs:
       - run: dotnet build tools/ConversationMigration/ConversationMigration.csproj
       - run: node tests/dashboard-checks.cjs
       - run: docker build -t repay-check .
+
+  vault-checks:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: repay_vault_ci
+          POSTGRES_PASSWORD: repay_vault_ci_only
+          POSTGRES_DB: repay_vault_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U repay_vault_ci -d repay_vault_ci"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      REPAY_VAULT_TEST_POSTGRES: "Host=127.0.0.1;Port=5432;Database=repay_vault_ci;Username=repay_vault_ci;Password=repay_vault_ci_only;SSL Mode=Disable"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - run: dotnet run --project Wallet/Vault/Checks/RePay.Vault.Checks.csproj
+      - run: dotnet build Wallet/Vault/Host/RePay.Vault.Host.csproj
+      - run: docker build -t repay-vault-sandbox Wallet/Vault
