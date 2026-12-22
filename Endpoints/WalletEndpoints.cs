@@ -23,24 +23,34 @@ public static class WalletEndpoints
     }
     private static object PublicProfile(WalletProfile profile)=>new{profile.PublicId,profile.FullName,profile.Email,profile.Phone,profile.Avatar,profile.RegistrationRequired};
     private static bool ValidCode(string? code)=>code is not null&&Regex.IsMatch(code,@"^[0-9]{6}$");
-    private static async Task<IResult> Challenge(string phone,string token,ConversationStore db,MetaWhatsAppClient channel,RePayOptions options,CancellationToken ct)
+    private static bool IsMetaOtp(RePayOptions options)=>string.Equals(options.WalletOtpProvider,"meta",StringComparison.OrdinalIgnoreCase);
+    private static bool IsBevatelOtp(RePayOptions options)=>string.Equals(options.WalletOtpProvider,"bevatel",StringComparison.OrdinalIgnoreCase);
+    private static bool OtpAvailable(RePayOptions options)=>IsMetaOtp(options)||(IsBevatelOtp(options)&&BevatelOtpClient.IsConfigured(options));
+    private static async Task<IResult> Challenge(string phone,string token,ConversationStore db,MetaWhatsAppClient channel,BevatelOtpClient sms,RePayOptions options,CancellationToken ct)
     {
-        // No verification message is sent until an explicit delivery provider is selected.
-        if(!string.Equals(options.WalletOtpProvider,"meta",StringComparison.OrdinalIgnoreCase))return Results.StatusCode(503);
-        // Unknown account and provider refusal both get the same public response.
-        // New web-only numbers require the approved authentication template.
+        if(!OtpAvailable(options))return Results.StatusCode(503);
         var id=ConversationStore.NewWalletToken();
-        var template=!string.IsNullOrWhiteSpace(options.WalletOtpTemplateName);
-        if(template||await db.HasWalletIdentityAsync(phone,ct))
+        var useSms=IsBevatelOtp(options);
+        var template=IsMetaOtp(options)&&!string.IsNullOrWhiteSpace(options.WalletOtpTemplateName);
+        // Bevatel can deliver both account registration and login codes. Meta's
+        // historical template/existing account policy remains separate.
+        if(useSms||template||await db.HasWalletIdentityAsync(phone,ct))
         {
             var code=RandomNumberGenerator.GetInt32(0,1000000).ToString("D6");
-            if(await db.CreateWalletChallengeAsync(id,phone,token,code,DateTimeOffset.UtcNow,ct))
+            if(await db.CreateWalletChallengeAsync(id,phone,token,code,DateTimeOffset.UtcNow,ct,limitPaidSms:useSms))
             {
-                try{if(template)await channel.SendWalletOtpTemplateAsync(phone,code,ct);else await channel.SendTextAsync(phone,$"رمز دخول محفظة ري باي: {code}. صالح لمدة ٥ دقائق. لا تشاركه مع أي أحد.",ct);}
-                catch(HttpRequestException){ /* Same generic response; no credentials in logs. */ }
+                try
+                {
+                    if(useSms)await sms.SendAsync(phone,code,await db.FindByMobileAsync(phone,ct) is not null,ct);
+                    else if(template)await channel.SendWalletOtpTemplateAsync(phone,code,ct);
+                    else await channel.SendTextAsync(phone,$"رمز دخول محفظة ري باي: {code}. صالح لمدة ٥ دقائق. لا تشاركه مع أي أحد.",ct);
+                }
+                catch(HttpRequestException){ /* Generic response; no OTP/phone or provider body logged. */ }
+                catch(OperationCanceledException) when(!ct.IsCancellationRequested){ /* Delivery timing is not account status. */ }
             }
             else id=await db.CurrentWalletChallengeAsync(phone,token,DateTimeOffset.UtcNow,ct)??id;
         }
+        // Do not disclose account existence, quota refusal, or provider delivery status.
         return Results.Ok(new{status="sent",challengeId=id});
     }
 
@@ -60,22 +70,22 @@ public static class WalletEndpoints
             }
             return Results.Ok(new{csrfToken=ConversationStore.WalletMac(token,"wallet-csrf")});
         }).RequireRateLimiting("wallet-auth");
-        routes.MapPost("/auth/otp/request",async (WalletPhone request,HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db,MetaWhatsAppClient channel,CancellationToken ct)=>{
+        routes.MapPost("/auth/otp/request",async (WalletPhone request,HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db,MetaWhatsAppClient channel,BevatelOtpClient sms,CancellationToken ct)=>{
             ctx.Response.Headers.CacheControl="no-store";var token=Token(ctx,options.Value);var p=Normalize(request.Phone);
             if(!Enabled(ctx,options.Value,db))return Results.StatusCode(503);
             if(!Csrf(ctx,options.Value,token))return Results.StatusCode(403);
             if(p is null)return Results.BadRequest();
-            return await Challenge(p,token!,db,channel,options.Value,ct);
+            return await Challenge(p,token!,db,channel,sms,options.Value,ct);
         }).RequireRateLimiting("wallet-otp-send");
-        routes.MapPost("/auth/otp/resend",async (WalletChallenge request,HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db,MetaWhatsAppClient channel,CancellationToken ct)=>{
+        routes.MapPost("/auth/otp/resend",async (WalletChallenge request,HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db,MetaWhatsAppClient channel,BevatelOtpClient sms,CancellationToken ct)=>{
             ctx.Response.Headers.CacheControl="no-store";var token=Token(ctx,options.Value);
             if(!Enabled(ctx,options.Value,db))return Results.StatusCode(503);
             if(!Csrf(ctx,options.Value,token))return Results.StatusCode(403);
             if(!ConversationStore.ValidWalletToken(request.ChallengeId))return Results.BadRequest();
-            if(!string.Equals(options.Value.WalletOtpProvider,"meta",StringComparison.OrdinalIgnoreCase))return Results.StatusCode(503);
+            if(!OtpAvailable(options.Value))return Results.StatusCode(503);
             var phone=await db.WalletChallengePhoneAsync(request.ChallengeId!,token!,DateTimeOffset.UtcNow,ct);
             if(phone is null)return Results.Ok(new{status="sent",challengeId=ConversationStore.NewWalletToken()});
-            return await Challenge(phone,token!,db,channel,options.Value,ct);
+            return await Challenge(phone,token!,db,channel,sms,options.Value,ct);
         }).RequireRateLimiting("wallet-otp-send");
         routes.MapPost("/auth/otp/verify",async (WalletVerification request,HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db,CancellationToken ct)=>{
             ctx.Response.Headers.CacheControl="no-store";var token=Token(ctx,options.Value);

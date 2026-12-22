@@ -38,7 +38,7 @@ public sealed partial class ConversationStore
     public static bool WalletEqual(string? a,string? b)=>a is not null && b is not null && a.Length==b.Length && CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(a),Encoding.UTF8.GetBytes(b));
     private static string WalletTime(DateTimeOffset timestamp)=>timestamp.ToUniversalTime().ToString("O");
 
-    public async Task<bool> CreateWalletChallengeAsync(string id,string phone,string browserToken,string code,DateTimeOffset now,CancellationToken ct)
+    public async Task<bool> CreateWalletChallengeAsync(string id,string phone,string browserToken,string code,DateTimeOffset now,CancellationToken ct,bool limitPaidSms=false)
     {
         await using var db=CreateConnection(); await db.OpenAsync(ct);
         await using var tx=await db.BeginTransactionAsync(ct);
@@ -59,7 +59,15 @@ public sealed partial class ConversationStore
         var utc=now.ToUniversalTime();
         var hour=new DateTimeOffset(utc.Year,utc.Month,utc.Day,utc.Hour,0,0,TimeSpan.Zero);
         var day=new DateTimeOffset(utc.Year,utc.Month,utc.Day,0,0,0,TimeSpan.Zero);
-        foreach(var entry in new[]{(Name:"hour",Start:hour,Limit:WalletSecurity.OtpSendsPerHour),(Name:"day",Start:day,Limit:WalletSecurity.OtpSendsPerDay)})
+        var budgets=new List<(string Phone,string Name,DateTimeOffset Start,int Limit)>
+        { (phone,"hour",hour,WalletSecurity.OtpSendsPerHour),(phone,"day",day,WalletSecurity.OtpSendsPerDay) };
+        if(limitPaidSms)
+        {
+            // Sentinel cannot collide with a validated Saudi phone. Atomic across instances.
+            budgets.Add(("@bevatel-global","hour",hour,WalletSecurity.SmsSendsPerHour));
+            budgets.Add(("@bevatel-global","day",day,WalletSecurity.SmsSendsPerDay));
+        }
+        foreach(var entry in budgets)
         {
             cmd.Parameters.Clear();
             cmd.CommandText=$"""
@@ -68,7 +76,7 @@ public sealed partial class ConversationStore
                 ON CONFLICT(phone,bucket,window_start) DO UPDATE SET used=repay_wallet_otp_budget.used+1
                 WHERE repay_wallet_otp_budget.used<@limit
                 """;
-            Add(cmd,"phone",phone);Add(cmd,"bucket",entry.Name);Add(cmd,"start",WalletTime(entry.Start));Add(cmd,"limit",entry.Limit);
+            Add(cmd,"phone",entry.Phone);Add(cmd,"bucket",entry.Name);Add(cmd,"start",WalletTime(entry.Start));Add(cmd,"limit",entry.Limit);
             if(await cmd.ExecuteNonQueryAsync(ct)!=1){await tx.RollbackAsync(ct);return false;}
         }
         cmd.Parameters.Clear();cmd.CommandText=$"DELETE FROM {SchemaPrefix}repay_wallet_otp_budget WHERE window_start<@cutoff";

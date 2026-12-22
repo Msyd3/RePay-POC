@@ -15,6 +15,8 @@ public sealed class RePayOptions
     public string WalletVaultSandboxBridgeKey { get; init; } = "";
     // Wallet verification is independent of the WhatsApp conversation transport.
     public string WalletOtpProvider { get; init; } = "disabled";
+    public string WalletBevatelApiKey { get; init; } = "";
+    public string WalletBevatelSenderId { get; init; } = "";
     public string WalletOtpTemplateName { get; init; } = "";
     public string WalletOtpTemplateLanguage { get; init; } = "ar";
     // Opt-in read/profile pilot for GitHub Pages. No cross-site cookies or payment execution.

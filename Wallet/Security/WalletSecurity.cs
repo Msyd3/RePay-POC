@@ -12,6 +12,9 @@ public static class WalletSecurity
     public static readonly TimeSpan SplitSessionLifetime = TimeSpan.FromMinutes(15);
     public const int OtpSendsPerHour = 5;
     public const int OtpSendsPerDay = 15;
+    // Paid SMS pilot caps across all phones and replicas, in addition to per-phone/IP limits.
+    public const int SmsSendsPerHour = 100;
+    public const int SmsSendsPerDay = 500;
     public const string Cookie = "__Host-repay-wallet";
 
     public static bool IsWalletHost(HttpContext context, RePayOptions options) =>
