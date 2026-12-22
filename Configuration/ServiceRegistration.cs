@@ -11,6 +11,9 @@ public static class ServiceRegistration
             .ValidateOnStart();
         services.AddSingleton<IValidateOptions<RePayOptions>, RePayOptionsValidator>();
         services.AddHttpClient<MetaWhatsAppClient>();
+        services.AddHttpClient<BevatelOtpClient>(client => client.Timeout=TimeSpan.FromSeconds(10))
+            .RemoveAllLoggers().ConfigurePrimaryHttpMessageHandler(() =>
+                new HttpClientHandler { AllowAutoRedirect=false, UseCookies=false });
         services.AddHttpClient<VaultSandboxClient>(client =>
         {
             client.Timeout=TimeSpan.FromSeconds(8);

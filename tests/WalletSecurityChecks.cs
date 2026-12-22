@@ -59,6 +59,17 @@ internal static class WalletSecurityChecks
         http.Request.Headers.Cookie=WalletSecurity.Cookie+"="+browser;
         check(WalletSecurity.ReadWalletToken(http,split) is null,"Split frontend never accepts ambient cookies");
         check(!WalletSecurity.IsLegacyPreviewAllowed(new RePayOptions{WalletAuthEnabled=true}),"Legacy masked route disabled at authenticated cutover");
-        check(new RePayOptionsValidator().Validate(null,new RePayOptions{WalletAuthEnabled=true}).Failed,"Auth cannot start without durable database and verification delivery");
+        check(new RePayOptionsValidator().Validate(null,new RePayOptions{WalletAuthEnabled=true}).Failed,"Auth cannot start without durable database");
+        var validator=new RePayOptionsValidator();
+        check(validator.Validate(null,new RePayOptions {WalletAuthEnabled=true,WalletOtpProvider="bevatel",DatabaseConnectionString="test-db"}).Failed,"Bevatel enable requires key and sender");
+        check(validator.Validate(null,new RePayOptions {WalletAuthEnabled=true,WalletOtpProvider="bevatel",DatabaseConnectionString="test-db",WalletBevatelApiKey="test-only-credential",WalletBevatelSenderId="RePayTest"}).Succeeded,"Bevatel authentication does not depend on Meta credentials");
+        // For the isolated test database, exhaust the durable shared quota with
+        // different phones. No actual SMS transport is used in this check.
+        var paidTime=now.AddYears(1);
+        bool allPaidSlots=true;
+        for(int i=0;i<WalletSecurity.SmsSendsPerHour;i++)
+            allPaidSlots &= await db.CreateWalletChallengeAsync(ConversationStore.NewWalletToken(),"9665"+(i+10000000).ToString(),ConversationStore.NewWalletToken(),"123456",paidTime,default,limitPaidSms:true);
+        check(allPaidSlots,"Paid SMS quota accepts all slots before limit");
+        check(!await db.CreateWalletChallengeAsync(ConversationStore.NewWalletToken(),"966599999999",ConversationStore.NewWalletToken(),"123456",paidTime,default,limitPaidSms:true),"Shared paid SMS quota blocks rotation across unrelated phones");
     }
 }

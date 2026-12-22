@@ -9,6 +9,7 @@ using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
+using Microsoft.Extensions.Logging.Abstractions;
 using RePay.WhatsAppPoc.Services;
 using RePay.Vault.Bridge;
 using System.Security.Cryptography;
@@ -22,6 +23,7 @@ internal static class WalletSplitHttpChecks
         var options=new RePayOptions { WalletAuthEnabled=true,WalletSplitFrontendEnabled=true,WalletTestCardsEnabled=true,WalletOtpProvider="meta",WalletOtpTemplateName="repay_test_otp",DatabaseConnectionString=pg,MetaAccessToken="test-only",MetaPhoneNumberId="test" };
         var transport=new RecordingHandler();
         var wrapped=new SwitchableOptions(options);
+        var smsTransport=new SmsRecordingHandler();
         var bridgeKey=RandomNumberGenerator.GetBytes(32);
         using var bridgeVerifier=new VaultBridgeVerifier(bridgeKey);
         var bridgeTransport=new SandboxRecordingHandler(bridgeVerifier);
@@ -30,6 +32,7 @@ internal static class WalletSplitHttpChecks
         builder.Services.AddSingleton(db);
         builder.Services.AddSingleton<IOptions<RePayOptions>>(wrapped);
         builder.Services.AddSingleton(new MetaWhatsAppClient(new HttpClient(transport),wrapped));
+        builder.Services.AddSingleton(new BevatelOtpClient(new HttpClient(smsTransport),wrapped,NullLogger<BevatelOtpClient>.Instance));
         builder.Services.AddSingleton(new VaultSandboxClient(new HttpClient(bridgeTransport),wrapped));
         builder.Services.AddCors(o=>o.AddPolicy("wallet-summary",p=>p.WithOrigins(options.WalletOrigins).WithMethods("GET","POST","PATCH").WithHeaders("Accept","Authorization","Content-Type","X-CSRF-Token")));
         builder.Services.AddRateLimiter(o=>{
@@ -168,9 +171,65 @@ internal static class WalletSplitHttpChecks
             check(logout.StatusCode==HttpStatusCode.NoContent,"Split logout revokes server session");
         using(var revoked=await Send(HttpMethod.Get,"/api/profile",authenticated))
             check(revoked.StatusCode==HttpStatusCode.Unauthorized,"Revoked split session rejected");
+        // Paid SMS provider selection uses the same real request, challenge,
+        // verified session and database registration flow; transport is mocked.
+        wrapped.Value=new RePayOptions { WalletAuthEnabled=true,WalletSplitFrontendEnabled=true,WalletTestCardsEnabled=true,
+            WalletOtpProvider="bevatel",WalletBevatelSenderId="RePayTest",WalletBevatelApiKey="test-only-credential",DatabaseConnectionString=pg };
+        var metaBefore=transport.Bodies.Count;
+        async Task<(string Token,string Csrf)> Bootstrap()
+        {
+            using var boot=await Send(HttpMethod.Get,"/api/session");
+            var b=await boot.Content.ReadFromJsonAsync<JsonElement>();
+            return (b.GetProperty("sessionToken").GetString()!,b.GetProperty("csrfToken").GetString()!);
+        }
+        var returning=await Bootstrap();
+        using var existingSms=await Send(HttpMethod.Post,"/api/auth/otp/request",returning.Token,returning.Csrf,new{phone});
+        var existingId=(await existingSms.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("challengeId").GetString();
+        check(existingSms.IsSuccessStatusCode&&smsTransport.Messages.Count==1&&transport.Bodies.Count==metaBefore,"Bevatel delivery selected; no WhatsApp fallback");
+        var existingBody=smsTransport.Messages[0].GetProperty("body").GetString()!;
+        string smsCode=Regex.Match(existingBody,@"رمز التحقق ([0-9]{6})").Groups[1].Value;
+        check(existingBody==$"رمز التحقق {smsCode}\nلتسجيل دخول لحسابك في ري باي"&&smsCode.Length==6,"Existing account uses exact Arabic sign-in SMS");
+        check(smsTransport.Messages[0].GetProperty("dests")[0].GetString()==phone,"SMS recipient normalized and single destination");
+        using(var cooldown=await Send(HttpMethod.Post,"/api/auth/otp/resend",returning.Token,returning.Csrf,new{challengeId=existingId}))
+            check(cooldown.IsSuccessStatusCode&&smsTransport.Messages.Count==1,"Immediate SMS resend does not consume another credit");
+        using(var verifySms=await Send(HttpMethod.Post,"/api/auth/otp/verify",returning.Token,returning.Csrf,new{challengeId=existingId,code=smsCode}))
+            check(verifySms.IsSuccessStatusCode,"Bevatel code verifies through existing RePay OTP store");
+        var unknown="9665"+Random.Shared.Next(10000000,99999999).ToString();
+        var joining=await Bootstrap();
+        using var newSms=await Send(HttpMethod.Post,"/api/auth/otp/request",joining.Token,joining.Csrf,new{phone=unknown});
+        var unknownId=(await newSms.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("challengeId").GetString();
+        var newBody=smsTransport.Messages[1].GetProperty("body").GetString()!;
+        var joinCode=Regex.Match(newBody,@"رمز التحقق ([0-9]{6})").Groups[1].Value;
+        check(newSms.IsSuccessStatusCode&&newBody==$"رمز التحقق {joinCode}\nلتسجيل حساب جديد في ري باي"&&joinCode.Length==6,"Unregistered phone uses exact Arabic signup SMS");
+        check(await db.FindByMobileAsync(unknown,default) is null,"Unverified SMS registration does not create a registered user");
+        using(var joinVerify=await Send(HttpMethod.Post,"/api/auth/otp/verify",joining.Token,joining.Csrf,new{challengeId=unknownId,code=joinCode}))
+            check(joinVerify.IsSuccessStatusCode,"New account verifies Bevatel code");
+        check(smsTransport.ValidEnvelope&&smsTransport.Messages.All(m=>m.GetProperty("src").GetString()=="RePayTest"&&m.GetProperty("secure").GetBoolean()&&m.GetProperty("msgClass").GetString()=="transactional"&&m.GetProperty("maxParts").GetInt32()==1&&m.GetProperty("validity").GetInt32()==5&&m.GetProperty("dests").GetArrayLength()==1),"Bevatel requests pinned HTTPS, bearer, exact secure transactional one-part envelope");
+        // A provider error remains generic and never triggers another provider.
+        smsTransport.Status=HttpStatusCode.TooManyRequests;
+        var refusal=await Bootstrap();
+        using var deniedSms=await Send(HttpMethod.Post,"/api/auth/otp/request",refusal.Token,refusal.Csrf,new{phone="966500000087"});
+        check(deniedSms.IsSuccessStatusCode&&smsTransport.Messages.Count==3&&transport.Bodies.Count==metaBefore,"SMS refusal is generic; no retry and no Meta message");
+        wrapped.Value=new RePayOptions { WalletAuthEnabled=true,WalletSplitFrontendEnabled=true,WalletOtpProvider="disabled",DatabaseConnectionString=pg };
+        using(var disabledSms=await Send(HttpMethod.Post,"/api/auth/otp/request",refusal.Token,refusal.Csrf,new{phone="966500000088"}))
+            check(disabledSms.StatusCode==HttpStatusCode.ServiceUnavailable&&smsTransport.Messages.Count==3,"Disabled delivery fails closed");
         await app.StopAsync();
     }
 
+    private sealed class SmsRecordingHandler : HttpMessageHandler
+    {
+        public List<JsonElement> Messages {get;}=[];
+        public bool ValidEnvelope {get;private set;}=true;
+        public HttpStatusCode Status {get;set;}=HttpStatusCode.OK;
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken ct)
+        {
+            ValidEnvelope &= request.Method==HttpMethod.Post && request.RequestUri?.AbsoluteUri=="https://sms-api.bevatel.com/msgs/sms"
+                && request.Headers.Authorization?.Scheme=="Bearer" && request.Headers.Authorization.Parameter=="test-only-credential";
+            var content=await request.Content!.ReadFromJsonAsync<JsonElement>(cancellationToken:ct);
+            Messages.Add(content);
+            return new HttpResponseMessage(Status);
+        }
+    }
     private sealed class SwitchableOptions(RePayOptions options) : IOptions<RePayOptions>
     {
         public RePayOptions Value {get;set;}=options;

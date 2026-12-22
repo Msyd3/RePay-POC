@@ -15,9 +15,18 @@ public sealed class RePayOptionsValidator : IValidateOptions<RePayOptions>
         if (Uri.TryCreate(options.WalletBaseUrl, UriKind.Absolute, out var wallet)
             && (wallet.AbsolutePath != "/" || !string.IsNullOrEmpty(wallet.Query) || !string.IsNullOrEmpty(wallet.Fragment) || !string.IsNullOrEmpty(wallet.UserInfo)))
             errors.Add("WalletBaseUrl must be an HTTPS origin without any path or credentials.");
-        if (options.WalletAuthEnabled && (string.IsNullOrWhiteSpace(options.DatabaseConnectionString)
-            || string.IsNullOrWhiteSpace(options.MetaAccessToken) || string.IsNullOrWhiteSpace(options.MetaPhoneNumberId)))
-            errors.Add("Wallet authentication requires durable database and a configured verification channel.");
+        if (options.WalletAuthEnabled && string.IsNullOrWhiteSpace(options.DatabaseConnectionString))
+            errors.Add("Wallet authentication requires durable database.");
+        if (!string.Equals(options.WalletOtpProvider,"disabled",StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(options.WalletOtpProvider,"meta",StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(options.WalletOtpProvider,"bevatel",StringComparison.OrdinalIgnoreCase))
+            errors.Add("WalletOtpProvider must be disabled, meta, or bevatel.");
+        if (string.Equals(options.WalletOtpProvider,"meta",StringComparison.OrdinalIgnoreCase)
+            && (string.IsNullOrWhiteSpace(options.MetaAccessToken) || string.IsNullOrWhiteSpace(options.MetaPhoneNumberId)))
+            errors.Add("Meta verification requires its configured channel.");
+        if (string.Equals(options.WalletOtpProvider,"bevatel",StringComparison.OrdinalIgnoreCase)
+            && !BevatelOtpClient.IsConfigured(options))
+            errors.Add("Bevatel verification requires a configured API key and approved sender ID.");
         if (options.WalletSplitFrontendEnabled)
         {
             if (!options.WalletAuthEnabled)
