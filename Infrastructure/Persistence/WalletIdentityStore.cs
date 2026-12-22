@@ -22,6 +22,7 @@ public sealed partial class ConversationStore
             $"CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_wallet_sms_acceptances (challenge_id TEXT PRIMARY KEY)",
             $"CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_wallet_sessions (token_hash TEXT PRIMARY KEY,user_id TEXT NOT NULL,expires_at TEXT NOT NULL)",
             $"CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_wallet_test_cards (id TEXT PRIMARY KEY,user_id TEXT NOT NULL,fixture TEXT NOT NULL,created_at TEXT NOT NULL,UNIQUE(user_id,fixture))",
+            $"CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_wallet_contact_emails (user_id TEXT PRIMARY KEY,email TEXT NOT NULL,created_at TEXT NOT NULL,FOREIGN KEY(user_id) REFERENCES {SchemaPrefix}repay_user_identities(user_id) ON DELETE CASCADE)",
             $"CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_wallet_preferences (user_id TEXT PRIMARY KEY,avatar_id TEXT NOT NULL)",
             $"CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_wallet_session_activity (token_hash TEXT PRIMARY KEY,last_seen TEXT NOT NULL)",
             $"CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_wallet_otp_budget (phone TEXT NOT NULL,bucket TEXT NOT NULL,window_start TEXT NOT NULL,used INTEGER NOT NULL,PRIMARY KEY(phone,bucket,window_start))",
@@ -193,7 +194,9 @@ public sealed partial class ConversationStore
         await using var db=CreateConnection();await db.OpenAsync(ct);await using var cmd=db.CreateCommand();
         cmd.CommandText=$"SELECT avatar_id FROM {SchemaPrefix}repay_wallet_preferences WHERE user_id=@user";Add(cmd,"user",owner.UserId);
         var avatar=await cmd.ExecuteScalarAsync(ct) as string;
-        return new WalletProfile(owner.UserId,customer?.DisplayName??"",null,ConversationLifecycle.MaskPhone(owner.Phone),avatar is null?null:new WalletAvatar(avatar),customer?.PublicId??await EnsurePublicIdAsync(db,null,owner.UserId,ct),customer is null);
+        cmd.CommandText=$"SELECT email FROM {SchemaPrefix}repay_wallet_contact_emails WHERE user_id=@user";
+        var email=await cmd.ExecuteScalarAsync(ct) as string;
+        return new WalletProfile(owner.UserId,customer?.DisplayName??"",email,ConversationLifecycle.MaskPhone(owner.Phone),avatar is null?null:new WalletAvatar(avatar),customer?.PublicId??await EnsurePublicIdAsync(db,null,owner.UserId,ct),customer is null);
     }
 
     public async Task<bool> UpdateWalletProfileAsync(WalletPrincipal owner,string? fullName,string? avatarId,CancellationToken ct)
@@ -226,9 +229,9 @@ public sealed partial class ConversationStore
         cmd.CommandText=$"SELECT user_id FROM {SchemaPrefix}repay_user_identities WHERE phone=@phone";Add(cmd,"phone",phone);
         return await cmd.ExecuteScalarAsync(ct) is string;
     }
-    public async Task<bool> CompleteWalletRegistrationAsync(WalletPrincipal owner,string? name,string legalVersion,CancellationToken ct)
+    public async Task<bool> CompleteWalletRegistrationAsync(WalletPrincipal owner,string? name,string? email,string legalVersion,CancellationToken ct)
     {
-        if(!WalletRegistrationName.TryValidate(name,out var validated)||!WalletRegistrationName.ValidLegalVersion(legalVersion))return false;
+        if(!WalletRegistrationName.TryValidate(name,out var validated)||!WalletRegistrationName.TryValidateEmail(email,out var validatedEmail)||!WalletRegistrationName.ValidLegalVersion(legalVersion))return false;
         await using var session=await OpenSessionAsync(owner.Phone,ct);
         if(session.State.UserId!=owner.UserId)return false;
         // Idempotent even if registration was completed via WhatsApp.
@@ -239,7 +242,7 @@ public sealed partial class ConversationStore
         session.State.Welcomed=true;
         session.State.AwaitingNameChange=false;
         session.State.Transfer=null;session.State.PendingReviewButton=null;session.State.Focus=null;session.State.Demo=null;
-        await session.SaveWalletRegistrationAsync(legalVersion,ct);
+        await session.SaveWalletRegistrationAsync(legalVersion,validatedEmail,ct);
         return true;
     }
     // FIXTURES ONLY. No primary account number, expiry or CVV is accepted or stored.

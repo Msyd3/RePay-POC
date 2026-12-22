@@ -134,13 +134,27 @@ internal static class WalletSplitHttpChecks
             check((await pending.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("registrationRequired").GetBoolean(),"New verified user completes name registration");
         using(var missingConsent=await Send(HttpMethod.Post,"/api/auth/register",newToken,newCsrf,new{fullName="سالم أحمد"}))
             check(missingConsent.StatusCode==HttpStatusCode.BadRequest,"Registration requires consent to active legal version");
-        using(var badName=await Send(HttpMethod.Post,"/api/auth/register",newToken,newCsrf,new{fullName="سالم أب",acceptedTerms=true,legalVersion="test-doc-v1"}))
+        using(var badName=await Send(HttpMethod.Post,"/api/auth/register",newToken,newCsrf,new{fullName="سالم أب",email="person@example.com",acceptedTerms=true,legalVersion="test-doc-v1"}))
             check(badName.StatusCode==HttpStatusCode.BadRequest,"Registration rejects name parts with fewer than 3 letters");
-        using(var register=await Send(HttpMethod.Post,"/api/auth/register",newToken,newCsrf,new{fullName="سالم أحمد",acceptedTerms=true,legalVersion="test-doc-v1"}))
+        using(var missingEmail=await Send(HttpMethod.Post,"/api/auth/register",newToken,newCsrf,new{fullName="سالم أحمد",acceptedTerms=true,legalVersion="test-doc-v1"}))
+            check(missingEmail.StatusCode==HttpStatusCode.BadRequest,"Registration requires email on server");
+        foreach(var bad in new[]{"","person","person@example","person..name@example.com","person@-example.com"})
+        {
+            using var invalidEmail=await Send(HttpMethod.Post,"/api/auth/register",newToken,newCsrf,new{fullName="سالم أحمد",email=bad,acceptedTerms=true,legalVersion="test-doc-v1"});
+            check(invalidEmail.StatusCode==HttpStatusCode.BadRequest,"Registration rejects malformed email");
+        }
+        using(var register=await Send(HttpMethod.Post,"/api/auth/register",newToken,newCsrf,new{fullName="سالم أحمد",email="person@Example.com",acceptedTerms=true,legalVersion="test-doc-v1"}))
+        {
             check(register.IsSuccessStatusCode,"Wallet establishes a canonical profile");
+            check((await register.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("email").GetString()=="person@example.com","Saved and normalized contact email is returned to owner");
+        }
         var firstProfile=await db.FindByMobileAsync(newPhone,default);
-        using(var repeat=await Send(HttpMethod.Post,"/api/auth/register",newToken,newCsrf,new{fullName="علي محمد",acceptedTerms=true,legalVersion="test-doc-v1"}))
+        using(var repeat=await Send(HttpMethod.Post,"/api/auth/register",newToken,newCsrf,new{fullName="علي محمد",email="other@example.com",acceptedTerms=true,legalVersion="test-doc-v1"}))
             check(repeat.IsSuccessStatusCode,"Registration retry is idempotent");
+        using(var ownProfile=await Send(HttpMethod.Get,"/api/profile",newToken))
+            check((await ownProfile.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("email").GetString()=="person@example.com","Retry cannot overwrite email");
+        using(var otherProfile=await Send(HttpMethod.Get,"/api/profile",authenticated))
+            check((await otherProfile.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("email").ValueKind==JsonValueKind.Null,"Other account cannot see contact email");
         var sameProfile=await db.FindByMobileAsync(newPhone,default);
         check(firstProfile is not null&&sameProfile?.UserId==firstProfile.UserId&&sameProfile.DisplayName=="سالم أحمد","Existing identity and name survive registration retry");
         using(var otherCard=await Send(HttpMethod.Post,"/api/wallet/test-cards/remove",newToken,newCsrf,new{id=cardId}))

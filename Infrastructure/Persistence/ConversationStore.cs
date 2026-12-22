@@ -376,7 +376,7 @@ public sealed partial class ConversationStore(IOptions<RePayOptions> options, IH
         return new RegisteredUserProfile(state.Name!.Trim(), userId, await EnsurePublicIdAsync(db, null, userId, ct));
     }
 
-    private async Task SaveAsync(string phone, ConversationState state, CancellationToken ct,string? walletConsentVersion=null)
+    private async Task SaveAsync(string phone, ConversationState state, CancellationToken ct,string? walletConsentVersion=null,string? walletContactEmail=null)
     {
         await using var db = CreateConnection();
         await db.OpenAsync(ct);
@@ -393,7 +393,15 @@ public sealed partial class ConversationStore(IOptions<RePayOptions> options, IH
         Add(cmd, "state", JsonSerializer.Serialize(state));
         await cmd.ExecuteNonQueryAsync(ct);
         if(walletConsentVersion is not null)
+        {
+            if(walletContactEmail is null)throw new InvalidOperationException("Wallet registration requires an email.");
+            // Account contact data stays out of conversation JSON/model context.
+            cmd.Parameters.Clear();
+            cmd.CommandText=$"INSERT INTO {SchemaPrefix}repay_wallet_contact_emails(user_id,email,created_at) VALUES(@user,@email,@at) ON CONFLICT(user_id) DO NOTHING";
+            Add(cmd,"user",userId);Add(cmd,"email",walletContactEmail);Add(cmd,"at",WalletTime(DateTimeOffset.UtcNow));
+            await cmd.ExecuteNonQueryAsync(ct);
             await AppendWalletAuditAsync(db,tx,userId,"registration.legal.accepted:"+walletConsentVersion,DateTimeOffset.UtcNow,ct);
+        }
         await tx.CommitAsync(ct);
         state.UserId = userId;
         state.PublicId = publicId;
@@ -485,7 +493,7 @@ public sealed partial class ConversationStore(IOptions<RePayOptions> options, IH
     {
         public ConversationState State { get; } = state;
         public Task SaveAsync(CancellationToken ct) => store.SaveAsync(phone, State, ct);
-        public Task SaveWalletRegistrationAsync(string legalVersion,CancellationToken ct) => store.SaveAsync(phone,State,ct,legalVersion);
+        public Task SaveWalletRegistrationAsync(string legalVersion,string email,CancellationToken ct) => store.SaveAsync(phone,State,ct,legalVersion,email);
         public ValueTask DisposeAsync() { gate.Release(); return ValueTask.CompletedTask; }
     }
 }
