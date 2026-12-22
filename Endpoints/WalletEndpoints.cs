@@ -129,7 +129,7 @@ public static class WalletEndpoints
             var owner=await db.ReadWalletSessionAsync(token!,DateTimeOffset.UtcNow,ct);if(owner is null)return Results.Unauthorized();
             if(!WalletRegistrationName.ValidLegalVersion(options.Value.WalletLegalVersion))return Results.StatusCode(503);
             if(request.AcceptedTerms!=true||!string.Equals(request.LegalVersion,options.Value.WalletLegalVersion,StringComparison.Ordinal))return Results.BadRequest();
-            if(!await db.CompleteWalletRegistrationAsync(owner,request.FullName,options.Value.WalletLegalVersion,ct))return Results.BadRequest();
+            if(!await db.CompleteWalletRegistrationAsync(owner,request.FullName,request.Email,options.Value.WalletLegalVersion,ct))return Results.BadRequest();
             var profile=await db.ReadWalletProfileAsync(owner,ct);return profile is null?Results.Unauthorized():Results.Ok(PublicProfile(profile));
         }).RequireRateLimiting("wallet-auth");
         routes.MapGet("/wallet/test-cards",async (HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db,VaultSandboxClient vault,CancellationToken ct)=>{
@@ -226,7 +226,7 @@ public static class WalletEndpoints
             return Results.NoContent();
         }).RequireRateLimiting("wallet-auth");
     }
-    public sealed record WalletRegistration(string? FullName,bool? AcceptedTerms,string? LegalVersion);
+    public sealed record WalletRegistration(string? FullName,string? Email,bool? AcceptedTerms,string? LegalVersion);
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     public sealed record WalletTestCardInput(string? Fixture);
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
