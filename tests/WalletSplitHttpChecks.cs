@@ -233,6 +233,34 @@ internal static class WalletSplitHttpChecks
         wrapped.Value=new RePayOptions { WalletAuthEnabled=true,WalletSplitFrontendEnabled=true,WalletOtpProvider="disabled",DatabaseConnectionString=pg };
         using(var disabledSms=await Send(HttpMethod.Post,"/api/auth/otp/request",refusal.Token,refusal.Csrf,new{phone="966500000088"}))
             check(disabledSms.StatusCode==HttpStatusCode.ServiceUnavailable&&smsTransport.Messages.Count==3,"Disabled delivery fails closed");
+        // Preview is scoped to one configured number and a short window. It
+        // neither sends an SMS nor upgrades the anonymous token.
+        wrapped.Value=new RePayOptions { WalletAuthEnabled=true,WalletSplitFrontendEnabled=true,WalletOtpProvider="disabled",DatabaseConnectionString=pg,
+            WalletPreviewPhone=phone,WalletPreviewUntilUtc=DateTimeOffset.UtcNow.AddHours(2).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") };
+        var sandbox=await Bootstrap();
+        using(var otherPhone=await Send(HttpMethod.Post,"/api/auth/otp/request",sandbox.Token,sandbox.Csrf,new{phone="966500000099",allowPreview=true}))
+            check(otherPhone.StatusCode==HttpStatusCode.ServiceUnavailable,"Preview cannot be requested for any other phone");
+        using(var realRequest=await Send(HttpMethod.Post,"/api/auth/otp/request",sandbox.Token,sandbox.Csrf,new{phone}))
+            check(realRequest.StatusCode==HttpStatusCode.ServiceUnavailable,"Normal OTP must never fall back to the sample code");
+        using var sample=await Send(HttpMethod.Post,"/api/auth/otp/request",sandbox.Token,sandbox.Csrf,new{phone,allowPreview=true});
+        var sampleResponse=await sample.Content.ReadFromJsonAsync<JsonElement>();
+        var sampleId=sampleResponse.GetProperty("challengeId").GetString()!;
+        check(sample.IsSuccessStatusCode&&sampleResponse.GetProperty("status").GetString()=="preview_challenge"&&smsTransport.Messages.Count==3,"Allowlisted preview needs no SMS");
+        using(var bypass=await Send(HttpMethod.Post,"/api/auth/otp/verify",sandbox.Token,sandbox.Csrf,new{challengeId=sampleId,code="123456"}))
+            check(bypass.StatusCode==HttpStatusCode.Unauthorized,"Preview challenge is rejected by real authentication");
+        using(var wrong=await Send(HttpMethod.Post,"/api/auth/otp/preview-verify",sandbox.Token,sandbox.Csrf,new{challengeId=sampleId,code="000000"}))
+            check(wrong.StatusCode==HttpStatusCode.Unauthorized,"Wrong sample code is rejected");
+        using(var cross=await Send(HttpMethod.Post,"/api/auth/otp/preview-verify",refusal.Token,refusal.Csrf,new{challengeId=sampleId,code="123456"}))
+            check(cross.StatusCode==HttpStatusCode.Unauthorized,"Sample challenge is bound to the originating browser");
+        using(var previewVerified=await Send(HttpMethod.Post,"/api/auth/otp/preview-verify",sandbox.Token,sandbox.Csrf,new{challengeId=sampleId,code="123456"}))
+        {
+            var response=await previewVerified.Content.ReadFromJsonAsync<JsonElement>();
+            check(previewVerified.IsSuccessStatusCode&&response.GetProperty("status").GetString()=="preview_verified"&&!response.TryGetProperty("sessionToken",out _)&&!previewVerified.Headers.Contains("Set-Cookie"),"Preview never returns real authenticated credentials");
+        }
+        using(var repeat=await Send(HttpMethod.Post,"/api/auth/otp/preview-verify",sandbox.Token,sandbox.Csrf,new{challengeId=sampleId,code="123456"}))
+            check(repeat.StatusCode==HttpStatusCode.Unauthorized,"Sample challenge can only be verified once");
+        using(var inaccessible=await Send(HttpMethod.Get,"/api/profile",sandbox.Token))
+            check(inaccessible.StatusCode==HttpStatusCode.Unauthorized,"Preview cannot read real profile");
         await app.StopAsync();
     }
 
