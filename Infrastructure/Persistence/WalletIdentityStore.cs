@@ -19,6 +19,7 @@ public sealed partial class ConversationStore
         await using var cmd=db.CreateCommand();
         foreach(var sql in new[]{
             $"CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_wallet_challenges (id TEXT PRIMARY KEY,phone TEXT NOT NULL UNIQUE,browser_hash TEXT NOT NULL,pin_hash TEXT NOT NULL,created_at TEXT NOT NULL,expires_at TEXT NOT NULL,attempts INTEGER NOT NULL)",
+            $"CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_wallet_sms_acceptances (challenge_id TEXT PRIMARY KEY)",
             $"CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_wallet_sessions (token_hash TEXT PRIMARY KEY,user_id TEXT NOT NULL,expires_at TEXT NOT NULL)",
             $"CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_wallet_test_cards (id TEXT PRIMARY KEY,user_id TEXT NOT NULL,fixture TEXT NOT NULL,created_at TEXT NOT NULL,UNIQUE(user_id,fixture))",
             $"CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_wallet_preferences (user_id TEXT PRIMARY KEY,avatar_id TEXT NOT NULL)",
@@ -81,25 +82,34 @@ public sealed partial class ConversationStore
         }
         cmd.Parameters.Clear();cmd.CommandText=$"DELETE FROM {SchemaPrefix}repay_wallet_otp_budget WHERE window_start<@cutoff";
         Add(cmd,"cutoff",WalletTime(day.AddDays(-1)));await cmd.ExecuteNonQueryAsync(ct);
+        cmd.Parameters.Clear();cmd.CommandText=$"DELETE FROM {SchemaPrefix}repay_wallet_sms_acceptances WHERE challenge_id NOT IN (SELECT id FROM {SchemaPrefix}repay_wallet_challenges)";
+        await cmd.ExecuteNonQueryAsync(ct);
         await tx.CommitAsync(ct);return true;
     }
-    public async Task<string?> CurrentWalletChallengeAsync(string phone,string browserToken,DateTimeOffset now,CancellationToken ct)
+    public async Task<bool> MarkWalletSmsAcceptedAsync(string id,string browserToken,CancellationToken ct)
     {
         await using var db=CreateConnection();await db.OpenAsync(ct);await using var cmd=db.CreateCommand();
-        cmd.CommandText=$"SELECT id FROM {SchemaPrefix}repay_wallet_challenges WHERE phone=@phone AND browser_hash=@browser AND expires_at>@now";
+        cmd.CommandText=$"INSERT INTO {SchemaPrefix}repay_wallet_sms_acceptances(challenge_id) SELECT id FROM {SchemaPrefix}repay_wallet_challenges WHERE id=@id AND browser_hash=@browser ON CONFLICT(challenge_id) DO NOTHING";
+        Add(cmd,"id",id);Add(cmd,"browser",WalletHash(browserToken));
+        return await cmd.ExecuteNonQueryAsync(ct)==1;
+    }
+    public async Task<string?> CurrentWalletChallengeAsync(string phone,string browserToken,DateTimeOffset now,CancellationToken ct,bool requireSmsAcceptance=false)
+    {
+        await using var db=CreateConnection();await db.OpenAsync(ct);await using var cmd=db.CreateCommand();
+        cmd.CommandText=$"SELECT id FROM {SchemaPrefix}repay_wallet_challenges WHERE phone=@phone AND browser_hash=@browser AND expires_at>@now" +(requireSmsAcceptance?$" AND id IN (SELECT challenge_id FROM {SchemaPrefix}repay_wallet_sms_acceptances)":"");
         Add(cmd,"phone",phone);Add(cmd,"browser",WalletHash(browserToken));Add(cmd,"now",WalletTime(now));
         return await cmd.ExecuteScalarAsync(ct) as string;
     }
 
-    public async Task<string?> WalletChallengePhoneAsync(string id,string browserToken,DateTimeOffset now,CancellationToken ct)
+    public async Task<string?> WalletChallengePhoneAsync(string id,string browserToken,DateTimeOffset now,CancellationToken ct,bool requireSmsAcceptance=false)
     {
         await using var db=CreateConnection();await db.OpenAsync(ct);await using var cmd=db.CreateCommand();
-        cmd.CommandText=$"SELECT phone FROM {SchemaPrefix}repay_wallet_challenges WHERE id=@id AND browser_hash=@browser AND expires_at>@now";
+        cmd.CommandText=$"SELECT phone FROM {SchemaPrefix}repay_wallet_challenges WHERE id=@id AND browser_hash=@browser AND expires_at>@now" +(requireSmsAcceptance?$" AND id IN (SELECT challenge_id FROM {SchemaPrefix}repay_wallet_sms_acceptances)":"");
         Add(cmd,"id",id);Add(cmd,"browser",WalletHash(browserToken));Add(cmd,"now",WalletTime(now));
         return await cmd.ExecuteScalarAsync(ct) as string;
     }
 
-    public async Task<bool> VerifyWalletChallengeAsync(string id,string browserToken,string code,string newToken,DateTimeOffset now,CancellationToken ct,bool splitFrontend=false)
+    public async Task<bool> VerifyWalletChallengeAsync(string id,string browserToken,string code,string newToken,DateTimeOffset now,CancellationToken ct,bool splitFrontend=false,bool requireSmsAcceptance=false)
     {
         await using var db=CreateConnection(); await db.OpenAsync(ct);await using var tx=await db.BeginTransactionAsync(ct);
         await using var cmd=db.CreateCommand();cmd.Transaction=tx;
@@ -107,6 +117,7 @@ public sealed partial class ConversationStore
         cmd.CommandText=$"""
             UPDATE {SchemaPrefix}repay_wallet_challenges SET attempts=attempts+1
                 WHERE id=@id AND browser_hash=@browser AND expires_at>@now AND attempts<5
+                {(requireSmsAcceptance?$"AND id IN (SELECT challenge_id FROM {SchemaPrefix}repay_wallet_sms_acceptances)":"")}
                 RETURNING phone,pin_hash
             """;
         Add(cmd,"id",id); Add(cmd,"browser",WalletHash(browserToken)); Add(cmd,"now",WalletTime(now));
@@ -117,6 +128,8 @@ public sealed partial class ConversationStore
         cmd.Parameters.Clear();cmd.CommandText=$"DELETE FROM {SchemaPrefix}repay_wallet_challenges WHERE id=@id AND browser_hash=@browser";
         Add(cmd,"id",id);Add(cmd,"browser",WalletHash(browserToken));
         if(await cmd.ExecuteNonQueryAsync(ct)!=1){await tx.RollbackAsync(ct);return false;}
+        cmd.Parameters.Clear();cmd.CommandText=$"DELETE FROM {SchemaPrefix}repay_wallet_sms_acceptances WHERE challenge_id=@id";
+        Add(cmd,"id",id);await cmd.ExecuteNonQueryAsync(ct);
         var userId=await EnsureUserIdAsync(db,tx,phone,ct);
         await EnsurePublicIdAsync(db,tx,userId,ct);
         cmd.Parameters.Clear();cmd.CommandText=$"DELETE FROM {SchemaPrefix}repay_wallet_sessions WHERE expires_at<=@now OR token_hash=@old";Add(cmd,"now",WalletTime(now));Add(cmd,"old",WalletHash(browserToken));await cmd.ExecuteNonQueryAsync(ct);
@@ -213,9 +226,9 @@ public sealed partial class ConversationStore
         cmd.CommandText=$"SELECT user_id FROM {SchemaPrefix}repay_user_identities WHERE phone=@phone";Add(cmd,"phone",phone);
         return await cmd.ExecuteScalarAsync(ct) is string;
     }
-    public async Task<bool> CompleteWalletRegistrationAsync(WalletPrincipal owner,string? name,CancellationToken ct)
+    public async Task<bool> CompleteWalletRegistrationAsync(WalletPrincipal owner,string? name,string legalVersion,CancellationToken ct)
     {
-        if(!NameConversation.TryFullName(name??"",out var validated))return false;
+        if(!WalletRegistrationName.TryValidate(name,out var validated)||!WalletRegistrationName.ValidLegalVersion(legalVersion))return false;
         await using var session=await OpenSessionAsync(owner.Phone,ct);
         if(session.State.UserId!=owner.UserId)return false;
         // Idempotent even if registration was completed via WhatsApp.
@@ -226,7 +239,7 @@ public sealed partial class ConversationStore
         session.State.Welcomed=true;
         session.State.AwaitingNameChange=false;
         session.State.Transfer=null;session.State.PendingReviewButton=null;session.State.Focus=null;session.State.Demo=null;
-        await session.SaveAsync(ct);
+        await session.SaveWalletRegistrationAsync(legalVersion,ct);
         return true;
     }
     // FIXTURES ONLY. No primary account number, expiry or CVV is accepted or stored.

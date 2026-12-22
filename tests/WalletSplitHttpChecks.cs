@@ -20,7 +20,7 @@ internal static class WalletSplitHttpChecks
     public static async Task RunAsync(ConversationStore db,string pg,string phone,Action<bool,string> check)
     {
         const string origin="https://wallet.repay.sa", host="repay-whatsapp-gateway-xtnyng.tarout.app";
-        var options=new RePayOptions { WalletAuthEnabled=true,WalletSplitFrontendEnabled=true,WalletTestCardsEnabled=true,WalletOtpProvider="meta",WalletOtpTemplateName="repay_test_otp",DatabaseConnectionString=pg,MetaAccessToken="test-only",MetaPhoneNumberId="test" };
+        var options=new RePayOptions { WalletAuthEnabled=true,WalletLegalVersion="test-doc-v1",WalletSplitFrontendEnabled=true,WalletTestCardsEnabled=true,WalletOtpProvider="meta",WalletOtpTemplateName="repay_test_otp",DatabaseConnectionString=pg,MetaAccessToken="test-only",MetaPhoneNumberId="test" };
         var transport=new RecordingHandler();
         var wrapped=new SwitchableOptions(options);
         var smsTransport=new SmsRecordingHandler();
@@ -132,10 +132,14 @@ internal static class WalletSplitHttpChecks
         var newCsrf=(await newRefresh.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("csrfToken").GetString()!;
         using(var pending=await Send(HttpMethod.Get,"/api/profile",newToken))
             check((await pending.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("registrationRequired").GetBoolean(),"New verified user completes name registration");
-        using(var register=await Send(HttpMethod.Post,"/api/auth/register",newToken,newCsrf,new{fullName="سالم أحمد"}))
+        using(var missingConsent=await Send(HttpMethod.Post,"/api/auth/register",newToken,newCsrf,new{fullName="سالم أحمد"}))
+            check(missingConsent.StatusCode==HttpStatusCode.BadRequest,"Registration requires consent to active legal version");
+        using(var badName=await Send(HttpMethod.Post,"/api/auth/register",newToken,newCsrf,new{fullName="سالم أب",acceptedTerms=true,legalVersion="test-doc-v1"}))
+            check(badName.StatusCode==HttpStatusCode.BadRequest,"Registration rejects name parts with fewer than 3 letters");
+        using(var register=await Send(HttpMethod.Post,"/api/auth/register",newToken,newCsrf,new{fullName="سالم أحمد",acceptedTerms=true,legalVersion="test-doc-v1"}))
             check(register.IsSuccessStatusCode,"Wallet establishes a canonical profile");
         var firstProfile=await db.FindByMobileAsync(newPhone,default);
-        using(var repeat=await Send(HttpMethod.Post,"/api/auth/register",newToken,newCsrf,new{fullName="علي محمد"}))
+        using(var repeat=await Send(HttpMethod.Post,"/api/auth/register",newToken,newCsrf,new{fullName="علي محمد",acceptedTerms=true,legalVersion="test-doc-v1"}))
             check(repeat.IsSuccessStatusCode,"Registration retry is idempotent");
         var sameProfile=await db.FindByMobileAsync(newPhone,default);
         check(firstProfile is not null&&sameProfile?.UserId==firstProfile.UserId&&sameProfile.DisplayName=="سالم أحمد","Existing identity and name survive registration retry");
@@ -209,7 +213,9 @@ internal static class WalletSplitHttpChecks
         smsTransport.Status=HttpStatusCode.TooManyRequests;
         var refusal=await Bootstrap();
         using var deniedSms=await Send(HttpMethod.Post,"/api/auth/otp/request",refusal.Token,refusal.Csrf,new{phone="966500000087"});
-        check(deniedSms.IsSuccessStatusCode&&smsTransport.Messages.Count==3&&transport.Bodies.Count==metaBefore,"SMS refusal is generic; no retry and no Meta message");
+        check(deniedSms.StatusCode==HttpStatusCode.ServiceUnavailable&&smsTransport.Messages.Count==3&&transport.Bodies.Count==metaBefore,"SMS refusal fails closed; no retry and no Meta message");
+        using(var rejectedCooldown=await Send(HttpMethod.Post,"/api/auth/otp/request",refusal.Token,refusal.Csrf,new{phone="966500000087"}))
+            check((int)rejectedCooldown.StatusCode==429&&smsTransport.Messages.Count==3,"Rejected SMS cannot be reported sent during cooldown");
         wrapped.Value=new RePayOptions { WalletAuthEnabled=true,WalletSplitFrontendEnabled=true,WalletOtpProvider="disabled",DatabaseConnectionString=pg };
         using(var disabledSms=await Send(HttpMethod.Post,"/api/auth/otp/request",refusal.Token,refusal.Csrf,new{phone="966500000088"}))
             check(disabledSms.StatusCode==HttpStatusCode.ServiceUnavailable&&smsTransport.Messages.Count==3,"Disabled delivery fails closed");
