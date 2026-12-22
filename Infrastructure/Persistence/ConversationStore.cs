@@ -376,7 +376,7 @@ public sealed partial class ConversationStore(IOptions<RePayOptions> options, IH
         return new RegisteredUserProfile(state.Name!.Trim(), userId, await EnsurePublicIdAsync(db, null, userId, ct));
     }
 
-    private async Task SaveAsync(string phone, ConversationState state, CancellationToken ct)
+    private async Task SaveAsync(string phone, ConversationState state, CancellationToken ct,string? walletConsentVersion=null)
     {
         await using var db = CreateConnection();
         await db.OpenAsync(ct);
@@ -392,6 +392,8 @@ public sealed partial class ConversationStore(IOptions<RePayOptions> options, IH
         ConversationMemory.Sanitize(state);
         Add(cmd, "state", JsonSerializer.Serialize(state));
         await cmd.ExecuteNonQueryAsync(ct);
+        if(walletConsentVersion is not null)
+            await AppendWalletAuditAsync(db,tx,userId,"registration.legal.accepted:"+walletConsentVersion,DateTimeOffset.UtcNow,ct);
         await tx.CommitAsync(ct);
         state.UserId = userId;
         state.PublicId = publicId;
@@ -483,6 +485,7 @@ public sealed partial class ConversationStore(IOptions<RePayOptions> options, IH
     {
         public ConversationState State { get; } = state;
         public Task SaveAsync(CancellationToken ct) => store.SaveAsync(phone, State, ct);
+        public Task SaveWalletRegistrationAsync(string legalVersion,CancellationToken ct) => store.SaveAsync(phone,State,ct,legalVersion);
         public ValueTask DisposeAsync() { gate.Release(); return ValueTask.CompletedTask; }
     }
 }
