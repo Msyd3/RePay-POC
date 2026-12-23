@@ -10,6 +10,33 @@ if (Environment.GetEnvironmentVariable("REPAY_VAULT_MODE") != "synthetic-only")
     return 1;
 }
 
+// Live card enrollment remains disabled in every schema mode. Existing sandbox
+// deployments retain bootstrap behavior; managed runtime is explicit and fails
+// closed if a privileged database account is supplied.
+var schemaMode = Environment.GetEnvironmentVariable("REPAY_VAULT_SCHEMA_MODE") ?? "sandbox-bootstrap";
+if (schemaMode is not ("sandbox-bootstrap" or "managed-runtime" or "migrate-only"))
+{
+    Console.Error.WriteLine("Invalid vault schema mode.");
+    return 1;
+}
+if (schemaMode == "migrate-only")
+{
+    try
+    {
+        await using var migrationDatabase = NpgsqlDataSource.Create(BuildConnectionString());
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
+        await VerifyDatabaseIdentityAsync(migrationDatabase, timeout.Token);
+        await VaultStore.InitializeSchemaAsync(migrationDatabase, timeout.Token);
+        Console.WriteLine("Vault schema migration completed.");
+        return 0;
+    }
+    catch
+    {
+        Console.Error.WriteLine("Vault migration failed.");
+        return 1;
+    }
+}
+
 VaultKeyRing keys;
 try
 {
@@ -43,18 +70,19 @@ using (keys)
         {
             // Test the TLS connection before running DDL. Distinguish transport and
             // authentication errors from schema initialization without logging credentials.
-            await using (var probe = await dataSource.OpenConnectionAsync(startupTimeout.Token))
+            startupPhase = "database identity";
+            await VerifyDatabaseIdentityAsync(dataSource, startupTimeout.Token);
+            var startupStore = new VaultStore(dataSource, keys);
+            if (schemaMode == "managed-runtime")
             {
-                startupPhase = "database identity";
-                await using var cmd = probe.CreateCommand();
-                cmd.CommandText = "SELECT current_database()";
-                var database = await cmd.ExecuteScalarAsync(startupTimeout.Token) as string;
-                var expected = Environment.GetEnvironmentVariable("REPAY_VAULT_DB_NAME");
-                if (string.IsNullOrWhiteSpace(expected) || !string.Equals(expected, database, StringComparison.Ordinal))
-                    throw new InvalidOperationException("Database identity mismatch.");
+                startupPhase = "runtime privilege validation";
+                await startupStore.ValidateRuntimePrivilegesAsync(startupTimeout.Token);
             }
-            startupPhase = "schema initialization";
-            await new VaultStore(dataSource, keys).InitializeAsync(startupTimeout.Token);
+            else
+            {
+                startupPhase = "sandbox schema initialization";
+                await startupStore.InitializeAsync(startupTimeout.Token);
+            }
         }
         catch (PostgresException ex)
         {
@@ -114,6 +142,17 @@ using (keys)
         await app.RunAsync();
         return 0;
     }
+}
+
+static async Task VerifyDatabaseIdentityAsync(NpgsqlDataSource database, CancellationToken ct)
+{
+    await using var probe = await database.OpenConnectionAsync(ct);
+    await using var cmd = probe.CreateCommand();
+    cmd.CommandText = "SELECT current_database()";
+    var actual = await cmd.ExecuteScalarAsync(ct) as string;
+    var expected = Environment.GetEnvironmentVariable("REPAY_VAULT_DB_NAME");
+    if (string.IsNullOrWhiteSpace(expected) || !string.Equals(expected, actual, StringComparison.Ordinal))
+        throw new InvalidOperationException("Database identity mismatch.");
 }
 
 static string BuildConnectionString()
