@@ -18,7 +18,10 @@ public sealed record VaultCard(Guid Id, string Brand, string Last4, bool IsPrima
 public sealed class VaultStore(NpgsqlDataSource dataSource, VaultKeyRing keys)
 {
     // Run with a migration identity, not the eventual runtime role.
-    public async Task InitializeAsync(CancellationToken ct = default)
+    public Task InitializeAsync(CancellationToken ct = default) => InitializeSchemaAsync(dataSource, ct);
+
+    // Migration entry point deliberately requires no encryption key.
+    public static async Task InitializeSchemaAsync(NpgsqlDataSource dataSource, CancellationToken ct = default)
     {
         await using var cmd = dataSource.CreateCommand("""
             CREATE SCHEMA IF NOT EXISTS repay_vault;
@@ -40,6 +43,12 @@ public sealed class VaultStore(NpgsqlDataSource dataSource, VaultKeyRing keys)
             );
             CREATE UNIQUE INDEX IF NOT EXISTS one_primary_card
                 ON repay_vault.cards(owner_id) WHERE is_primary;
+            CREATE TABLE IF NOT EXISTS repay_vault.bridge_nonces (
+                nonce uuid PRIMARY KEY,
+                expires_at timestamptz NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS bridge_nonce_expiry
+                ON repay_vault.bridge_nonces(expires_at);
             CREATE TABLE IF NOT EXISTS repay_vault.audit (
                 id uuid PRIMARY KEY,
                 owner_id uuid NOT NULL,
@@ -50,6 +59,92 @@ public sealed class VaultStore(NpgsqlDataSource dataSource, VaultKeyRing keys)
             );
             """);
         await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    // Managed runtime never executes DDL. Reject broad/elevated credentials,
+    // ownership (including role memberships), missing operational privileges, and
+    // audit modification privileges before accepting traffic.
+    public async Task ValidateRuntimePrivilegesAsync(CancellationToken ct = default)
+    {
+        await using var cmd = dataSource.CreateCommand("""
+            SELECT
+                NOT EXISTS (
+                    SELECT 1 FROM pg_roles r
+                    WHERE (r.rolsuper OR r.rolcreaterole OR r.rolcreatedb OR r.rolreplication OR r.rolbypassrls)
+                      AND pg_has_role(current_user, r.oid, 'MEMBER'))
+                AND NOT EXISTS (
+                    SELECT 1 FROM pg_database d WHERE d.datname=current_database()
+                      AND pg_has_role(current_user, d.datdba, 'MEMBER'))
+                AND NOT has_database_privilege(current_user, current_database(), 'CREATE')
+                AND has_schema_privilege(current_user, 'repay_vault', 'USAGE')
+                AND NOT EXISTS (
+                    SELECT 1 FROM pg_namespace n WHERE n.nspname NOT LIKE 'pg_temp_%'
+                      AND has_schema_privilege(current_user, n.oid, 'CREATE'))
+                AND NOT EXISTS (
+                    SELECT 1 FROM pg_namespace n WHERE n.nspname='repay_vault'
+                      AND pg_has_role(current_user, n.nspowner, 'MEMBER'))
+                AND NOT EXISTS (
+                    SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+                    WHERE n.nspname='repay_vault' AND pg_has_role(current_user, c.relowner, 'MEMBER'))
+                AND has_table_privilege(current_user, 'repay_vault.owners', 'SELECT')
+                AND has_table_privilege(current_user, 'repay_vault.owners', 'INSERT')
+                AND has_table_privilege(current_user, 'repay_vault.owners', 'UPDATE')
+                AND NOT has_table_privilege(current_user, 'repay_vault.owners', 'DELETE,TRUNCATE,TRIGGER,REFERENCES')
+                AND has_table_privilege(current_user, 'repay_vault.cards', 'SELECT')
+                AND has_table_privilege(current_user, 'repay_vault.cards', 'INSERT')
+                AND has_table_privilege(current_user, 'repay_vault.cards', 'UPDATE')
+                AND has_table_privilege(current_user, 'repay_vault.cards', 'DELETE')
+                AND NOT has_table_privilege(current_user, 'repay_vault.cards', 'TRUNCATE,TRIGGER,REFERENCES')
+                AND has_table_privilege(current_user, 'repay_vault.audit', 'INSERT')
+                AND NOT has_table_privilege(current_user, 'repay_vault.audit', 'SELECT,UPDATE,DELETE,TRUNCATE,TRIGGER,REFERENCES')
+                AND NOT has_any_column_privilege(current_user, 'repay_vault.audit', 'SELECT,UPDATE,REFERENCES')
+                AND has_table_privilege(current_user, 'repay_vault.bridge_nonces', 'SELECT')
+                AND has_table_privilege(current_user, 'repay_vault.bridge_nonces', 'INSERT')
+                AND has_table_privilege(current_user, 'repay_vault.bridge_nonces', 'DELETE')
+                AND NOT has_table_privilege(current_user, 'repay_vault.bridge_nonces', 'UPDATE,TRUNCATE,TRIGGER,REFERENCES')
+                AND NOT has_any_column_privilege(current_user, 'repay_vault.bridge_nonces', 'UPDATE,REFERENCES')
+            """);
+        if (await cmd.ExecuteScalarAsync(ct) is not true)
+            throw new InvalidOperationException("Vault runtime identity is not least privilege.");
+    }
+
+    // A successful claim is committed BEFORE request dispatch. An identical
+    // signed request can never claim the same nonce on another instance or after
+    // restart during the acceptance window. DB time independently enforces freshness.
+    public async Task<bool> TryClaimBridgeNonceAsync(Guid nonce, long signedSeconds, CancellationToken ct = default)
+    {
+        if (nonce == Guid.Empty || signedSeconds is < 0 or > 253402300754L) return false;
+        await using var db = await dataSource.OpenConnectionAsync(ct);
+        await using var tx = await db.BeginTransactionAsync(ct);
+        // Retain claims five minutes beyond the signature lifetime. One cleanup
+        // worker at a time across replicas, without granting UPDATE on nonce rows.
+        // The constant is scoped to this dedicated vault database.
+        await using (var cleanupLock = new NpgsqlCommand("SELECT pg_try_advisory_xact_lock(1380995289, 1)", db, tx))
+        {
+            if (await cleanupLock.ExecuteScalarAsync(ct) is true)
+            {
+                await using var clean = new NpgsqlCommand("""
+                    DELETE FROM repay_vault.bridge_nonces WHERE nonce IN (
+                        SELECT nonce FROM repay_vault.bridge_nonces
+                        WHERE expires_at < statement_timestamp() - interval '5 minutes'
+                        ORDER BY expires_at LIMIT 256)
+                    """, db, tx);
+                await clean.ExecuteNonQueryAsync(ct);
+            }
+        }
+
+        await using var claim = new NpgsqlCommand("""
+            INSERT INTO repay_vault.bridge_nonces(nonce,expires_at)
+            SELECT @nonce,to_timestamp(@seconds) + interval '45 seconds'
+            WHERE @seconds BETWEEN floor(extract(epoch FROM statement_timestamp()))::bigint-45
+                               AND floor(extract(epoch FROM statement_timestamp()))::bigint+5
+            ON CONFLICT(nonce) DO NOTHING
+            """, db, tx);
+        claim.Parameters.AddWithValue("nonce", nonce);
+        claim.Parameters.AddWithValue("seconds", signedSeconds);
+        bool accepted = await claim.ExecuteNonQueryAsync(ct) == 1;
+        await tx.CommitAsync(ct);
+        return accepted;
     }
 
     public async Task<IReadOnlyList<VaultCard>> ListAsync(Guid owner, CancellationToken ct = default)

@@ -285,13 +285,16 @@ internal static class WalletSplitHttpChecks
     private sealed class SandboxRecordingHandler(VaultBridgeVerifier verifier) : HttpMessageHandler
     {
         public List<VaultBridgeRequest> Requests {get;}=[];
+        private readonly HashSet<Guid> observedNonces = []; // test double only; actual host uses durable DB claims
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken ct)
         {
             var body=await request.Content!.ReadAsByteArrayAsync(ct);
             string Header(string name)=>request.Headers.GetValues(name).Single();
             if(request.RequestUri?.AbsoluteUri!="https://repay-vault-sandbox-xafzm7.tarout.app"+VaultBridgeProtocol.Path||
-               request.Method!=HttpMethod.Post||!verifier.Accept(Header(VaultBridgeProtocol.TimestampHeader),Header(VaultBridgeProtocol.NonceHeader),Header(VaultBridgeProtocol.SignatureHeader),body,DateTimeOffset.UtcNow))
+               request.Method!=HttpMethod.Post||!verifier.TryAuthenticate(Header(VaultBridgeProtocol.TimestampHeader),Header(VaultBridgeProtocol.NonceHeader),Header(VaultBridgeProtocol.SignatureHeader),body,DateTimeOffset.UtcNow,out var nonce,out _))
                 return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+            lock(observedNonces)
+                if(!observedNonces.Add(nonce)) return new HttpResponseMessage(HttpStatusCode.Unauthorized);
             var value=JsonSerializer.Deserialize<VaultBridgeRequest>(body,VaultBridgeProtocol.Json)!;
             if(!value.Valid())return new HttpResponseMessage(HttpStatusCode.BadRequest);
             Requests.Add(value);

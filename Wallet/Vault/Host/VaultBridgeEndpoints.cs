@@ -31,8 +31,16 @@ internal static class VaultBridgeEndpoints
             }
             catch (BadHttpRequestException) { return Results.BadRequest(); }
             string? Header(string name) => ctx.Request.Headers[name].Count == 1 ? ctx.Request.Headers[name].ToString() : null;
-            if (!verifier.Accept(Header(VaultBridgeProtocol.TimestampHeader), Header(VaultBridgeProtocol.NonceHeader),
-                Header(VaultBridgeProtocol.SignatureHeader), body, DateTimeOffset.UtcNow)) return Results.Unauthorized();
+            if (!verifier.TryAuthenticate(Header(VaultBridgeProtocol.TimestampHeader), Header(VaultBridgeProtocol.NonceHeader),
+                Header(VaultBridgeProtocol.SignatureHeader), body, DateTimeOffset.UtcNow, out var nonce, out var signedSeconds))
+                return Results.Unauthorized();
+            try
+            {
+                if (!await store.TryClaimBridgeNonceAsync(nonce, signedSeconds, ct))
+                    return Results.Unauthorized();
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
+            catch { return Results.StatusCode(503); } // fail closed; no in-memory fallback
             VaultBridgeRequest? request;
             try { request = JsonSerializer.Deserialize<VaultBridgeRequest>(body, VaultBridgeProtocol.Json); }
             catch (JsonException) { return Results.BadRequest(); }

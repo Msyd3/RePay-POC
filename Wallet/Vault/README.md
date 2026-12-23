@@ -102,10 +102,12 @@ bounded requests to the pinned RePay sandbox HTTPS endpoint. The vault checks
 HMAC-SHA256, timestamp, nonce/replay, action schema and ownership. The list
 contains only test-card ID, brand, last four, primary and agent preference.
 No card data entry, payment execution, agent credentials, or external-agent API
-is enabled. The replay cache is single-instance, in-memory and not suitable
-for production. Production requires a private network, durable replay
-protection, independent service identity, least-privilege database role,
-reauthentication, managed keys, and compliance reviews described above.
+is enabled. Authenticated bridge requests claim a nonce durably in PostgreSQL before dispatch.
+A unique DB constraint rejects a replay across replicas and restarts; database time
+independently enforces the signature window. Expired claims are cleaned in bounded
+batches, retaining no request payload. Database errors fail closed. Production still
+requires a private network, independent service identity, deployment of the least-
+privilege role, reauthentication, managed keys, and compliance reviews.
 
 If the bridge is enabled but unavailable, card routes fail closed (no fallback
 writes to the chat database). With the flag disabled, the existing test-card
@@ -113,3 +115,34 @@ store remains unchanged. Existing legacy test fixtures are not migrated or
 deleted; switching stores may temporarily hide them. Keep the flag disabled
 until tested with the approved sandbox, and confirm the cutover separately
 before restarting the shared gateway.
+
+## Phase 3: durable nonce claims and separate database identities
+
+Every schema mode still requires the vault's synthetic-only application mode.
+- `REPAY_VAULT_SCHEMA_MODE=sandbox-bootstrap` (default) preserves the existing
+  isolated test deployment. It initializes schema on startup and must NOT be
+  used for real card data.
+- `REPAY_VAULT_SCHEMA_MODE=migrate-only` runs a one-shot migration under the
+  dedicated migration identity, verifies the database name and TLS, and exits.
+  It does not require the vault encryption or bridge key and never opens an HTTP
+  listener. Run as a migration job, not a continuously restarted web service.
+- `REPAY_VAULT_SCHEMA_MODE=managed-runtime` performs no DDL and rejects elevated
+  database credentials, table/schema/database owner roles, schema creation rights,
+  missing operation grants and audit modification/read privileges at startup.
+  It needs a separately provisioned runtime role and a successfully migrated schema.
+  It is opt-in; the deployed sandbox can continue to bootstrap until the hosting
+  administrator provisions separate roles. This startup check is defense in depth,
+  not a complete security/authorization audit.
+
+After the dedicated database is migrated, a database administrator can create a
+new login role (no superuser, createdb, createrole, replication, bypass RLS, or
+membership in privileged/owner roles) using private credential management. Apply
+`runtime-grants.sql` **only** in the isolated vault database using `psql` with the
+role name variable `vault_runtime_role` (never a password on the command line).
+Assign the separate runtime connection secret to the service and set
+`managed-runtime`. Do not assign the migration identity or its credentials to
+runtime. The migration job must not receive the AES or bridge keys. Runtime needs
+its own key custody separately; separate secret roles do not replace managed KMS.
+Test restoration, access review, monitoring, and private-network policy in the
+actual environment before enabling real credentials. Existing deployments are
+not automatically switched to this mode or granted new permissions.
