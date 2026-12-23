@@ -53,6 +53,7 @@ var builder = new NpgsqlConnectionStringBuilder(cs);
 if (builder.Database != "repay_vault_ci") throw new InvalidOperationException("Refusing to run integration checks against any database other than repay_vault_ci.");
 await using var dataSource = NpgsqlDataSource.Create(builder.ConnectionString);
 var store = new VaultStore(dataSource, keys);
+await VaultStore.InitializeSchemaAsync(dataSource);
 await store.InitializeAsync();
 Check((await store.ListAsync(owner)).Count == 0, "New owner has no cards");
 try
@@ -127,5 +128,83 @@ await using (var checkDeleted = dataSource.CreateCommand("SELECT count(*) FROM r
     checkDeleted.Parameters.AddWithValue("owner", owner);
     Check((long)(await checkDeleted.ExecuteScalarAsync())! == 0, "Deleted live database records absent");
 }
+// PostgreSQL, not the process clock/cache, is the durable nonce authority.
+var claimedNonce=Guid.NewGuid();
+var signedSeconds=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+Check(await reopened.TryClaimBridgeNonceAsync(claimedNonce,signedSeconds), "Database claims first nonce");
+Check(!await new VaultStore(dataSource,newKeyOnly).TryClaimBridgeNonceAsync(claimedNonce,signedSeconds), "Database claim survives store reconstruction");
+Check(!await reopened.TryClaimBridgeNonceAsync(Guid.NewGuid(),signedSeconds-120), "Database rejects stale signature time");
+Check(!await reopened.TryClaimBridgeNonceAsync(Guid.NewGuid(),signedSeconds+120), "Database rejects future signature time");
+Check(!await reopened.TryClaimBridgeNonceAsync(Guid.Empty,signedSeconds), "Database rejects empty nonce");
+var oldNonce=Guid.NewGuid();
+await using (var expiredNonce=dataSource.CreateCommand("INSERT INTO repay_vault.bridge_nonces(nonce,expires_at) VALUES(@nonce,statement_timestamp()-interval '10 minutes')"))
+{
+    expiredNonce.Parameters.AddWithValue("nonce",oldNonce);
+    await expiredNonce.ExecuteNonQueryAsync();
+}
+Check(await reopened.TryClaimBridgeNonceAsync(Guid.NewGuid(),DateTimeOffset.UtcNow.ToUnixTimeSeconds()), "Nonce claim succeeds during expiry cleanup");
+await using (var expiredCheck=dataSource.CreateCommand("SELECT EXISTS(SELECT 1 FROM repay_vault.bridge_nonces WHERE nonce=@nonce)"))
+{
+    expiredCheck.Parameters.AddWithValue("nonce",oldNonce);
+    Check(await expiredCheck.ExecuteScalarAsync() is false, "Expired nonce is bounded-cleaned");
+}
+
+async Task RejectRuntimeAsync(VaultStore candidate, string label)
+{
+    try { await candidate.ValidateRuntimePrivilegesAsync(); }
+    catch (InvalidOperationException) { Check(true,label); return; }
+    throw new InvalidOperationException(label);
+}
+await RejectRuntimeAsync(reopened,"Managed runtime rejects privileged migration identity");
+
+// The above DB-name guard confines this disposable role to the CI database.
+var runtimeRole="repay_vault_ci_runtime_"+Guid.NewGuid().ToString("N");
+var runtimePassword=Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+await using (var setup=dataSource.CreateCommand($"""
+    CREATE ROLE "{runtimeRole}" LOGIN PASSWORD '{runtimePassword}' NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+    GRANT CONNECT ON DATABASE repay_vault_ci TO "{runtimeRole}";
+    GRANT USAGE ON SCHEMA repay_vault TO "{runtimeRole}";
+    GRANT SELECT,INSERT,UPDATE ON repay_vault.owners TO "{runtimeRole}";
+    GRANT SELECT,INSERT,UPDATE,DELETE ON repay_vault.cards TO "{runtimeRole}";
+    GRANT INSERT ON repay_vault.audit TO "{runtimeRole}";
+    GRANT SELECT,INSERT,DELETE ON repay_vault.bridge_nonces TO "{runtimeRole}";
+    """))
+await setup.ExecuteNonQueryAsync();
+var runtimeBuilder=new NpgsqlConnectionStringBuilder(builder.ConnectionString)
+{
+    Username=runtimeRole, Password=runtimePassword, Pooling=false
+};
+await using (var runtimeDataSource=NpgsqlDataSource.Create(runtimeBuilder.ConnectionString))
+{
+    var runtimeStore=new VaultStore(runtimeDataSource,newKeyOnly);
+    await runtimeStore.ValidateRuntimePrivilegesAsync();
+    Check(true,"Managed runtime accepts dedicated least-privilege DB role");
+    var runtimeOwner=Guid.NewGuid();
+    var runtimeCard=await runtimeStore.AddFixtureAsync(runtimeOwner,VaultFixture.Visa);
+    Check(runtimeCard.IsPrimary && (await runtimeStore.ListAsync(runtimeOwner)).Count==1,"Least-privilege runtime writes cards and audit");
+    Check(await runtimeStore.TryClaimBridgeNonceAsync(Guid.NewGuid(),DateTimeOffset.UtcNow.ToUnixTimeSeconds()),"Least-privilege runtime claims nonce");
+    Check(await runtimeStore.DeleteAsync(runtimeOwner,runtimeCard.Id),"Least-privilege runtime deletes scoped fixture");
+    async Task RejectSqlAsync(string sql,string label)
+    {
+        try
+        {
+            await using var denied=runtimeDataSource.CreateCommand(sql);
+            await denied.ExecuteNonQueryAsync();
+        }
+        catch(PostgresException ex) when(ex.SqlState==PostgresErrorCodes.InsufficientPrivilege)
+        { Check(true,label); return; }
+        throw new InvalidOperationException(label);
+    }
+    await RejectSqlAsync("UPDATE repay_vault.audit SET action='deleted' WHERE false","Runtime cannot edit audit");
+    await RejectSqlAsync("DELETE FROM repay_vault.audit WHERE false","Runtime cannot remove audit");
+    await RejectSqlAsync("CREATE TABLE repay_vault.runtime_forbidden(id int)","Runtime cannot change schema");
+    await using (var broad=dataSource.CreateCommand($"GRANT UPDATE(action) ON repay_vault.audit TO \"{runtimeRole}\""))
+        await broad.ExecuteNonQueryAsync();
+    await RejectRuntimeAsync(runtimeStore,"Managed runtime rejects even column-level audit update privileges");
+    await using (var revoke=dataSource.CreateCommand($"REVOKE UPDATE(action) ON repay_vault.audit FROM \"{runtimeRole}\""))
+        await revoke.ExecuteNonQueryAsync();
+    await runtimeStore.ValidateRuntimePrivilegesAsync();
+}
+
 await VaultBridgeHttpChecks.RunAsync(reopened, Check);
 Console.WriteLine($"RePay vault sandbox: {count} checks passed. No real-card or payment capability.");
