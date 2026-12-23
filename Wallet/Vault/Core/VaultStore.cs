@@ -116,15 +116,22 @@ public sealed class VaultStore(NpgsqlDataSource dataSource, VaultKeyRing keys)
         if (nonce == Guid.Empty || signedSeconds is < 0 or > 253402300754L) return false;
         await using var db = await dataSource.OpenConnectionAsync(ct);
         await using var tx = await db.BeginTransactionAsync(ct);
-        // Retain claims five minutes beyond the signature lifetime; bound cleanup
-        // work per request and use SKIP LOCKED across concurrent instances.
-        await using (var clean = new NpgsqlCommand("""
-            DELETE FROM repay_vault.bridge_nonces WHERE nonce IN (
-                SELECT nonce FROM repay_vault.bridge_nonces
-                WHERE expires_at < statement_timestamp() - interval '5 minutes'
-                ORDER BY expires_at LIMIT 256 FOR UPDATE SKIP LOCKED)
-            """, db, tx))
-            await clean.ExecuteNonQueryAsync(ct);
+        // Retain claims five minutes beyond the signature lifetime. One cleanup
+        // worker at a time across replicas, without granting UPDATE on nonce rows.
+        // The constant is scoped to this dedicated vault database.
+        await using (var cleanupLock = new NpgsqlCommand("SELECT pg_try_advisory_xact_lock(1380995289, 1)", db, tx))
+        {
+            if (await cleanupLock.ExecuteScalarAsync(ct) is true)
+            {
+                await using var clean = new NpgsqlCommand("""
+                    DELETE FROM repay_vault.bridge_nonces WHERE nonce IN (
+                        SELECT nonce FROM repay_vault.bridge_nonces
+                        WHERE expires_at < statement_timestamp() - interval '5 minutes'
+                        ORDER BY expires_at LIMIT 256)
+                    """, db, tx);
+                await clean.ExecuteNonQueryAsync(ct);
+            }
+        }
 
         await using var claim = new NpgsqlCommand("""
             INSERT INTO repay_vault.bridge_nonces(nonce,expires_at)
