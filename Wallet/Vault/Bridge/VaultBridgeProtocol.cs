@@ -67,29 +67,27 @@ public sealed record VaultBridgeList(VaultBridgeCard[] Cards)
         && Cards.Count(c => c.IsPrimary) == (Cards.Length == 0 ? 0 : 1);
 }
 
-// Single-instance sandbox replay guard. A real deployment must use durable
-// distributed replay protection; this class deliberately isn't production auth.
+// Signature and local clock bounds only. The host MUST claim the nonce in
+// PostgreSQL before dispatch. The database, not process memory, is the replay authority.
 public sealed class VaultBridgeVerifier(byte[] key) : IDisposable
 {
     private readonly byte[] secret = key.ToArray();
-    private readonly Dictionary<string, long> used = new(StringComparer.Ordinal);
-    public bool Accept(string? timestamp, string? nonce, string? signature, ReadOnlySpan<byte> body, DateTimeOffset now)
+
+    public bool TryAuthenticate(string? timestamp, string? nonce, string? signature, ReadOnlySpan<byte> body,
+        DateTimeOffset now, out Guid nonceId, out long seconds)
     {
+        nonceId = Guid.Empty;
+        seconds = 0;
         if (secret.Length != 32 || body.Length is 0 or > VaultBridgeProtocol.MaxBodyBytes
-            || timestamp is null || !long.TryParse(timestamp, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var seconds)
+            || timestamp is null || !long.TryParse(timestamp, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out seconds)
             || timestamp != seconds.ToString(System.Globalization.CultureInfo.InvariantCulture)
-            || !VaultBridgeProtocol.LowerHex(nonce, 32) || !VaultBridgeProtocol.LowerHex(signature, 64)) return false;
+            || !VaultBridgeProtocol.LowerHex(nonce, 32) || !VaultBridgeProtocol.LowerHex(signature, 64)
+            || !Guid.TryParseExact(nonce, "N", out nonceId) || nonceId == Guid.Empty) return false;
         var current = now.ToUnixTimeSeconds();
         if (seconds < current - 45 || seconds > current + 5) return false;
         var expected = VaultBridgeProtocol.Sign(secret, timestamp, nonce!, body);
-        if (!CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(expected), Encoding.ASCII.GetBytes(signature!))) return false;
-        lock (used)
-        {
-            foreach (var expired in used.Where(p => p.Value < current).Select(p => p.Key).ToArray()) used.Remove(expired);
-            if (used.Count >= 4096 || used.ContainsKey(nonce!)) return false;
-            used.Add(nonce!, seconds + 45);
-            return true;
-        }
+        return CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(expected), Encoding.ASCII.GetBytes(signature!));
     }
+
     public void Dispose() => CryptographicOperations.ZeroMemory(secret);
 }
