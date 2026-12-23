@@ -21,18 +21,32 @@ internal static class VaultBridgeHttpChecks
         using var verifier = new VaultBridgeVerifier(key);
         try
         {
-            var builder = WebApplication.CreateBuilder();
-            builder.WebHost.UseUrls("http://127.0.0.1:0");
-            builder.Services.AddRateLimiter(o => o.AddFixedWindowLimiter("vault-bridge", l => {
-                l.PermitLimit=120; l.Window=TimeSpan.FromMinutes(1); l.QueueLimit=0;
-            }));
-            await using var app = builder.Build();
-            app.UseRouting(); app.UseRateLimiter(); app.MapSandboxCardBridge(store, verifier);
+            WebApplication Build(VaultBridgeVerifier instance)
+            {
+                var builder = WebApplication.CreateBuilder();
+                builder.WebHost.UseUrls("http://127.0.0.1:0");
+                builder.Services.AddRateLimiter(o => o.AddFixedWindowLimiter("vault-bridge", l => {
+                    l.PermitLimit=120; l.Window=TimeSpan.FromMinutes(1); l.QueueLimit=0;
+                }));
+                var server = builder.Build();
+                server.UseRouting(); server.UseRateLimiter(); server.MapSandboxCardBridge(store, instance);
+                return server;
+            }
+            static HttpClient Client(WebApplication server) => new()
+            {
+                BaseAddress = new Uri(server.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single())
+            };
+            using var verifier2 = new VaultBridgeVerifier(key);
+            await using var app = Build(verifier);
+            await using var app2 = Build(verifier2);
             await app.StartAsync();
-            using var client = new HttpClient { BaseAddress = new Uri(app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single()) };
+            await app2.StartAsync();
+            using var client = Client(app);
+            using var client2 = Client(app2);
             var owner=Guid.NewGuid(); var other=Guid.NewGuid();
+            var defaultClient=client;
             byte[] Encode(VaultBridgeRequest data) => JsonSerializer.SerializeToUtf8Bytes(data, VaultBridgeProtocol.Json);
-            async Task<HttpResponseMessage> Send(byte[] body, bool sign=true, string? nonce=null, bool tamper=false, long? time=null)
+            async Task<HttpResponseMessage> Send(byte[] body, bool sign=true, string? nonce=null, bool tamper=false, long? time=null, HttpClient? target=null)
             {
                 using var req = new HttpRequestMessage(HttpMethod.Post, VaultBridgeProtocol.Path);
                 req.Content=new ByteArrayContent(body); req.Content.Headers.ContentType=new("application/json");
@@ -44,7 +58,7 @@ internal static class VaultBridgeHttpChecks
                     req.Headers.Add(VaultBridgeProtocol.NonceHeader,nonce);
                     req.Headers.Add(VaultBridgeProtocol.SignatureHeader,VaultBridgeProtocol.Sign(key,ts,nonce,tamper?Encode(new(owner,"remove",Card:Guid.NewGuid())):body));
                 }
-                return await client.SendAsync(req);
+                return await (target??defaultClient).SendAsync(req);
             }
             async Task<VaultBridgeList> List(Guid account)
             {
@@ -57,8 +71,35 @@ internal static class VaultBridgeHttpChecks
             using(var altered=await Send(empty,tamper:true)) check(altered.StatusCode==HttpStatusCode.Unauthorized,"Signed body tampering rejected");
             using(var expired=await Send(empty,time:DateTimeOffset.UtcNow.ToUnixTimeSeconds()-120)) check(expired.StatusCode==HttpStatusCode.Unauthorized,"Expired signature rejected");
             var nonce=VaultBridgeProtocol.NewNonce();
-            using(var accepted=await Send(empty,nonce:nonce)) check(accepted.StatusCode==HttpStatusCode.OK,"Initial signed request accepted");
-            using(var replay=await Send(empty,nonce:nonce)) check(replay.StatusCode==HttpStatusCode.Unauthorized,"Replay rejected");
+            var signedAt=DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            using(var accepted=await Send(empty,nonce:nonce,time:signedAt)) check(accepted.StatusCode==HttpStatusCode.OK,"Initial signed request accepted");
+            using(var replay=await Send(empty,nonce:nonce,time:signedAt)) check(replay.StatusCode==HttpStatusCode.Unauthorized,"Replay rejected");
+            using(var replay=await Send(empty,nonce:nonce,time:signedAt,target:client2))
+                check(replay.StatusCode==HttpStatusCode.Unauthorized,"Replay rejected by independent server sharing database");
+            var racingNonce=VaultBridgeProtocol.NewNonce();
+            var races=await Task.WhenAll(Send(empty,nonce:racingNonce,time:signedAt),Send(empty,nonce:racingNonce,time:signedAt,target:client2));
+            try
+            {
+                check(races.Count(r=>r.StatusCode==HttpStatusCode.OK)==1 &&
+                      races.Count(r=>r.StatusCode==HttpStatusCode.Unauthorized)==1,"Concurrent servers accept shared nonce exactly once");
+            }
+            finally { foreach(var response in races) response.Dispose(); }
+            var unusedNonce=VaultBridgeProtocol.NewNonce();
+            using(var invalid=await Send(empty,nonce:unusedNonce,tamper:true))
+                check(invalid.StatusCode==HttpStatusCode.Unauthorized,"Invalid signature cannot reserve nonce");
+            using(var valid=await Send(empty,nonce:unusedNonce,target:client2))
+                check(valid.StatusCode==HttpStatusCode.OK,"Valid signature can claim previously unauthenticated nonce");
+            await app.StopAsync();
+            defaultClient=client2;
+            using(var restartedVerifier = new VaultBridgeVerifier(key))
+            await using(var restarted = Build(restartedVerifier))
+            {
+                await restarted.StartAsync();
+                using var restartedClient=Client(restarted);
+                using var retry=await Send(empty,nonce:nonce,time:signedAt,target:restartedClient);
+                check(retry.StatusCode==HttpStatusCode.Unauthorized,"Replay rejected after original server restart");
+                await restarted.StopAsync();
+            }
             using(var raw=await Send(Encoding.UTF8.GetBytes("{\"owner\":\""+owner+"\",\"operation\":\"add\",\"fixture\":\"visa\",\"pan\":\"synthetic-forbidden-field\"}")))
                 check(raw.StatusCode==HttpStatusCode.BadRequest,"Unknown credential fields rejected");
             using(var unknown=await Send(Encode(new(owner,"add","unknown")))) check(unknown.StatusCode==HttpStatusCode.BadRequest,"Non-fixture rejected");
@@ -79,7 +120,7 @@ internal static class VaultBridgeHttpChecks
             check((await List(owner)).Cards.Single() is {IsPrimary:true,Brand:"Visa"},"Deleting primary promotes remaining card");
             using(var remove=await Send(Encode(new(owner,"remove",Card:Guid.ParseExact(visa.Id,"N"))))) check(remove.StatusCode==HttpStatusCode.NoContent,"Wallet bridge deletes last card");
             check((await List(owner)).Cards.Length==0,"End-to-end sandbox lifecycle completed");
-            await app.StopAsync();
+            await app2.StopAsync();
         }
         finally { CryptographicOperations.ZeroMemory(key); }
     }
