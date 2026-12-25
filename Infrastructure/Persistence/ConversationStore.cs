@@ -479,28 +479,108 @@ public sealed partial class ConversationStore(IOptions<RePayOptions> options, IH
         await using var db = CreateConnection();
         await db.OpenAsync(ct);
         await using var cmd = db.CreateCommand();
-        cmd.CommandText = $"SELECT c.phone,c.state,u.user_id,p.public_id FROM {SchemaPrefix}repay_conversations c LEFT JOIN {SchemaPrefix}repay_user_identities u ON u.phone=c.phone LEFT JOIN {SchemaPrefix}repay_user_public_ids p ON p.user_id=u.user_id";
-        await using var rows = await cmd.ExecuteReaderAsync(ct);
-        var userList = new List<object>();
-        long users = 0, conversations = 0, transfers = 0, repeats = 0, recordedAmounts = 0;
-        decimal totalAmounts = 0;
-        while (await rows.ReadAsync(ct))
+        // Wallet tables may not exist yet on a fresh database; create the
+        // ones analytics reads so the user list never fails on schema.
+        foreach (var table in new[] {
+            $"CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_wallet_preferences (user_id TEXT PRIMARY KEY,avatar_id TEXT NOT NULL)",
+            $"CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_wallet_verified_emails (user_id TEXT PRIMARY KEY,email TEXT NOT NULL UNIQUE,verified_at TEXT NOT NULL)",
+            $"CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_wallet_contact_emails (user_id TEXT PRIMARY KEY,email TEXT NOT NULL,created_at TEXT NOT NULL,email_normalized TEXT)",
+            $"CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_wallet_linked_phones (user_id TEXT PRIMARY KEY,phone TEXT NOT NULL UNIQUE,verified_at TEXT NOT NULL)",
+            $"CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_wallet_pending_phones (user_id TEXT PRIMARY KEY,phone TEXT NOT NULL,created_at TEXT NOT NULL)" })
+        { cmd.CommandText = table; await cmd.ExecuteNonQueryAsync(ct); }
+
+        var conversations = new Dictionary<string, ConversationState>();
+        cmd.CommandText = $"SELECT phone,state FROM {SchemaPrefix}repay_conversations";
+        await using (var rows = await cmd.ExecuteReaderAsync(ct))
+            while (await rows.ReadAsync(ct))
+                conversations[rows.GetString(0)] = JsonSerializer.Deserialize<ConversationState>(rows.GetString(1))!;
+
+        // Every registered identity is a user, with or without a WhatsApp
+        // conversation. Email, mobile and memoji come from the wallet
+        // tables (single source the user edits in the wallet).
+        var identities = new List<(string UserId,string Phone,string CreatedAt,string? PublicId,string? Avatar,string? Email,string? Linked,string? Pending)>();
+        cmd.CommandText = $"""
+            SELECT u.user_id,u.phone,u.created_at,p.public_id,pr.avatar_id,
+                   COALESCE(v.email,c.email),l.phone,pp.phone
+            FROM {SchemaPrefix}repay_user_identities u
+            LEFT JOIN {SchemaPrefix}repay_user_public_ids p ON p.user_id=u.user_id
+            LEFT JOIN {SchemaPrefix}repay_wallet_preferences pr ON pr.user_id=u.user_id
+            LEFT JOIN {SchemaPrefix}repay_wallet_verified_emails v ON v.user_id=u.user_id
+            LEFT JOIN {SchemaPrefix}repay_wallet_contact_emails c ON c.user_id=u.user_id
+            LEFT JOIN {SchemaPrefix}repay_wallet_linked_phones l ON l.user_id=u.user_id
+            LEFT JOIN {SchemaPrefix}repay_wallet_pending_phones pp ON pp.user_id=u.user_id
+            ORDER BY u.created_at,u.user_id
+            """;
+        await using (var rows = await cmd.ExecuteReaderAsync(ct))
+            while (await rows.ReadAsync(ct))
+                identities.Add((rows.GetString(0),rows.GetString(1),rows.GetString(2),
+                    rows.IsDBNull(3)?null:rows.GetString(3),rows.IsDBNull(4)?null:rows.GetString(4),
+                    rows.IsDBNull(5)?null:rows.GetString(5),rows.IsDBNull(6)?null:rows.GetString(6),
+                    rows.IsDBNull(7)?null:rows.GetString(7)));
+
+        static bool ValidAvatar(string? id) => id is not null && Enumerable.Range(1,10).Select(i=>$"remoji-{i:00}").Contains(id);
+        // Assign+persist a memoji for users who have none yet, exactly like
+        // the wallet profile read, so Control and wallet always agree.
+        for (var i=0;i<identities.Count;i++)
         {
-            var s = JsonSerializer.Deserialize<ConversationState>(rows.GetString(1))!;
-            s.RecordTransferAmount();
-            var phone = rows.GetString(0);
-            var repeat = s.RecordedTransferAmounts;
-            userList.Add(new { userId = rows.IsDBNull(2) ? null : rows.GetString(2), publicId = rows.IsDBNull(3) ? null : rows.GetString(3), waitlistNumber = waitlistNumbers[phone], phoneAvatarKey = Convert.ToHexString(
-                HMACSHA256.HashData(Encoding.UTF8.GetBytes(string.IsNullOrEmpty(options.Value.AnalyticsAvatarKey) ? options.Value.AnalyticsPassword ?? "" : options.Value.AnalyticsAvatarKey),
-                    Encoding.UTF8.GetBytes("repay-avatar-phone:" + phone))).ToLowerInvariant(), name = s.Name ?? "لم يحدد الاسم", mobile = ConversationLifecycle.MaskPhone(phone), operations = s.RecordedTransferAmounts, averageOperations = s.ConversationCount == 0 ? 0 : (decimal)s.RecordedTransferAmounts / s.ConversationCount, conversations = s.ConversationCount, registeredAt = s.RegisteredAt ?? (string.IsNullOrWhiteSpace(s.Name) ? null : s.FirstMessageAt) });
-            users++;
-            conversations += s.ConversationCount;
-            transfers += s.RecordedTransferAmounts;
-            repeats += repeat;
-            recordedAmounts += s.RecordedTransferAmounts;
-            totalAmounts += s.TransferAmountTotal;
+            if (ValidAvatar(identities[i].Avatar)) continue;
+            var assigned = $"remoji-{RandomNumberGenerator.GetInt32(1,11):00}";
+            cmd.Parameters.Clear();
+            cmd.CommandText = $"INSERT INTO {SchemaPrefix}repay_wallet_preferences(user_id,avatar_id) VALUES(@user,@avatar) ON CONFLICT(user_id) DO UPDATE SET avatar_id=excluded.avatar_id WHERE {SchemaPrefix}repay_wallet_preferences.avatar_id NOT LIKE 'remoji-%'";
+            Add(cmd,"user",identities[i].UserId); Add(cmd,"avatar",assigned);
+            await cmd.ExecuteNonQueryAsync(ct);
+            cmd.Parameters.Clear();
+            cmd.CommandText = $"SELECT avatar_id FROM {SchemaPrefix}repay_wallet_preferences WHERE user_id=@user";
+            Add(cmd,"user",identities[i].UserId);
+            var stored = await cmd.ExecuteScalarAsync(ct) as string;
+            identities[i] = identities[i] with { Avatar = ValidAvatar(stored) ? stored : assigned };
         }
-        return new { userList, users, conversations, transfers, totalAmounts,
+
+        string AvatarKey(string phone) => Convert.ToHexString(
+            HMACSHA256.HashData(Encoding.UTF8.GetBytes(string.IsNullOrEmpty(options.Value.AnalyticsAvatarKey) ? options.Value.AnalyticsPassword ?? "" : options.Value.AnalyticsAvatarKey),
+                Encoding.UTF8.GetBytes("repay-avatar-phone:" + phone))).ToLowerInvariant();
+        static bool Digits(string? v) => !string.IsNullOrEmpty(v) && v.All(char.IsDigit);
+
+        var userList = new List<object>();
+        long conversationsCount = 0, transfers = 0, repeats = 0, recordedAmounts = 0;
+        decimal totalAmounts = 0;
+        var nextNumber = waitlistNumbers.Values.DefaultIfEmpty(0).Max() + 1;
+        var seenPhones = new HashSet<string>();
+        foreach (var id in identities)
+        {
+            seenPhones.Add(id.Phone);
+            conversations.TryGetValue(id.Phone, out var state);
+            state?.RecordTransferAmount();
+            var mobile = id.Linked ?? id.Pending ?? (Digits(id.Phone) ? id.Phone : null);
+            var email = id.Email ?? (id.Phone.StartsWith("email:",StringComparison.Ordinal) ? id.Phone[6..] : null);
+            var number = waitlistNumbers.TryGetValue(id.Phone, out var w) ? w : nextNumber++;
+            userList.Add(new { userId = id.UserId, publicId = id.PublicId, waitlistNumber = number, userNumber = number,
+                phoneAvatarKey = mobile is null ? null : AvatarKey(mobile), avatarId = id.Avatar,
+                name = state?.Name ?? "لم يحدد الاسم", email,
+                mobile = mobile is null ? null : ConversationLifecycle.MaskPhone(mobile),
+                operations = state?.RecordedTransferAmounts ?? 0,
+                averageOperations = state is null || state.ConversationCount == 0 ? 0 : (decimal)state.RecordedTransferAmounts / state.ConversationCount,
+                conversations = state?.ConversationCount ?? 0,
+                registeredAt = state?.RegisteredAt?.ToString("O") ?? id.CreatedAt });
+            if (state is not null) { conversationsCount += state.ConversationCount; transfers += state.RecordedTransferAmounts; repeats += state.RecordedTransferAmounts; recordedAmounts += state.RecordedTransferAmounts; totalAmounts += state.TransferAmountTotal; }
+        }
+        // Conversation-only rows (no identity yet) still appear.
+        foreach (var (phone, state) in conversations)
+        {
+            if (seenPhones.Contains(phone)) continue;
+            state.RecordTransferAmount();
+            var number = waitlistNumbers[phone];
+            userList.Add(new { userId = (string?)null, publicId = (string?)null, waitlistNumber = number, userNumber = number,
+                phoneAvatarKey = AvatarKey(phone), avatarId = (string?)null,
+                name = state.Name ?? "لم يحدد الاسم", email = (string?)null,
+                mobile = ConversationLifecycle.MaskPhone(phone), operations = state.RecordedTransferAmounts,
+                averageOperations = state.ConversationCount == 0 ? 0 : (decimal)state.RecordedTransferAmounts / state.ConversationCount,
+                conversations = state.ConversationCount,
+                registeredAt = state.RegisteredAt?.ToString("O") ?? (string.IsNullOrWhiteSpace(state.Name) ? null : state.FirstMessageAt?.ToString("O")) });
+            conversationsCount += state.ConversationCount; transfers += state.RecordedTransferAmounts; repeats += state.RecordedTransferAmounts; recordedAmounts += state.RecordedTransferAmounts; totalAmounts += state.TransferAmountTotal;
+        }
+        long users = userList.Count;
+        return new { userList, users, conversations = conversationsCount, transfers, totalAmounts,
             averageAmounts = recordedAmounts == 0 ? 0 : totalAmounts / recordedAmounts,
             averageOperations = users == 0 ? 0 : (decimal)repeats / users,
             recordedAmounts, updatedAt = DateTimeOffset.UtcNow };
