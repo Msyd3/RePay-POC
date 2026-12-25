@@ -148,7 +148,7 @@ internal static class WalletSplitHttpChecks
         using(var pending=await Send(HttpMethod.Get,"/api/profile",newToken))
         {
             var profile=await pending.Content.ReadFromJsonAsync<JsonElement>();
-            check(profile.GetProperty("registrationRequired").GetBoolean()&&profile.GetProperty("email").GetString()=="person@example.com"&&profile.GetProperty("phone").ValueKind==JsonValueKind.Null,"New email-verified user completes registration; phone is null until linked");
+            check(profile.GetProperty("registrationRequired").GetBoolean()&&profile.GetProperty("email").GetString()=="person@example.com"&&profile.GetProperty("pendingPhone").GetString()=="+"+newPhone&&!profile.GetProperty("phoneVerified").GetBoolean()&&profile.GetProperty("avatar").GetProperty("id").GetString()!.StartsWith("remoji-"),"New email-verified user completes registration; typed phone saved pending, memoji assigned");
         }
         using(var missingConsent=await Send(HttpMethod.Post,"/api/auth/register",newToken,newCsrf,new{fullName="سالم أحمد"}))
             check(missingConsent.StatusCode==HttpStatusCode.BadRequest,"Registration requires consent to active legal version");
@@ -169,7 +169,7 @@ internal static class WalletSplitHttpChecks
         {
             check(register.IsSuccessStatusCode,"Wallet establishes a canonical profile from the proven email");
             var profile=await register.Content.ReadFromJsonAsync<JsonElement>();
-            check(profile.GetProperty("email").GetString()=="person@example.com"&&profile.GetProperty("phone").ValueKind==JsonValueKind.Null,"Canonical verified email returned; unverified phone stays null");
+            check(profile.GetProperty("email").GetString()=="person@example.com"&&profile.GetProperty("pendingPhone").GetString()=="+"+newPhone&&!profile.GetProperty("phoneVerified").GetBoolean(),"Canonical verified email returned; unverified phone stays pending");
         }
         var firstAccount=await db.FindWalletAccountByEmailAsync("person@example.com",default);
         using(var repeatMismatch=await Send(HttpMethod.Post,"/api/auth/register",newToken,newCsrf,new{fullName="علي محمد",email="other@example.com",acceptedTerms=true,legalVersion="test-doc-v1"}))
