@@ -38,11 +38,22 @@ internal static class WalletSplitHttpChecks
         builder.Services.AddSingleton(new VaultSandboxClient(new HttpClient(bridgeTransport),wrapped));
         builder.Services.AddCors(o=>o.AddPolicy("wallet-summary",p=>p.WithOrigins(options.WalletOrigins).WithMethods("GET","POST","PATCH").WithHeaders("Accept","Authorization","Content-Type","X-CSRF-Token")));
         builder.Services.AddRateLimiter(o=>{
+            o.RejectionStatusCode=429; // match production
             o.AddPolicy("wallet-auth",ctx=>WalletSecurity.IpLimit(ctx,120));
             o.AddPolicy("wallet-otp-send",ctx=>WalletSecurity.IpLimit(ctx,20));
             o.AddPolicy("wallet-otp-verify",ctx=>WalletSecurity.IpLimit(ctx,40));
         });
         await using var app=builder.Build();
+        // Each suite phase represents independent synthetic clients. All
+        // requests otherwise share loopback and, as scenarios grow, hit the
+        // real per-IP OTP quota before reaching the business assertion.
+        // This assignment is confined to this in-process test host; no
+        // request header or production code can select it.
+        var syntheticPeer=IPAddress.Parse("192.0.2.10");
+        app.Use(async (ctx,next)=>{
+            ctx.Connection.RemoteIpAddress=syntheticPeer;
+            await next();
+        });
         app.UseRouting();app.UseCors("wallet-summary");app.UseRateLimiter();app.MapWalletApi();
         await app.StartAsync();
         var address=app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single();
@@ -297,6 +308,9 @@ internal static class WalletSplitHttpChecks
             check((int)rejectedCooldown.StatusCode==429&&body.GetProperty("status").GetString()=="cooldown"&&body.GetProperty("retryAfterSeconds").GetInt32()>0&&smsTransport.Messages.Count==2,"Rejected SMS reports exact cooldown with wait seconds, nothing resent");
         }
         // Separate Resend email setup alongside Bevatel; SMS stays untouched.
+        // A new simulated client address preserves the actual 20/min limit
+        // instead of weakening it for the increasingly long test suite.
+        syntheticPeer=IPAddress.Parse("192.0.2.11");
         smsTransport.Status=HttpStatusCode.OK;
         wrapped.Value=new RePayOptions { WalletAuthEnabled=true,WalletSplitFrontendEnabled=true,WalletLegalVersion="test-doc-v1",
             WalletOtpProvider="bevatel",WalletBevatelSenderId="RePayTest",WalletBevatelApiKey="test-only-credential",
@@ -372,8 +386,9 @@ internal static class WalletSplitHttpChecks
         }
         using(var expiredResend=await Send(HttpMethod.Post,"/api/auth/otp/resend",signupToken,signupCsrf,new{challengeId=ConversationStore.NewWalletToken()}))
         {
+            check((int)expiredResend.StatusCode==410,$"Resend of dead challenge returns 410, got {(int)expiredResend.StatusCode}");
             var body=await expiredResend.Content.ReadFromJsonAsync<JsonElement>();
-            check((int)expiredResend.StatusCode==410&&body.GetProperty("status").GetString()=="expired","Resend of dead challenge reports expired exactly");
+            check(body.GetProperty("status").GetString()=="expired","Resend of dead challenge reports expired exactly");
         }
         // The typed signup phone cannot log in until SMS-linked; linking
         // uses Bevatel exactly as before, then phone login works.
@@ -445,6 +460,18 @@ internal static class WalletSplitHttpChecks
             check(goneRoute.StatusCode==HttpStatusCode.NotFound,"Removed trial verify route returns 404");
         using(var inaccessible=await Send(HttpMethod.Get,"/api/profile",sandbox.Token))
             check(inaccessible.StatusCode==HttpStatusCode.Unauthorized,"Anonymous token still cannot read real profile");
+        // Check the production-equivalent policy itself. An unrelated fresh
+        // synthetic peer consumes its 20-request budget with CSRF-rejected
+        // requests; no provider calls are made. The next request is 429.
+        syntheticPeer=IPAddress.Parse("192.0.2.12");
+        for(var i=0;i<20;i++)
+        {
+            using var denied=await Send(HttpMethod.Post,"/api/auth/otp/request",sandbox.Token,data:new{phone});
+            check(denied.StatusCode==HttpStatusCode.Forbidden,"OTP request without CSRF stays forbidden within per-IP budget");
+        }
+        using(var limited=await Send(HttpMethod.Post,"/api/auth/otp/request",sandbox.Token,data:new{phone}))
+            check((int)limited.StatusCode==429&&smsTransport.Messages.Count==4&&mailTransport.Messages.Count==4,
+                "21st OTP request from same synthetic peer is rate-limited; no provider call");
         await app.StopAsync();
     }
 
