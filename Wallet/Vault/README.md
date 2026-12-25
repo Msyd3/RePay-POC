@@ -146,3 +146,80 @@ its own key custody separately; separate secret roles do not replace managed KMS
 Test restoration, access review, monitoring, and private-network policy in the
 actual environment before enabling real credentials. Existing deployments are
 not automatically switched to this mode or granted new permissions.
+
+## Phase 4 candidate: independently wrapped key custody (synthetic only)
+
+This change is an **opt-in production-preparation step**, not live enrollment.
+The existing sandbox path stays unchanged. `REPAY_VAULT_MODE=synthetic-only`
+remains mandatory; no PAN, CVV, payment credential or real-card HTTP route is
+introduced. Use a separate staging vault and database; never switch the live
+wallet gateway or restart it just to test this feature.
+
+The vault can now unwrap versioned 256-bit synthetic data-encryption keys
+using RePay's own Google Cloud KMS key. The KMS wrapping key is non-exportable;
+the data keys are available in vault process memory after startup (this is
+**not** per-card HSM encryption, automatic cryptographic erasure, or a claim
+of PCI compliance). A dedicated workload identity must have decrypt-only
+permission on the exact KMS key, with separate administrative and wrapping
+identities. Do not copy service-account private keys into the repo or chat;
+use an approved workload identity / Application Default Credentials mechanism.
+The Tarout environment's ability to supply such identity has not been verified.
+Use the jurisdiction/location approved for the actual deployment.
+
+### Prepare a staging deployment
+
+1. Provision a dedicated test KMS symmetric encryption key, separate migration
+   and runtime DB identities, private network policy and verified DB TLS.
+   Review the operator IAM assignments, audit logging, and key lifecycle.
+2. Under a separate authorized wrapping identity, generate independent random
+   32-byte data keys for every version. Encrypt each under KMS with UTF-8
+   additional authenticated data exactly:
+   `repay:vault:synthetic-keyring:v1:<deployment-context>:<integer-version>`.
+   Store only the base64-wrapped ciphertexts in the vault app configuration;
+   never print or put unwrapped keys in shell history, deployment variables,
+   source control, logs or chat. Delete transient plaintext according to the
+   approved key ceremony. For staged migration of existing records, wrap the
+   existing historical key using an approved key ceremony; do not regenerate
+   a key under a version that already protects stored records.
+3. Configure a **new** managed-runtime staging host (not the existing live
+   gateway) with `REPAY_VAULT_MODE=synthetic-only`,
+   `REPAY_VAULT_SCHEMA_MODE=managed-runtime`,
+   `REPAY_VAULT_KEY_MODE=gcp-kms-wrapped`,
+   `REPAY_VAULT_KMS_KEY=projects/<project>/locations/<location>/keyRings/<ring>/cryptoKeys/<key>`,
+   `REPAY_VAULT_KMS_CONTEXT=<stable-deployment-context>` (letters, digits, `-`, `_`),
+   `REPAY_VAULT_KMS_ACTIVE_VERSION=<positive-integer>`, and
+   `REPAY_VAULT_KMS_WRAPPED_KEYS={"1":"<wrapped-base64>","2":"<wrapped-base64>"}`
+   (at most eight versions). **Remove** `REPAY_VAULT_KEY_V1` in this mode. Keep
+   the synthetic wallet bridge disabled until staging checks succeed. A missing
+   key, ambiguous version, invalid KMS checksum, KMS error, bad role or missing
+   historical key causes startup to fail before serving traffic. The legacy
+   sandbox defaults are deliberately preserved without these new opt-in settings.
+4. Run the existing isolated database suite plus wrapped-key checks. In staging,
+   verify actual workload identity, correct/incorrect AAD, KMS outage/revoked
+   permission, historical fixtures and key rotation/restore. Quiesce writes
+   during a key-version cutover; every replica must know the versions that can
+   appear in the database before activating new writes. Perform a verified full
+   rotation and backup/restore review before retiring any old data key or KMS
+   key version. Do not delete a key or switch production without an approved
+   migration and rollback plan. KMS revocation blocks a subsequent startup; it
+   does not remove data keys already resident in a running process.
+
+References: [Google Cloud KMS encryption and decryption](https://docs.cloud.google.com/kms/docs/encrypt-decrypt),
+[Google Cloud KMS key management](https://docs.cloud.google.com/kms/docs/key-management),
+[PCI DSS](https://www.pcisecuritystandards.org/standards/pci-dss/).
+
+### Live release gates (still not met)
+
+- Review the design and provider/acquirer authorization for a live, tokenized
+  enrollment and payment method before building a real credential capture path;
+  the fixture API must never be reinterpreted as a real-card API. Keep CVV,
+  PIN, OTP and agent access out of persistent storage.
+- Verify actual runtime isolation, least privilege, private networking, KMS
+  workload identity and audited key rotation/restoration on hosting. A unit
+  test of the loader is not evidence that those controls are configured.
+- Implement and verify authenticated enrollment with reauthentication, owner
+  binding and no credential logging; maintain separate synthetic and live
+  stores and identifiers. Test idempotency, cross-owner denial, deletion and
+  revocation, backpressure, abuse monitoring and independent security review.
+- Obtain applicable provider, PCI/security and regulatory review with evidence
+  for the deployed environment. Keep live enrollment disabled meanwhile.
