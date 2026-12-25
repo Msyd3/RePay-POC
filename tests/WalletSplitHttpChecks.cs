@@ -132,7 +132,7 @@ internal static class WalletSplitHttpChecks
             var body=await unknownPhone.Content.ReadFromJsonAsync<JsonElement>();
             check(unknownPhone.IsSuccessStatusCode&&body.GetProperty("status").GetString()=="not_registered"&&body.GetProperty("field").GetString()=="phone"&&transport.Bodies.Count==metaBodiesBefore&&await db.FindByMobileAsync(newPhone,default) is null&&!await db.HasWalletIdentityAsync(newPhone,default),"Unknown phone login returns not_registered, sends NO code, creates no identity");
         }
-        // Email-first signup with an optional typed phone: the code proves
+        // Email-first signup with a required typed phone: the code proves
         // the email only; the phone stays unclaimed until SMS linking.
         wrapped.Value=new RePayOptions { WalletAuthEnabled=true,WalletLegalVersion="test-doc-v1",WalletSplitFrontendEnabled=true,WalletTestCardsEnabled=true,WalletOtpProvider="meta",WalletOtpTemplateName="repay_test_otp",WalletEmailOtpEnabled=true,WalletResendApiKey="test-only-resend-key",DatabaseConnectionString=pg,MetaAccessToken="test-only",MetaPhoneNumberId="test" };
         using var newRequest=await Send(HttpMethod.Post,"/api/auth/otp/request",freshToken,freshCsrf,new{email="Person@Example.com",signup=true,phone=newPhone});
@@ -411,23 +411,30 @@ internal static class WalletSplitHttpChecks
         }
         using(var phoneRequest=await Send(HttpMethod.Post,"/api/auth/otp/request",phoneOnly.Token,phoneOnly.Csrf,new{phone=signupPhone}))
             check(phoneRequest.IsSuccessStatusCode&&smsTransport.Messages.Count==4&&mailTransport.Messages.Count==4,"Phone-only login for linked number uses Bevatel exactly as before");
-        // Email-only signup: no phone at all, no phone verification flag.
+        // Signup without a phone is rejected: phone_required, nothing sent.
         var onlySignup=await Bootstrap();
-        using var onlyRequest=await Send(HttpMethod.Post,"/api/auth/otp/request",onlySignup.Token,onlySignup.Csrf,new{email="only@example.com",signup=true});
+        using(var noPhoneRequest=await Send(HttpMethod.Post,"/api/auth/otp/request",onlySignup.Token,onlySignup.Csrf,new{email="only@example.com",signup=true}))
+        {
+            var body=await noPhoneRequest.Content.ReadFromJsonAsync<JsonElement>();
+            check(noPhoneRequest.StatusCode==HttpStatusCode.BadRequest&&body.GetProperty("status").GetString()=="phone_required"&&body.GetProperty("field").GetString()=="phone"&&mailTransport.Messages.Count==4&&smsTransport.Messages.Count==4,"Signup without phone returns phone_required and sends NO code");
+        }
+        // With a phone the same signup proceeds; it is saved pending.
+        var onlyPhone="9665"+Random.Shared.Next(10000000,99999999).ToString();
+        using var onlyRequest=await Send(HttpMethod.Post,"/api/auth/otp/request",onlySignup.Token,onlySignup.Csrf,new{email="only@example.com",signup=true,phone="+"+onlyPhone});
         var onlyBody=await onlyRequest.Content.ReadFromJsonAsync<JsonElement>();
-        check(onlyRequest.IsSuccessStatusCode&&onlyBody.GetProperty("status").GetString()=="sent"&&!onlyBody.GetProperty("phoneVerificationRequired").GetBoolean()&&mailTransport.Messages.Count==5,"Email-only signup sent with no phone verification required");
+        check(onlyRequest.IsSuccessStatusCode&&onlyBody.GetProperty("status").GetString()=="sent"&&onlyBody.GetProperty("phoneVerificationRequired").GetBoolean()&&mailTransport.Messages.Count==5,"Signup with required phone sent and flags phone verification required");
         var onlyCode=Regex.Match(mailTransport.Messages[4].GetProperty("text").GetString()!,@"رمز التحقق ([0-9]{6})").Groups[1].Value;
         using var onlyVerify=await Send(HttpMethod.Post,"/api/auth/otp/verify",onlySignup.Token,onlySignup.Csrf,new{challengeId=onlyBody.GetProperty("challengeId").GetString(),code=onlyCode});
         var onlyToken=(await onlyVerify.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("sessionToken").GetString()!;
         using var onlyRefresh=await Send(HttpMethod.Get,"/api/session",onlyToken);
         var onlyCsrf=(await onlyRefresh.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("csrfToken").GetString()!;
-        using(var onlyRegister=await Send(HttpMethod.Post,"/api/auth/register",onlyToken,onlyCsrf,new{fullName="سالم أحمد",email="only@example.com",acceptedTerms=true,legalVersion="test-doc-v1"}))
+        using(var onlyRegister=await Send(HttpMethod.Post,"/api/auth/register",onlyToken,onlyCsrf,new{fullName="سالم أحمد",email="only@example.com",acceptedTerms=true,legalVersion="test-doc-v1",phone="+"+onlyPhone}))
         {
             var profile=await onlyRegister.Content.ReadFromJsonAsync<JsonElement>();
-            check(onlyRegister.IsSuccessStatusCode&&profile.GetProperty("email").GetString()=="only@example.com"&&profile.GetProperty("phone").ValueKind==JsonValueKind.Null,"Email-only account registers with null phone");
+            check(onlyRegister.IsSuccessStatusCode&&profile.GetProperty("email").GetString()=="only@example.com"&&profile.GetProperty("phone").ValueKind==JsonValueKind.Null&&profile.GetProperty("pendingPhone").GetString()=="+"+onlyPhone,"Signup phone saved pending, not linked until SMS-verified");
         }
         var knownSignup=await Bootstrap();
-        using(var knownRequest=await Send(HttpMethod.Post,"/api/auth/otp/request",knownSignup.Token,knownSignup.Csrf,new{email="only@example.com",signup=true}))
+        using(var knownRequest=await Send(HttpMethod.Post,"/api/auth/otp/request",knownSignup.Token,knownSignup.Csrf,new{email="only@example.com",signup=true,phone="+966500000078"}))
         {
             var body=await knownRequest.Content.ReadFromJsonAsync<JsonElement>();
             check(knownRequest.IsSuccessStatusCode&&body.GetProperty("status").GetString()=="already_registered"&&body.GetProperty("field").GetString()=="email"&&mailTransport.Messages.Count==5,"Signup with registered email returns already_registered/email, nothing sent");

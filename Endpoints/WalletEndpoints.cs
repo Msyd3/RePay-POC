@@ -164,8 +164,8 @@ public static class WalletEndpoints
                 if(!EmailAvailable(options.Value))return Reason("service_unavailable",503);
                 // Explicit signup flag wins. Backward compatibility: old
                 // clients send {phone,email} for signup and {email} for
-                // login; new clients send {email,signup:true} with the
-                // phone optional.
+                // login; new clients send {email,signup:true,phone} —
+                // the phone is required at signup.
                 var signup=request.Signup??!string.IsNullOrWhiteSpace(request.Phone);
                 if(!signup)
                 {
@@ -177,18 +177,16 @@ public static class WalletEndpoints
                     if(account is null)return Reason("not_registered",field:"email");
                     return await EmailChallenge(ConversationStore.EmailChallengeKey(email),email,token!,db,mail,options.Value,ct,request.Language,registered:true);
                 }
-                // Signup: email is the identity being proven; the phone, if
-                // given, is only format/duplicate-checked and stays
-                // unclaimed until SMS-verified via phone linking.
+                // Signup: email is the identity being proven; the phone is
+                // required, format/duplicate-checked only, and stays
+                // unclaimed until SMS-verified via phone linking. Existing
+                // email-only accounts are unaffected (login/profile add).
+                if(string.IsNullOrWhiteSpace(request.Phone))return Reason("phone_required",400,field:"phone");
+                var typedPhone=NormalizeE164(request.Phone);
+                if(typedPhone is null)return Reason("invalid_format",400,field:"phone");
                 if(await db.FindWalletAccountByEmailAsync(email,ct) is not null)return Reason("already_registered",field:"email");
-                var phoneVerificationRequired=false;string? typedPhone=null;
-                if(!string.IsNullOrWhiteSpace(request.Phone))
-                {
-                    typedPhone=NormalizeE164(request.Phone);
-                    if(typedPhone is null)return Reason("invalid_format",400,field:"phone");
-                    if(await db.HasWalletIdentityAsync(typedPhone,ct)||await db.FindPendingWalletPhoneOwnerAsync(typedPhone,ct) is not null)return Reason("already_registered",field:"phone");
-                    phoneVerificationRequired=true;
-                }
+                if(await db.HasWalletIdentityAsync(typedPhone,ct)||await db.FindPendingWalletPhoneOwnerAsync(typedPhone,ct) is not null)return Reason("already_registered",field:"phone");
+                var phoneVerificationRequired=true;
                 return await EmailChallenge(ConversationStore.EmailChallengeKey(email),email,token!,db,mail,options.Value,ct,request.Language,registered:false,phoneVerificationRequired:phoneVerificationRequired,signupPhone:typedPhone);
             }
             if(request.Signup==true)return Reason("invalid_format",400,field:"email");
