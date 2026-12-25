@@ -70,7 +70,7 @@ public sealed partial class CardVaultService
                 throw new InvalidOperationException("card_not_found");
             if (!card.AgentEnabled) throw new InvalidOperationException("agent_disabled_for_card");
             var host = NormalizeHost(merchantHost);
-            if (host is null || amountMinor <= 0 || string.IsNullOrWhiteSpace(sessionId))
+            if (host is null || amountMinor <= 0 || !ValidCurrency(currency) || string.IsNullOrWhiteSpace(sessionId))
                 throw new ArgumentException("invalid_alias_binding");
             string? cvc = null;
             if (cvcAtApproval is not null)
@@ -115,13 +115,14 @@ public sealed partial class CardVaultService
         }
     }
 
-    // Simulated outbound-proxy swap. In production this runs inside the
+    // Simulated outbound-proxy swap only. This string substitution is NOT a
+    // production egress or payment authorization mechanism. In production this runs inside the
     // proxy at TLS interception time; here it transforms a request body.
     // Only the Proxy role, only to the approved host, only once: any
     // attempt (wrong role/host/amount/session, expired, replay) burns
     // the alias and the real values are never emitted.
     public string ProxySwap(VaultRole role, string destinationHost, string sessionId,
-        long amountMinor, string requestBody)
+        long amountMinor, string currency, string requestBody)
     {
         lock (_gate)
         {
@@ -142,21 +143,25 @@ public sealed partial class CardVaultService
             }
             var host = NormalizeHost(destinationHost);
             if (host != session.MerchantHost || session.SessionId != sessionId ||
-                session.AmountMinor != amountMinor)
+                session.AmountMinor != amountMinor || session.Currency != currency)
             {
                 ZeroTransientCvc(session);
                 Log("swap_denied_binding", "proxy", host ?? "invalid-host");
                 throw new InvalidOperationException("alias_binding_mismatch");
             }
-            var card = _store.Get(session.CardId)
-                ?? throw new InvalidOperationException("card_not_found");
-            var pan = DecryptPan(card);
-            var swapped = ReplaceAliasForms(requestBody, session.PanAlias, pan);
-            if (session.CvcAlias is not null)
-                swapped = ReplaceStandalone(swapped, session.CvcAlias, DecryptTransientCvc(session));
-            Log("alias_swapped", "proxy", $"{session.MerchantHost} {amountMinor} {session.Currency}");
-            ZeroTransientCvc(session);
-            return swapped;
+            try
+            {
+                var card = _store.Get(session.CardId)
+                    ?? throw new InvalidOperationException("card_not_found");
+                if (!card.AgentEnabled) throw new InvalidOperationException("agent_disabled_for_card");
+                var pan = DecryptPan(card);
+                var swapped = ReplaceAliasForms(requestBody, session.PanAlias, pan);
+                if (session.CvcAlias is not null)
+                    swapped = ReplaceStandalone(swapped, session.CvcAlias, DecryptTransientCvc(session));
+                Log("alias_swapped", "proxy", $"{session.MerchantHost} {amountMinor} {session.Currency}");
+                return swapped;
+            }
+            finally { ZeroTransientCvc(session); }
         }
     }
 
@@ -264,19 +269,22 @@ public sealed partial class CardVaultService
         return sb.ToString();
     }
 
-    // Exact host only (no wildcards/subdomains): "https://shop.example:443/x"
-    // -> "shop.example". Anything unparseable is rejected, never guessed.
+    // Exact HTTPS origin only; refuse userinfo, paths, query, alternate
+    // ports, IP addresses and non-HTTPS schemes. Not a production egress guard.
     private static string? NormalizeHost(string? raw)
     {
-        if (string.IsNullOrWhiteSpace(raw)) return null;
-        var s = raw.Trim().ToLowerInvariant();
-        if (s.Contains("://")) s = s[(s.IndexOf("://", StringComparison.Ordinal) + 3)..];
-        s = s.Split('/')[0].Split('?')[0].Split('#')[0];
-        if (s.Contains('@')) s = s[(s.LastIndexOf('@') + 1)..];
-        if (s.Contains(':')) s = s[..s.IndexOf(':')];
-        if (s.Length == 0 || s.Contains(' ') || !s.Contains('.') ||
-            s.StartsWith('.') || s.EndsWith('.') || s.Contains(".."))
+        if (string.IsNullOrWhiteSpace(raw) || raw.Length > 253 ||
+            raw.Any(c => char.IsWhiteSpace(c) || char.IsControl(c) || c == '\\' || c == '%'))
             return null;
-        return s;
+        var value = raw.Contains("://", StringComparison.Ordinal) ? raw : "https://" + raw;
+        if (!Uri.TryCreate(value, UriKind.Absolute, out var uri) ||
+            uri.Scheme != Uri.UriSchemeHttps || !uri.IsDefaultPort ||
+            uri.HostNameType != UriHostNameType.Dns || uri.UserInfo.Length != 0 ||
+            uri.Query.Length != 0 || uri.Fragment.Length != 0 || uri.AbsolutePath != "/")
+            return null;
+        var host = uri.IdnHost.ToLowerInvariant();
+        if (!host.Contains('.') || host.EndsWith('.') || host.Contains(".."))
+            return null;
+        return host;
     }
 }

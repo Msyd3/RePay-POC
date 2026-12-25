@@ -14,10 +14,9 @@ namespace RePay.Vault;
 // this service, only when a single-use autofill grant is redeemed by the
 // filler role. Agent-facing views are masked metadata only.
 //
-// Real cards stay OFF: enrollment of a non-fixture PAN is rejected unless
-// RealCardsEnabled AND PciAttested are both set, which must not happen until
-// RePay completes PCI DSS attestation for this environment (see
-// docs/card-vault-pci.md). No real PAN has ever been entered into this code.
+// Fixture-only prototype. Real enrollment is not an available capability.
+// Managed key custody, durable authenticated capture, release review and actual
+// deployment attestation require a separate production implementation.
 
 public enum VaultRole { User, Agent, Filler, Proxy }
 
@@ -138,9 +137,11 @@ public sealed record CardVaultOptions
     // Fail startup rather than run a vault with weak/absent key custody.
     public void Validate(bool isProduction, IMasterKeyProvider? keys)
     {
+        // This is an unwired, in-memory prototype, not the production capture
+        // service. A boolean is not a PCI assessment or a deployment attestation.
+        if (RealCardsEnabled)
+            throw new InvalidOperationException("prototype_real_cards_disabled");
         if (!Enabled) return;
-        if (RealCardsEnabled && !PciAttested)
-            throw new InvalidOperationException("real_cards_require_pci_attestation");
         if (isProduction && keys is null)
             throw new InvalidOperationException("card_vault_master_key_required_in_production");
     }
@@ -166,6 +167,7 @@ public sealed partial class CardVaultService
     public CardVaultService(ICardVaultStore store, IMasterKeyProvider keys,
         CardVaultOptions options, Func<DateTimeOffset>? now = null)
     {
+        options.Validate(isProduction: false, keys);
         _store = store; _keys = keys; _options = options;
         _now = now ?? (() => DateTimeOffset.UtcNow);
     }
@@ -184,7 +186,7 @@ public sealed partial class CardVaultService
         var isFixture = FixturePans.Contains(digits);
         if (isFixture && !_options.TestFixturesEnabled)
             throw new InvalidOperationException("test_fixtures_disabled");
-        if (!isFixture && !(_options.RealCardsEnabled && _options.PciAttested))
+        if (!isFixture)
             throw new InvalidOperationException("real_cards_disabled");
         if (expiryMonth is < 1 or > 12 || expiryYear < _now().Year ||
             (expiryYear == _now().Year && expiryMonth < _now().Month))
@@ -237,7 +239,7 @@ public sealed partial class CardVaultService
             if (card is null || card.OwnerId != ownerId)
                 throw new InvalidOperationException("card_not_found");
             if (!card.AgentEnabled) throw new InvalidOperationException("agent_disabled_for_card");
-            if (amountMinor <= 0 || string.IsNullOrWhiteSpace(merchantId) || string.IsNullOrWhiteSpace(sessionId))
+            if (amountMinor <= 0 || !ValidCurrency(currency) || string.IsNullOrWhiteSpace(merchantId) || string.IsNullOrWhiteSpace(sessionId))
                 throw new ArgumentException("invalid_grant_binding");
             var raw = "grant_" + Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
             _grantsByHash[Hash(raw)] = new(cardId, merchantId, amountMinor, currency,
@@ -250,7 +252,7 @@ public sealed partial class CardVaultService
     // The only decryption path in the system: filler role, single-use,
     // bound to merchant+amount+session, 2-minute expiry, burned on misuse.
     public VaultFillPayload Redeem(VaultRole role, string rawGrant, string merchantId,
-        long amountMinor, string sessionId)
+        long amountMinor, string currency, string sessionId)
     {
         lock (_gate)
         {
@@ -269,12 +271,14 @@ public sealed partial class CardVaultService
                 Log("redeem_denied_expired", "filler", merchantId);
                 throw new InvalidOperationException("grant_expired");
             }
-            if (g.MerchantId != merchantId || g.AmountMinor != amountMinor || g.SessionId != sessionId)
+            if (g.MerchantId != merchantId || g.AmountMinor != amountMinor ||
+                g.Currency != currency || g.SessionId != sessionId)
             {
                 Log("redeem_denied_binding", "filler", merchantId);
                 throw new InvalidOperationException("grant_binding_mismatch");
             }
             var card = _store.Get(g.CardId) ?? throw new InvalidOperationException("card_not_found");
+            if (!card.AgentEnabled) throw new InvalidOperationException("agent_disabled_for_card");
             var pan = DecryptPan(card);
             Log("grant_redeemed", "filler", $"{merchantId} {amountMinor} {g.Currency}");
             return new VaultFillPayload(pan, $"{card.ExpiryMonth:00}/{card.ExpiryYear % 100:00}", card.Brand);
@@ -319,7 +323,10 @@ public sealed partial class CardVaultService
         {
             using var aes = new AesGcm(dek, card.Tag.Length);
             aes.Decrypt(card.Nonce, card.Ciphertext, card.Tag, plaintext, aad);
-            return Encoding.UTF8.GetString(plaintext);
+            var pan = Encoding.UTF8.GetString(plaintext);
+            if (!FixturePans.Contains(pan))
+                throw new CryptographicException("prototype_fixture_required");
+            return pan;
         }
         catch (CryptographicException)
         {
@@ -349,8 +356,11 @@ public sealed partial class CardVaultService
         }
         return sum % 10 == 0;
     }
+    private static bool ValidCurrency(string currency) =>
+        currency is { Length: 3 } && currency.All(c => c is >= 'A' and <= 'Z');
     private static string Brand(string digits) => digits switch
     {
+        "5297410000000002" => "mada",
         _ when digits.StartsWith("4") => "Visa",
         _ when digits.StartsWith("5") || digits.StartsWith("2") => "Mastercard",
         _ => "Card",
