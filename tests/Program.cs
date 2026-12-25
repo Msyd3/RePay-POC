@@ -708,6 +708,97 @@ Check(await registrationStore.VerifyWalletChallengeDetailedAsync(expiredChalleng
 Check(await registrationStore.VerifyWalletChallengeDetailedAsync(ConversationStore.NewWalletToken(),browserA,"654321",walletSession,walletNow.AddMinutes(2),default)=="invalid_challenge","Unknown challenge reason is invalid_challenge exactly");
 
 await WalletSecurityChecks.RunAsync(registrationStore,registeredId,registrationPhone,Check);
+
+// Session touch throttle, concurrent same-email registration, and duplicate
+// legacy contact-email migration. Direct SQLite reads/writes are synthetic
+// test fixtures only.
+{
+    var sqlitePath=Path.Combine(registrationDir,"repay.db");
+    async Task<string?> SqlScalar(string sql,params (string Name,string Value)[] parameters)
+    {
+        await using var connection=new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={sqlitePath}");
+        await connection.OpenAsync();
+        await using var command=connection.CreateCommand();command.CommandText=sql;
+        foreach(var parameter in parameters)command.Parameters.AddWithValue(parameter.Name,parameter.Value);
+        return await command.ExecuteScalarAsync() as string;
+    }
+    async Task SqlExec(string sql,params (string Name,string Value)[] parameters)
+    {
+        await using var connection=new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={sqlitePath}");
+        await connection.OpenAsync();
+        await using var command=connection.CreateCommand();command.CommandText=sql;
+        foreach(var parameter in parameters)command.Parameters.AddWithValue(parameter.Name,parameter.Value);
+        await command.ExecuteNonQueryAsync();
+    }
+    var touchPhone="9665"+Random.Shared.Next(10000000,99999999).ToString();
+    var touchBase=DateTimeOffset.UtcNow.AddDays(90);
+    var touchBrowser=ConversationStore.NewWalletToken();
+    var touchSession=ConversationStore.NewWalletToken();
+    var touchChallenge=ConversationStore.NewWalletToken();
+    Check(await registrationStore.CreateWalletChallengeAsync(touchChallenge,touchPhone,touchBrowser,"123456",touchBase,default),"Touch-throttle challenge created");
+    Check(await registrationStore.VerifyWalletChallengeAsync(touchChallenge,touchBrowser,"123456",touchSession,touchBase,default),"Touch-throttle session minted");
+    var lastSeenSql="SELECT last_seen FROM repay_wallet_session_activity WHERE token_hash=@token";
+    var initialSeen=await SqlScalar(lastSeenSql,("@token",ConversationStore.WalletHash(touchSession)));
+    Check(await registrationStore.ReadWalletSessionAsync(touchSession,touchBase.AddMinutes(5),default) is not null,"Session valid inside touch interval");
+    Check(await SqlScalar(lastSeenSql,("@token",ConversationStore.WalletHash(touchSession)))==initialSeen,"last_seen not rewritten inside touch interval");
+    Check(await registrationStore.ReadWalletSessionAsync(touchSession,touchBase.AddMinutes(11),default) is not null,"Session valid after touch interval");
+    var touchedSeen=await SqlScalar(lastSeenSql,("@token",ConversationStore.WalletHash(touchSession)));
+    Check(touchedSeen is not null&&DateTimeOffset.Parse(touchedSeen)==touchBase.AddMinutes(11),"last_seen updated once touch interval passes");
+    Check(WalletSecurity.SessionTouchInterval==TimeSpan.FromMinutes(10),"Session touch interval is ten minutes");
+
+    async Task<(WalletPrincipal Owner,string Session)> PhoneAccount(string phone,DateTimeOffset at)
+    {
+        var browser=ConversationStore.NewWalletToken();
+        var session=ConversationStore.NewWalletToken();
+        var challenge=ConversationStore.NewWalletToken();
+        Check(await registrationStore.CreateWalletChallengeAsync(challenge,phone,browser,"123456",at,default),"Race account challenge created");
+        Check(await registrationStore.VerifyWalletChallengeAsync(challenge,browser,"123456",session,at,default),"Race account session minted");
+        return ((await registrationStore.ReadWalletSessionAsync(session,at,default))!,session);
+    }
+    var raceAt=DateTimeOffset.UtcNow.AddDays(91);
+    var raceA=await PhoneAccount("9665"+Random.Shared.Next(10000000,99999999).ToString(),raceAt);
+    var raceB=await PhoneAccount("9665"+Random.Shared.Next(10000000,99999999).ToString(),raceAt);
+    var raceEmail="race-"+Guid.NewGuid().ToString("N")+"@example.com";
+    foreach(var race in new[]{raceA,raceB})
+        await SqlExec("INSERT INTO repay_wallet_pending_registrations(token_hash,email,created_at) VALUES(@token,@email,@at)",
+            ("@token",ConversationStore.WalletHash(race.Session)),("@email",raceEmail),("@at",raceAt.ToString("O")));
+    var raceResults=await Task.WhenAll(
+        registrationStore.CompleteWalletRegistrationDetailedAsync(raceA.Owner,raceA.Session,"سالم أحمد",raceEmail,"test-doc-v1",default),
+        registrationStore.CompleteWalletRegistrationDetailedAsync(raceB.Owner,raceB.Session,"علي محمد",raceEmail,"test-doc-v1",default));
+    Check(raceResults.Count(result=>result=="ok")==1&&raceResults.Count(result=>result=="already_registered")==1,"Concurrent same-email registration succeeds exactly once");
+    var raceWinner=raceResults[0]=="ok"?raceA.Owner:raceB.Owner;
+    Check((await registrationStore.FindWalletAccountByEmailAsync(raceEmail,default))?.UserId==raceWinner.UserId,"Verified email belongs to the registration winner");
+
+    var duplicateEmail="dup-"+Guid.NewGuid().ToString("N")+"@example.com";
+    var duplicateA=Guid.NewGuid().ToString("D");
+    var duplicateB=Guid.NewGuid().ToString("D");
+    await SqlExec("INSERT INTO repay_user_identities(user_id,phone,created_at) VALUES(@id,@phone,@at)",
+        ("@id",duplicateA),("@phone","9665"+Random.Shared.Next(10000000,99999999).ToString()),("@at","2030-01-01T00:00:00.0000000+00:00"));
+    await SqlExec("INSERT INTO repay_user_identities(user_id,phone,created_at) VALUES(@id,@phone,@at)",
+        ("@id",duplicateB),("@phone","9665"+Random.Shared.Next(10000000,99999999).ToString()),("@at","2030-01-02T00:00:00.0000000+00:00"));
+    await SqlExec("INSERT INTO repay_wallet_contact_emails(user_id,email,created_at,email_normalized) VALUES(@id,@email,@at,NULL)",
+        ("@id",duplicateA),("@email",duplicateEmail.ToUpperInvariant()),("@at","2030-01-01T00:00:00.0000000+00:00"));
+    await SqlExec("INSERT INTO repay_wallet_contact_emails(user_id,email,created_at,email_normalized) VALUES(@id,@email,@at,NULL)",
+        ("@id",duplicateB),("@email",duplicateEmail),("@at","2030-01-02T00:00:00.0000000+00:00"));
+    await registrationStore.InitializeWalletAsync();
+    await using(var countConnection=new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={sqlitePath}"))
+    {
+        await countConnection.OpenAsync();
+        await using var countCommand=countConnection.CreateCommand();
+        countCommand.CommandText="SELECT COUNT(*) FROM repay_wallet_contact_emails WHERE lower(trim(email))=@email";
+        countCommand.Parameters.AddWithValue("@email",duplicateEmail);
+        Check(Convert.ToInt64(await countCommand.ExecuteScalarAsync())==2,"Duplicate contact emails are preserved, never deleted at startup");
+    }
+    Check((await registrationStore.FindWalletAccountByEmailAsync(duplicateEmail,default))?.UserId==duplicateA,"Verified-email backfill keeps the earliest duplicate contact");
+    foreach(var duplicateId in new[]{duplicateA,duplicateB})
+    {
+        await SqlExec("DELETE FROM repay_wallet_verified_emails WHERE user_id=@id",("@id",duplicateId));
+        await SqlExec("DELETE FROM repay_wallet_contact_emails WHERE user_id=@id",("@id",duplicateId));
+        await SqlExec("DELETE FROM repay_wallet_linked_phones WHERE user_id=@id",("@id",duplicateId));
+        await SqlExec("DELETE FROM repay_user_identities WHERE user_id=@id",("@id",duplicateId));
+    }
+    await registrationStore.InitializeWalletAsync();
+}
 var pgEnvironment=Environment.GetEnvironmentVariable("REPAY_TEST_POSTGRES");
 if(!string.IsNullOrWhiteSpace(pgEnvironment))
 {

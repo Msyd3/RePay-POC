@@ -11,6 +11,10 @@ public static class WalletSecurity
     public static readonly TimeSpan SessionLifetime = TimeSpan.FromDays(30);
     public static readonly TimeSpan SessionIdleTimeout = TimeSpan.FromDays(30);
     public static readonly TimeSpan SplitSessionLifetime = TimeSpan.FromDays(30);
+    // Session activity (last_seen) is written at most this often per session;
+    // reads inside the interval validate without a database write. Idle and
+    // absolute expiry semantics are unchanged.
+    public static readonly TimeSpan SessionTouchInterval = TimeSpan.FromMinutes(10);
     public const int OtpSendsPerHour = 5;
     public const int OtpSendsPerDay = 15;
     // Paid SMS pilot caps across all phones and replicas, in addition to per-phone/IP limits.

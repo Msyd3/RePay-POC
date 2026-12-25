@@ -376,13 +376,18 @@ public sealed partial class ConversationStore(IOptions<RePayOptions> options, IH
         return new RegisteredUserProfile(state.Name!.Trim(), userId, await EnsurePublicIdAsync(db, null, userId, ct));
     }
 
-    private async Task SaveAsync(string phone, ConversationState state, CancellationToken ct,string? walletConsentVersion=null,string? walletContactEmail=null)
+    // Returns false only when wallet registration loses a uniqueness race
+    // (verified/contact email claimed by another account); the whole save,
+    // including the profile, rolls back in that case.
+    private async Task<bool> SaveAsync(string phone, ConversationState state, CancellationToken ct,string? walletConsentVersion=null,string? walletContactEmail=null,string? walletSessionToken=null)
     {
         await using var db = CreateConnection();
         await db.OpenAsync(ct);
         // Create the first identity and conversation atomically. Established
         // sessions reuse their directory ID without regenerating it on save.
         await using var tx = await db.BeginTransactionAsync(ct);
+        try
+        {
         var userId = state.UserId ?? await EnsureUserIdAsync(db, tx, phone, ct);
         var publicId = await EnsurePublicIdAsync(db, tx, userId, ct);
         await using var cmd = db.CreateCommand();
@@ -395,16 +400,38 @@ public sealed partial class ConversationStore(IOptions<RePayOptions> options, IH
         if(walletConsentVersion is not null)
         {
             if(walletContactEmail is null)throw new InvalidOperationException("Wallet registration requires an email.");
+            // The caller passes only the OTP-proven canonical email. Save it
+            // as both contact and verified in this transaction; a unique
+            // conflict with another account aborts the whole registration.
             // Account contact data stays out of conversation JSON/model context.
+            var canonicalEmail=walletContactEmail.Trim().ToLowerInvariant();
             cmd.Parameters.Clear();
-            cmd.CommandText=$"INSERT INTO {SchemaPrefix}repay_wallet_contact_emails(user_id,email,created_at) VALUES(@user,@email,@at) ON CONFLICT(user_id) DO NOTHING";
-            Add(cmd,"user",userId);Add(cmd,"email",walletContactEmail);Add(cmd,"at",WalletTime(DateTimeOffset.UtcNow));
+            cmd.CommandText=$"INSERT INTO {SchemaPrefix}repay_wallet_contact_emails(user_id,email,created_at,email_normalized) VALUES(@user,@email,@at,@email) ON CONFLICT(user_id) DO UPDATE SET email=excluded.email,created_at=excluded.created_at,email_normalized=excluded.email_normalized";
+            Add(cmd,"user",userId);Add(cmd,"email",canonicalEmail);Add(cmd,"at",WalletTime(DateTimeOffset.UtcNow));
             await cmd.ExecuteNonQueryAsync(ct);
+            cmd.Parameters.Clear();
+            cmd.CommandText=$"INSERT INTO {SchemaPrefix}repay_wallet_verified_emails(user_id,email,verified_at) VALUES(@user,@email,@at) ON CONFLICT(user_id) DO UPDATE SET email=excluded.email,verified_at=excluded.verified_at";
+            Add(cmd,"user",userId);Add(cmd,"email",canonicalEmail);Add(cmd,"at",WalletTime(DateTimeOffset.UtcNow));
+            await cmd.ExecuteNonQueryAsync(ct);
+            if(walletSessionToken is not null&&ValidWalletToken(walletSessionToken))
+            {
+                cmd.Parameters.Clear();
+                cmd.CommandText=$"DELETE FROM {SchemaPrefix}repay_wallet_pending_registrations WHERE token_hash=@token";
+                Add(cmd,"token",WalletHash(walletSessionToken));
+                await cmd.ExecuteNonQueryAsync(ct);
+            }
             await AppendWalletAuditAsync(db,tx,userId,"registration.legal.accepted:"+walletConsentVersion,DateTimeOffset.UtcNow,ct);
         }
         await tx.CommitAsync(ct);
         state.UserId = userId;
         state.PublicId = publicId;
+        return true;
+        }
+        catch(DbException ex) when(walletConsentVersion is not null&&IsUniqueViolation(ex))
+        {
+            await tx.RollbackAsync(ct);
+            return false;
+        }
     }
 
     public async Task PublishTransferReviewAsync(TransferReview review, DateTimeOffset expiresAt, CancellationToken ct)
@@ -492,8 +519,8 @@ public sealed partial class ConversationStore(IOptions<RePayOptions> options, IH
     public sealed class Session(ConversationStore store, string phone, ConversationState state, SemaphoreSlim gate) : IAsyncDisposable
     {
         public ConversationState State { get; } = state;
-        public Task SaveAsync(CancellationToken ct) => store.SaveAsync(phone, State, ct);
-        public Task SaveWalletRegistrationAsync(string legalVersion,string email,CancellationToken ct) => store.SaveAsync(phone,State,ct,legalVersion,email);
+        public async Task SaveAsync(CancellationToken ct) => await store.SaveAsync(phone, State, ct);
+        public Task<bool> SaveWalletRegistrationAsync(string legalVersion,string email,string? sessionToken,CancellationToken ct) => store.SaveAsync(phone,State,ct,legalVersion,email,sessionToken);
         public ValueTask DisposeAsync() { gate.Release(); return ValueTask.CompletedTask; }
     }
 }
