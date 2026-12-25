@@ -254,6 +254,8 @@ internal static class WalletSplitHttpChecks
         check(emailRequest.IsSuccessStatusCode&&mailTransport.Messages.Count==1&&smsTransport.Messages.Count==3,"Email login sends via Resend only, no SMS");
         var emailCode=Regex.Match(mailTransport.Messages[0].GetProperty("text").GetString()!,@"رمز التحقق ([0-9]{6})").Groups[1].Value;
         check(emailCode.Length==6&&mailTransport.ValidEnvelope,"Resend request pinned HTTPS, bearer, sender and single recipient");
+        var emailHtml=mailTransport.Messages[0].GetProperty("html").GetString()!;
+        check(emailHtml.Contains("dir=\"rtl\"")&&emailHtml.Contains(emailCode)&&!emailHtml.Contains("#008cff")&&emailHtml.Contains("#000000")&&emailHtml.Contains("repay-logo.png")&&emailHtml.Contains("لا تشارك")&&emailHtml.Contains("hi@repay.sa")&&emailHtml.Contains("repay.sa"),"Resend email uses the Arabic RTL RePay template with validity and do-not-share warning");
         using(var emailResend=await Send(HttpMethod.Post,"/api/auth/otp/resend",emailLogin.Token,emailLogin.Csrf,new{challengeId=emailId}))
         {
             var body=await emailResend.Content.ReadFromJsonAsync<JsonElement>();
@@ -305,38 +307,19 @@ internal static class WalletSplitHttpChecks
         }
         var phoneOnly=await Bootstrap();
         using(var phoneRequest=await Send(HttpMethod.Post,"/api/auth/otp/request",phoneOnly.Token,phoneOnly.Csrf,new{phone}))
-            check(phoneRequest.IsSuccessStatusCode&&smsTransport.Messages.Count==4&&mailTransport.Messages.Count==2,"Phone-only login still uses Bevatel exactly as before");
+            check(phoneRequest.IsSuccessStatusCode&&smsTransport.Messages.Count==4&&mailTransport.Messages.Count==3,"Phone-only login still uses Bevatel exactly as before");
         wrapped.Value=new RePayOptions { WalletAuthEnabled=true,WalletSplitFrontendEnabled=true,WalletOtpProvider="disabled",DatabaseConnectionString=pg };
         using(var disabledSms=await Send(HttpMethod.Post,"/api/auth/otp/request",refusal.Token,refusal.Csrf,new{phone="966500000088"}))
-            check(disabledSms.StatusCode==HttpStatusCode.ServiceUnavailable&&smsTransport.Messages.Count==3,"Disabled delivery fails closed");
-        // Preview is scoped to one configured number and a short window. It
-        // neither sends an SMS nor upgrades the anonymous token.
-        wrapped.Value=new RePayOptions { WalletAuthEnabled=true,WalletSplitFrontendEnabled=true,WalletOtpProvider="disabled",DatabaseConnectionString=pg,
-            WalletPreviewPhone=phone,WalletPreviewUntilUtc=DateTimeOffset.UtcNow.AddHours(2).ToString("yyyy-MM-dd'T'HH:mm:ss'Z'") };
+            check(disabledSms.StatusCode==HttpStatusCode.ServiceUnavailable&&smsTransport.Messages.Count==4,"Disabled delivery fails closed");
+        // Trial preview mode is removed: a legacy allowPreview field is
+        // ignored, no sample code is issued, and its verify route is gone.
         var sandbox=await Bootstrap();
-        using(var otherPhone=await Send(HttpMethod.Post,"/api/auth/otp/request",sandbox.Token,sandbox.Csrf,new{phone="966500000099",allowPreview=true}))
-            check(otherPhone.StatusCode==HttpStatusCode.ServiceUnavailable,"Preview cannot be requested for any other phone");
-        using(var realRequest=await Send(HttpMethod.Post,"/api/auth/otp/request",sandbox.Token,sandbox.Csrf,new{phone}))
-            check(realRequest.StatusCode==HttpStatusCode.ServiceUnavailable,"Normal OTP must never fall back to the sample code");
-        using var sample=await Send(HttpMethod.Post,"/api/auth/otp/request",sandbox.Token,sandbox.Csrf,new{phone,allowPreview=true});
-        var sampleResponse=await sample.Content.ReadFromJsonAsync<JsonElement>();
-        var sampleId=sampleResponse.GetProperty("challengeId").GetString()!;
-        check(sample.IsSuccessStatusCode&&sampleResponse.GetProperty("status").GetString()=="preview_challenge"&&smsTransport.Messages.Count==3,"Allowlisted preview needs no SMS");
-        using(var bypass=await Send(HttpMethod.Post,"/api/auth/otp/verify",sandbox.Token,sandbox.Csrf,new{challengeId=sampleId,code="123456"}))
-            check(bypass.StatusCode==HttpStatusCode.Unauthorized,"Preview challenge is rejected by real authentication");
-        using(var wrong=await Send(HttpMethod.Post,"/api/auth/otp/preview-verify",sandbox.Token,sandbox.Csrf,new{challengeId=sampleId,code="000000"}))
-            check(wrong.StatusCode==HttpStatusCode.Unauthorized,"Wrong sample code is rejected");
-        using(var cross=await Send(HttpMethod.Post,"/api/auth/otp/preview-verify",refusal.Token,refusal.Csrf,new{challengeId=sampleId,code="123456"}))
-            check(cross.StatusCode==HttpStatusCode.Unauthorized,"Sample challenge is bound to the originating browser");
-        using(var previewVerified=await Send(HttpMethod.Post,"/api/auth/otp/preview-verify",sandbox.Token,sandbox.Csrf,new{challengeId=sampleId,code="123456"}))
-        {
-            var response=await previewVerified.Content.ReadFromJsonAsync<JsonElement>();
-            check(previewVerified.IsSuccessStatusCode&&response.GetProperty("status").GetString()=="preview_verified"&&!response.TryGetProperty("sessionToken",out _)&&!previewVerified.Headers.Contains("Set-Cookie"),"Preview never returns real authenticated credentials");
-        }
-        using(var repeat=await Send(HttpMethod.Post,"/api/auth/otp/preview-verify",sandbox.Token,sandbox.Csrf,new{challengeId=sampleId,code="123456"}))
-            check(repeat.StatusCode==HttpStatusCode.Unauthorized,"Sample challenge can only be verified once");
+        using(var legacyField=await Send(HttpMethod.Post,"/api/auth/otp/request",sandbox.Token,sandbox.Csrf,new{phone,allowPreview=true}))
+            check(legacyField.StatusCode==HttpStatusCode.ServiceUnavailable&&smsTransport.Messages.Count==4&&mailTransport.Messages.Count==3,"Removed trial mode issues no challenge and sends nothing");
+        using(var goneRoute=await Send(HttpMethod.Post,"/api/auth/otp/preview-verify",sandbox.Token,sandbox.Csrf,new{challengeId=ConversationStore.NewWalletToken(),code="123456"}))
+            check(goneRoute.StatusCode==HttpStatusCode.NotFound,"Removed trial verify route returns 404");
         using(var inaccessible=await Send(HttpMethod.Get,"/api/profile",sandbox.Token))
-            check(inaccessible.StatusCode==HttpStatusCode.Unauthorized,"Preview cannot read real profile");
+            check(inaccessible.StatusCode==HttpStatusCode.Unauthorized,"Anonymous token still cannot read real profile");
         await app.StopAsync();
     }
 

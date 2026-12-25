@@ -1,7 +1,6 @@
 using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 using System.Text.Json.Serialization;
-using System.Globalization;
 using Microsoft.Extensions.Options;
 
 namespace RePay.WhatsAppPoc.Services;
@@ -37,7 +36,7 @@ public static class WalletEndpoints
         value=value[1..];
         return Regex.IsMatch(value,@"^[1-9][0-9]{7,14}$")?value:null;
     }
-    private static async Task<IResult> EmailChallenge(string phone,string email,string token,ConversationStore db,ResendOtpClient mail,RePayOptions options,CancellationToken ct)
+    private static async Task<IResult> EmailChallenge(string phone,string email,string token,ConversationStore db,ResendOtpClient mail,RePayOptions options,CancellationToken ct,string? language=null)
     {
         if(!EmailAvailable(options))return Results.StatusCode(503);
         var id=ConversationStore.NewWalletToken();
@@ -52,7 +51,7 @@ public static class WalletEndpoints
         }
         try
         {
-            if(!await mail.SendAsync(email,code,await db.FindByMobileAsync(phone,ct) is not null,ct))return Results.StatusCode(503);
+            if(!await mail.SendAsync(email,code,await db.FindByMobileAsync(phone,ct) is not null,ct,language))return Results.StatusCode(503);
         }
         catch(HttpRequestException){return Results.StatusCode(503);}
         catch(OperationCanceledException) when(!ct.IsCancellationRequested){return Results.StatusCode(503);}
@@ -97,46 +96,6 @@ public static class WalletEndpoints
         return Results.Ok(new{status="sent",challengeId=id});
     }
 
-    // Separate, in-memory challenges for synthetic UI data ONLY. These IDs are
-    // never inserted into the real OTP store and cannot create wallet sessions.
-    private sealed record PreviewChallenge(string BrowserMac, DateTimeOffset Expires, int Attempts);
-    private static readonly object PreviewLock=new();
-    private static readonly Dictionary<string,PreviewChallenge> PreviewChallenges=new();
-    private static bool PreviewWindow(RePayOptions options,DateTimeOffset now,out DateTimeOffset until) =>
-        DateTimeOffset.TryParseExact(options.WalletPreviewUntilUtc,"yyyy-MM-dd'T'HH:mm:ss'Z'",CultureInfo.InvariantCulture,
-            DateTimeStyles.AssumeUniversal|DateTimeStyles.AdjustToUniversal,out until)
-        && until>now && until<=now.AddDays(7) && Normalize(options.WalletPreviewPhone) is not null;
-    private static bool IsPreviewPhone(string phone,RePayOptions options,DateTimeOffset now)=>
-        PreviewWindow(options,now,out _) && string.Equals(phone,Normalize(options.WalletPreviewPhone),StringComparison.Ordinal);
-    private static string? IssuePreview(string token,RePayOptions options,DateTimeOffset now)
-    {
-        if(!PreviewWindow(options,now,out var until))return null;
-        var mac=ConversationStore.WalletMac(token,"wallet-ui-preview");
-        lock(PreviewLock)
-        {
-            foreach(var entry in PreviewChallenges.Where(e=>e.Value.Expires<=now||e.Value.BrowserMac==mac).ToArray())
-                PreviewChallenges.Remove(entry.Key);
-            if(PreviewChallenges.Count>=256)return null;
-            var id=ConversationStore.NewWalletToken();
-            var expires=now.AddMinutes(5);
-            PreviewChallenges[id]=new(mac,expires<until?expires:until,0);
-            return id;
-        }
-    }
-    private static bool VerifyPreview(string id,string token,string code,RePayOptions options,DateTimeOffset now)
-    {
-        if(!PreviewWindow(options,now,out _))return false;
-        lock(PreviewLock)
-        {
-            if(!PreviewChallenges.TryGetValue(id,out var challenge)||challenge.Expires<=now||
-                !ConversationStore.WalletEqual(challenge.BrowserMac,ConversationStore.WalletMac(token,"wallet-ui-preview")))return false;
-            if(code=="123456"){PreviewChallenges.Remove(id);return true;}
-            if(challenge.Attempts>=4)PreviewChallenges.Remove(id);
-            else PreviewChallenges[id]=challenge with {Attempts=challenge.Attempts+1};
-            return false;
-        }
-    }
-
     public static void MapWalletApi(this WebApplication app)
     {
         var routes=app.MapGroup("/api");
@@ -170,7 +129,6 @@ public static class WalletEndpoints
             ctx.Response.Headers.CacheControl="no-store";var token=Token(ctx,options.Value);
             if(!Enabled(ctx,options.Value,db))return Results.StatusCode(503);
             if(!Csrf(ctx,options.Value,token))return Results.StatusCode(403);
-            var now=DateTimeOffset.UtcNow;
             if(!string.IsNullOrWhiteSpace(request.Email))
             {
                 if(!WalletRegistrationName.TryValidateEmail(request.Email,out var email))return Results.BadRequest();
@@ -181,23 +139,16 @@ public static class WalletEndpoints
                     // gets the same generic response, with nothing sent.
                     var account=await db.FindWalletByEmailAsync(email,ct);
                     if(account is null)return Results.Ok(new{status="sent",challengeId=ConversationStore.NewWalletToken()});
-                    return await EmailChallenge(account.Value.Phone,account.Value.Email,token!,db,mail,options.Value,ct);
+                    return await EmailChallenge(account.Value.Phone,account.Value.Email,token!,db,mail,options.Value,ct,request.Language);
                 }
                 // Signup: code goes to the provided email, challenge to phone.
                 var signupPhone=NormalizeE164(request.Phone);
                 if(signupPhone is null)return Results.BadRequest();
                 if(await db.WalletRegisteredAsync(signupPhone,email,ct))return Results.Ok(new{status="already_registered"});
-                return await EmailChallenge(signupPhone,email,token!,db,mail,options.Value,ct);
+                return await EmailChallenge(signupPhone,email,token!,db,mail,options.Value,ct,request.Language);
             }
             var p=Normalize(request.Phone);
             if(p is null)return Results.BadRequest();
-            if(request.AllowPreview==true&&IsPreviewPhone(p,options.Value,now))
-            {
-                // A real authenticated token cannot enter the UI preview path.
-                if(await db.ReadWalletSessionAsync(token!,now,ct) is not null)return Results.StatusCode(403);
-                var previewId=IssuePreview(token!,options.Value,now);
-                return previewId is null?Results.StatusCode(429):Results.Ok(new{status="preview_challenge",challengeId=previewId});
-            }
             return await Challenge(p,token!,db,channel,sms,options.Value,ct);
         }).RequireRateLimiting("wallet-otp-send");
         routes.MapPost("/auth/otp/resend",async (WalletChallenge request,HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db,MetaWhatsAppClient channel,BevatelOtpClient sms,ResendOtpClient mail,CancellationToken ct)=>{
@@ -209,7 +160,7 @@ public static class WalletEndpoints
             var target=await db.WalletChallengeTargetAsync(request.ChallengeId!,token!,DateTimeOffset.UtcNow,ct,requireSmsAcceptance:IsBevatelOtp(options.Value));
             if(target is null)return IsBevatelOtp(options.Value)?Results.StatusCode(429):Results.Ok(new{status="sent",challengeId=ConversationStore.NewWalletToken()});
             // Resend on the same channel the challenge was accepted on.
-            if(target.Value.Email is not null)return await EmailChallenge(target.Value.Phone,target.Value.Email,token!,db,mail,options.Value,ct);
+            if(target.Value.Email is not null)return await EmailChallenge(target.Value.Phone,target.Value.Email,token!,db,mail,options.Value,ct,request.Language);
             return await Challenge(target.Value.Phone,token!,db,channel,sms,options.Value,ct);
         }).RequireRateLimiting("wallet-otp-send");
         routes.MapPost("/auth/otp/verify",async (WalletVerification request,HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db,CancellationToken ct)=>{
@@ -222,18 +173,6 @@ public static class WalletEndpoints
             if(!await db.VerifyWalletChallengeAsync(request.ChallengeId!,token!,request.Code!,next,DateTimeOffset.UtcNow,ct,split,requireSmsAcceptance:IsBevatelOtp(options.Value)))return Results.Unauthorized();
             if(split)return Results.Ok(new{status="verified",sessionToken=next});
             SetCookie(ctx,next,WalletSecurity.SessionLifetime);return Results.Ok(new{status="verified"});
-        }).RequireRateLimiting("wallet-otp-verify");
-        // Deliberately separate from real OTP verification: response has NO
-        // cookie, bearer, identity, DB write, or permission to access wallet APIs.
-        routes.MapPost("/auth/otp/preview-verify",async (WalletVerification request,HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db,CancellationToken ct)=>{
-            ctx.Response.Headers.CacheControl="no-store";var token=Token(ctx,options.Value);
-            if(!Enabled(ctx,options.Value,db))return Results.StatusCode(503);
-            if(!Csrf(ctx,options.Value,token))return Results.StatusCode(403);
-            if(!ConversationStore.ValidWalletToken(request.ChallengeId)||!ValidCode(request.Code))return Results.BadRequest();
-            var now=DateTimeOffset.UtcNow;
-            if(await db.ReadWalletSessionAsync(token!,now,ct) is not null)return Results.StatusCode(403);
-            if(!VerifyPreview(request.ChallengeId!,token!,request.Code!,options.Value,now))return Results.Unauthorized();
-            return Results.Ok(new{status="preview_verified"});
         }).RequireRateLimiting("wallet-otp-verify");
         routes.MapGet("/profile",async (HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db,CancellationToken ct)=>{
             ctx.Response.Headers.CacheControl="no-store";
@@ -261,7 +200,7 @@ public static class WalletEndpoints
             if(!EmailAvailable(options.Value))return Results.StatusCode(503);
             var existing=await db.FindWalletByEmailAsync(email,ct);
             if(existing is not null&&existing.Value.Phone!=owner.Phone)return Results.Ok(new{status="already_registered"});
-            return await EmailChallenge(owner.Phone,email,token!,db,mail,options.Value,ct);
+            return await EmailChallenge(owner.Phone,email,token!,db,mail,options.Value,ct,request.Language);
         }).RequireRateLimiting("wallet-otp-send");
         routes.MapPost("/profile/email/verify",async (WalletVerification request,HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db,CancellationToken ct)=>{
             ctx.Response.Headers.CacheControl="no-store";var token=Token(ctx,options.Value);
@@ -386,11 +325,11 @@ public static class WalletEndpoints
     public sealed record WalletTestCardRemoval(string? Id);
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     public sealed record WalletTestCardAgentPreference(string? Id, bool? Enabled);
-    public sealed record WalletPhone(string? Phone,bool? AllowPreview=null,string? Email=null);
+    public sealed record WalletPhone(string? Phone,string? Email=null,string? Language=null);
     public sealed record WalletCheck(string? Email=null,string? Phone=null);
-    public sealed record WalletChallenge(string? ChallengeId);
+    public sealed record WalletChallenge(string? ChallengeId,string? Language=null);
     public sealed record WalletVerification(string? ChallengeId,string? Code);
-    public sealed record WalletEmailChange(string? Email);
+    public sealed record WalletEmailChange(string? Email,string? Language=null);
     public sealed record WalletProfilePatch(string? FullName,WalletAvatar? Avatar);
 }
 

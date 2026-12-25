@@ -17,9 +17,6 @@ public sealed class RePayOptions
     public string WalletVaultSandboxBridgeKey { get; init; } = "";
     // Wallet verification is independent of the WhatsApp conversation transport.
     public string WalletOtpProvider { get; init; } = "disabled";
-    // Optional, expiring UI-only preview for one tester. Never authenticates a wallet identity.
-    public string WalletPreviewPhone { get; init; } = "";
-    public string WalletPreviewUntilUtc { get; init; } = "";
     public string WalletBevatelApiKey { get; init; } = "";
     public string WalletBevatelSenderId { get; init; } = "";
     // Separate opt-in email OTP setup (Resend). Independent of the SMS
