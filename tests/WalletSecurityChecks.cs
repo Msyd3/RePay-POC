@@ -63,6 +63,8 @@ internal static class WalletSecurityChecks
         var validator=new RePayOptionsValidator();
         check(validator.Validate(null,new RePayOptions {WalletAuthEnabled=true,WalletOtpProvider="bevatel",DatabaseConnectionString="test-db"}).Failed,"Bevatel enable requires key and sender");
         check(validator.Validate(null,new RePayOptions {WalletAuthEnabled=true,WalletOtpProvider="bevatel",DatabaseConnectionString="test-db",WalletBevatelApiKey="test-only-credential",WalletBevatelSenderId="RePayTest"}).Succeeded,"Bevatel authentication does not depend on Meta credentials");
+        check(validator.Validate(null,new RePayOptions {WalletAuthEnabled=true,WalletEmailOtpEnabled=true,DatabaseConnectionString="test-db"}).Failed,"Email OTP enable requires Resend key");
+        check(validator.Validate(null,new RePayOptions {WalletAuthEnabled=true,WalletEmailOtpEnabled=true,DatabaseConnectionString="test-db",WalletResendApiKey="test-only-resend-key"}).Succeeded,"Email OTP is independent of SMS provider selection");
         // For the isolated test database, exhaust the durable shared quota with
         // different phones. No actual SMS transport is used in this check.
         var paidTime=now.AddYears(1);

@@ -14,6 +14,9 @@ public static class ServiceRegistration
         services.AddHttpClient<BevatelOtpClient>(client => client.Timeout=TimeSpan.FromSeconds(10))
             .RemoveAllLoggers().ConfigurePrimaryHttpMessageHandler(() =>
                 new HttpClientHandler { AllowAutoRedirect=false, UseCookies=false });
+        services.AddHttpClient<ResendOtpClient>(client => client.Timeout=TimeSpan.FromSeconds(10))
+            .RemoveAllLoggers().ConfigurePrimaryHttpMessageHandler(() =>
+                new HttpClientHandler { AllowAutoRedirect=false, UseCookies=false });
         services.AddHttpClient<VaultSandboxClient>(client =>
         {
             client.Timeout=TimeSpan.FromSeconds(8);

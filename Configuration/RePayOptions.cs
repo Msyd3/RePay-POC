@@ -22,6 +22,11 @@ public sealed class RePayOptions
     public string WalletPreviewUntilUtc { get; init; } = "";
     public string WalletBevatelApiKey { get; init; } = "";
     public string WalletBevatelSenderId { get; init; } = "";
+    // Separate opt-in email OTP setup (Resend). Independent of the SMS
+    // provider above: enabling it never changes Bevatel/Meta delivery.
+    public bool WalletEmailOtpEnabled { get; init; }
+    public string WalletResendApiKey { get; init; } = "";
+    public string WalletEmailFrom { get; init; } = "RePay <no-reply@repay.sa>";
     public string WalletOtpTemplateName { get; init; } = "";
     public string WalletOtpTemplateLanguage { get; init; } = "ar";
     // Opt-in read/profile pilot for GitHub Pages. No cross-site cookies or payment execution.
