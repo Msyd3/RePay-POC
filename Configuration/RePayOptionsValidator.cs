@@ -27,6 +27,8 @@ public sealed class RePayOptionsValidator : IValidateOptions<RePayOptions>
         if (string.Equals(options.WalletOtpProvider,"bevatel",StringComparison.OrdinalIgnoreCase)
             && !BevatelOtpClient.IsConfigured(options))
             errors.Add("Bevatel verification requires a configured API key and approved sender ID.");
+        if (options.WalletSubscriptionSearchEnabled && !WalletSubscriptionSearchClient.IsConfigured(options))
+            errors.Add("Subscription search requires a configured Firecrawl API key.");
         if (options.WalletEmailOtpEnabled && !ResendOtpClient.IsConfigured(options))
             errors.Add("Email verification requires a configured Resend API key and sender address.");
         if (options.WalletSplitFrontendEnabled)

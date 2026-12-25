@@ -43,6 +43,7 @@ public sealed partial class ConversationStore
         var quote=new WalletApproval(Guid.NewGuid().ToString("N"),ownerId,merchantId,merchantName,amountMinor,currency,
             Guid.NewGuid().ToString("N"),"pending",now+lifetime);
         await using var db=CreateConnection();await db.OpenAsync(ct);await using var tx=await db.BeginTransactionAsync(ct);
+        if(!await LockWalletAccountAsync(db,tx,ownerId,ct)||await PendingDeletionAsync(db,tx,ownerId,ct) is not null)throw new InvalidOperationException("Approval owner unavailable.");
         await using var cmd=db.CreateCommand();cmd.Transaction=tx;
         cmd.CommandText=$"""
             INSERT INTO {SchemaPrefix}repay_wallet_payment_approvals
@@ -64,7 +65,7 @@ public sealed partial class ConversationStore
         await using var db=CreateConnection();await db.OpenAsync(ct);await using var cmd=db.CreateCommand();
         cmd.CommandText=$"""
             SELECT id,owner_id,merchant_id,merchant_name,amount_minor,currency,quote_version,status,expires_at
-            FROM {SchemaPrefix}repay_wallet_payment_approvals WHERE id=@id AND owner_id=@owner AND expires_at>@now
+            FROM {SchemaPrefix}repay_wallet_payment_approvals WHERE id=@id AND owner_id=@owner AND expires_at>@now AND NOT EXISTS (SELECT 1 FROM {SchemaPrefix}repay_wallet_deletion_requests WHERE user_id=@owner)
             """;
         Add(cmd,"id",id);Add(cmd,"owner",ownerId);Add(cmd,"now",WalletTime(now));
         await using var r=await cmd.ExecuteReaderAsync(ct);
@@ -91,6 +92,7 @@ public sealed partial class ConversationStore
         if(!WalletSecurity.IsOpaqueReviewId(id)||!WalletSecurity.IsOpaqueReviewId(quote.QuoteVersion)
             ||quote.AmountMinor<=0||quote.Currency!="SAR"||string.IsNullOrWhiteSpace(quote.MerchantId))return false;
         await using var db=CreateConnection();await db.OpenAsync(ct);await using var tx=await db.BeginTransactionAsync(ct);
+        if(!await LockWalletAccountAsync(db,tx,ownerId,ct)||await PendingDeletionAsync(db,tx,ownerId,ct) is not null)return false;
         await using var cmd=db.CreateCommand();cmd.Transaction=tx;
         var dateColumn=next=="consumed"?"consumed_at":"decided_at"; // only two internal constants
         cmd.CommandText=$"""

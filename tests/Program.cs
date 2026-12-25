@@ -799,6 +799,7 @@ await WalletSecurityChecks.RunAsync(registrationStore,registeredId,registrationP
     }
     await registrationStore.InitializeWalletAsync();
 }
+await WalletDeletionChecks.RunAsync(registrationStore,Check);
 var pgEnvironment=Environment.GetEnvironmentVariable("REPAY_TEST_POSTGRES");
 if(!string.IsNullOrWhiteSpace(pgEnvironment))
 {
@@ -815,6 +816,7 @@ if(!string.IsNullOrWhiteSpace(pgEnvironment))
     Check((await pgStore.FindByMobileAsync(pgPhone,default))?.PublicId==pgUser?.PublicId,"Public ID survives repeat migration");
     await WalletSplitHttpChecks.RunAsync(pgStore,pgEnvironment,pgPhone,Check);
     await WalletSecurityChecks.RunAsync(pgStore,pgUser!.UserId,pgPhone,Check);
+    await WalletDeletionChecks.RunAsync(pgStore,Check);
     Console.WriteLine("PASS PostgreSQL wallet security and atomic approval checks");
 }
 Console.WriteLine("All conversation, analytics and wallet identity checks passed");
