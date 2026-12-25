@@ -334,6 +334,10 @@ public static class WalletEndpoints
             if(NormalizeE164(request.Phone) is {} typedPhone)await db.SavePendingWalletPhoneAsync(owner.UserId,typedPhone,ct);
             var profile=await db.ReadWalletProfileAsync(owner,ct);return profile is null?Results.Unauthorized():Results.Ok(PublicProfile(profile));
         }).RequireRateLimiting("wallet-auth");
+        // Test-card fixtures only, identical contract on both backends:
+        // list/add/remove/primary/agent, masked metadata with
+        // isPrimary/agentEnabled/isTest. Request records disallow unmapped
+        // members, so a PAN/CVV field is rejected before any store is hit.
         routes.MapGet("/wallet/test-cards",async (HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db,VaultSandboxClient vault,CancellationToken ct)=>{
             ctx.Response.Headers.CacheControl="no-store";
             if(!Enabled(ctx,options.Value,db)||!options.Value.WalletTestCardsEnabled)return Results.NotFound();
@@ -349,9 +353,9 @@ public static class WalletEndpoints
             if(!Csrf(ctx,options.Value,token))return Results.StatusCode(403);
             var owner=await db.ReadWalletSessionAsync(token!,DateTimeOffset.UtcNow,ct);if(owner is null)return Results.Unauthorized();
             if((await db.ReadWalletProfileAsync(owner,ct)) is not {RegistrationRequired:false})return Results.StatusCode(403);
-            if(!ConversationStore.ValidTestCardFixture(request.Fixture))return Results.BadRequest();
+            if(!ConversationStore.ValidTestCardFixture(request.Fixture))return Reason("invalid_fixture",400,field:"fixture");
             if(options.Value.WalletVaultSandboxEnabled)return await vault.ExecuteAsync(owner.UserId,"add",ct,fixture:request.Fixture);
-            return await db.AddWalletTestCardAsync(owner.UserId,request.Fixture!,ct)?Results.NoContent():Results.Conflict();
+            return await db.AddWalletTestCardAsync(owner.UserId,request.Fixture!,ct)?Results.NoContent():Reason("duplicate_card",409,field:"fixture");
         }).RequireRateLimiting("wallet-auth");
         routes.MapPost("/wallet/test-cards/remove",async (WalletTestCardRemoval request,HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db,VaultSandboxClient vault,CancellationToken ct)=>{
             ctx.Response.Headers.CacheControl="no-store";var token=Token(ctx,options.Value);
@@ -359,27 +363,30 @@ public static class WalletEndpoints
             if(!Csrf(ctx,options.Value,token))return Results.StatusCode(403);
             var owner=await db.ReadWalletSessionAsync(token!,DateTimeOffset.UtcNow,ct);if(owner is null)return Results.Unauthorized();
             if((await db.ReadWalletProfileAsync(owner,ct)) is not {RegistrationRequired:false})return Results.StatusCode(403);
-            if(!WalletSecurity.IsOpaqueReviewId(request.Id??""))return Results.BadRequest();
+            if(!WalletSecurity.IsOpaqueReviewId(request.Id??""))return Reason("invalid_card_id",400,field:"id");
             if(options.Value.WalletVaultSandboxEnabled)return await vault.ExecuteAsync(owner.UserId,"remove",ct,card:request.Id);
-            return await db.RemoveWalletTestCardAsync(owner.UserId,request.Id!,ct)?Results.NoContent():Results.NotFound();
+            return await db.RemoveWalletTestCardAsync(owner.UserId,request.Id!,ct)?Results.NoContent():Reason("card_not_found",404,field:"id");
         }).RequireRateLimiting("wallet-auth");
         routes.MapPost("/wallet/test-cards/primary",async (WalletTestCardRemoval request,HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db,VaultSandboxClient vault,CancellationToken ct)=>{
             ctx.Response.Headers.CacheControl="no-store";var token=Token(ctx,options.Value);
-            if(!Enabled(ctx,options.Value,db)||!options.Value.WalletTestCardsEnabled||!options.Value.WalletVaultSandboxEnabled)return Results.NotFound();
+            if(!Enabled(ctx,options.Value,db)||!options.Value.WalletTestCardsEnabled)return Results.NotFound();
             if(!Csrf(ctx,options.Value,token))return Results.StatusCode(403);
             var owner=await db.ReadWalletSessionAsync(token!,DateTimeOffset.UtcNow,ct);if(owner is null)return Results.Unauthorized();
             if((await db.ReadWalletProfileAsync(owner,ct)) is not {RegistrationRequired:false})return Results.StatusCode(403);
-            if(!WalletSecurity.IsOpaqueReviewId(request.Id??""))return Results.BadRequest();
-            return await vault.ExecuteAsync(owner.UserId,"primary",ct,card:request.Id);
+            if(!WalletSecurity.IsOpaqueReviewId(request.Id??""))return Reason("invalid_card_id",400,field:"id");
+            if(options.Value.WalletVaultSandboxEnabled)return await vault.ExecuteAsync(owner.UserId,"primary",ct,card:request.Id);
+            return await db.SetWalletTestCardPrimaryAsync(owner.UserId,request.Id!,ct)?Results.NoContent():Reason("card_not_found",404,field:"id");
         }).RequireRateLimiting("wallet-auth");
         routes.MapPost("/wallet/test-cards/agent",async (WalletTestCardAgentPreference request,HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db,VaultSandboxClient vault,CancellationToken ct)=>{
             ctx.Response.Headers.CacheControl="no-store";var token=Token(ctx,options.Value);
-            if(!Enabled(ctx,options.Value,db)||!options.Value.WalletTestCardsEnabled||!options.Value.WalletVaultSandboxEnabled)return Results.NotFound();
+            if(!Enabled(ctx,options.Value,db)||!options.Value.WalletTestCardsEnabled)return Results.NotFound();
             if(!Csrf(ctx,options.Value,token))return Results.StatusCode(403);
             var owner=await db.ReadWalletSessionAsync(token!,DateTimeOffset.UtcNow,ct);if(owner is null)return Results.Unauthorized();
             if((await db.ReadWalletProfileAsync(owner,ct)) is not {RegistrationRequired:false})return Results.StatusCode(403);
-            if(!WalletSecurity.IsOpaqueReviewId(request.Id??"")||request.Enabled is null)return Results.BadRequest();
-            return await vault.ExecuteAsync(owner.UserId,"agent",ct,card:request.Id,enabled:request.Enabled);
+            if(!WalletSecurity.IsOpaqueReviewId(request.Id??""))return Reason("invalid_card_id",400,field:"id");
+            if(request.Enabled is null)return Reason("invalid_format",400,field:"enabled");
+            if(options.Value.WalletVaultSandboxEnabled)return await vault.ExecuteAsync(owner.UserId,"agent",ct,card:request.Id,enabled:request.Enabled);
+            return await db.SetWalletTestCardAgentEnabledAsync(owner.UserId,request.Id!,request.Enabled.Value,ct)?Results.NoContent():Reason("card_not_found",404,field:"id");
         }).RequireRateLimiting("wallet-auth");
         routes.MapGet("/wallet/transfer-reviews/{id}",async (string id,HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db,CancellationToken ct)=>{
             ctx.Response.Headers.CacheControl="no-store";
