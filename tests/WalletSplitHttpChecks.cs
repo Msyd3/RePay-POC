@@ -188,12 +188,14 @@ internal static class WalletSplitHttpChecks
             check((await otherProfile.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("email").ValueKind==JsonValueKind.Null,"Other account cannot see contact email");
         var sameAccount=await db.FindWalletAccountByEmailAsync("person@example.com",default);
         check(firstAccount is not null&&sameAccount?.UserId==firstAccount.Value.UserId,"Existing identity survives registration retry");
-        // Phone linking over the Meta template path: non-Saudi is refused,
-        // another account's phone is taken, wrong code links nothing.
+        // Phone linking over the Meta template path: non-Saudi is saved
+        // pending with no code sent, another account's phone is taken,
+        // wrong code links nothing.
         using(var nonSaudi=await Send(HttpMethod.Post,"/api/profile/phone/request",newToken,newCsrf,new{phone="+442071234567"}))
         {
             var body=await nonSaudi.Content.ReadFromJsonAsync<JsonElement>();
-            check(nonSaudi.StatusCode==HttpStatusCode.BadRequest&&body.GetProperty("status").GetString()=="phone_verification_unavailable"&&body.GetProperty("field").GetString()=="phone","Non-Saudi phone linking returns phone_verification_unavailable");
+            check(nonSaudi.IsSuccessStatusCode&&body.GetProperty("status").GetString()=="pending_saved"&&body.GetProperty("reason").GetString()=="phone_verification_unavailable"&&transport.Bodies.Count==metaBodiesBefore,"Non-Saudi phone is saved pending, no code sent");
+            check(await db.FindPendingWalletPhoneOwnerAsync("442071234567",default)==firstAccount!.Value.UserId,"Non-Saudi pending phone belongs to this account only");
         }
         using(var takenPhone=await Send(HttpMethod.Post,"/api/profile/phone/request",newToken,newCsrf,new{phone}))
         {

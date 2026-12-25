@@ -151,6 +151,8 @@ internal static class WalletSecurityChecks
         check(await db.CompleteWalletRegistrationDetailedAsync(pendingOwner,pendingSession,"سالم أحمد",pendingEmail,"test-doc-v1",default)=="ok","Pending-phone account registers");
         pendingProfile=await db.ReadWalletProfileAsync(pendingOwner,default);
         check(pendingProfile?.PendingPhone=="+"+pendingPhone&&pendingProfile.PhoneVerified==false,"Pending phone survives registration");
+        check(!await db.SavePendingWalletPhoneAsync(rivalOwner!.UserId,pendingPhone,default),"Pending/unactivated phone cannot be saved on a second account");
+        check(await db.FindPendingWalletPhoneOwnerAsync(pendingPhone,default)==pendingOwner.UserId,"Pending phone still belongs only to its signup account");
         var memoji=pendingProfile?.Avatar?.Id;
         check(memoji is not null&&Enumerable.Range(1,10).Select(i=>$"remoji-{i:00}").Contains(memoji),"New user gets a random memoji");
         check((await db.ReadWalletProfileAsync(pendingOwner,default))?.Avatar?.Id==memoji,"Memoji is saved permanently, not re-rolled");
@@ -167,6 +169,23 @@ internal static class WalletSecurityChecks
         check(await db.HasLinkedWalletPhoneAsync(pendingPhone,default),"SMS login links the phone permanently");
         pendingProfile=await db.ReadWalletProfileAsync(pendingOwner,default);
         check(pendingProfile is {PhoneVerified:true,PendingPhone:null}&&pendingProfile.Phone==ConversationLifecycle.MaskPhone(pendingPhone),"Profile shows verified phone, pending cleared");
+        // Concurrent pending claim (add-phone path, non-Saudi number): two
+        // accounts race for the same number, exactly one saves it pending.
+        var addEmail="addphone-"+Guid.NewGuid().ToString("N")+"@example.com";
+        var addBrowser=ConversationStore.NewWalletToken();var addSession=ConversationStore.NewWalletToken();var addChallenge=ConversationStore.NewWalletToken();
+        check(await db.CreateWalletChallengeAsync(addChallenge,ConversationStore.EmailChallengeKey(addEmail),addBrowser,"123456",emailBase.AddMinutes(15),default,limitPaidEmail:true),"Add-phone account email challenge created");
+        check(await db.MarkWalletEmailAcceptedAsync(addChallenge,addBrowser,addEmail,default),"Add-phone account email acceptance recorded");
+        check(await db.VerifyWalletChallengeAsync(addChallenge,addBrowser,"123456",addSession,emailBase.AddMinutes(15),default,requireSmsAcceptance:true),"Add-phone account verifies by email with no phone");
+        var addOwner=await db.ReadWalletSessionAsync(addSession,emailBase.AddMinutes(15),default);
+        check((await db.ReadWalletProfileAsync(addOwner!,default)) is {Phone:null,PendingPhone:null},"New account can start with no phone at all");
+        var racePhone="9715"+Random.Shared.Next(10000000,99999999).ToString();
+        var raceResults=await Task.WhenAll(db.SavePendingWalletPhoneAsync(rivalOwner.UserId,racePhone,default),db.SavePendingWalletPhoneAsync(addOwner!.UserId,racePhone,default));
+        check(raceResults.Count(won=>won)==1,"Concurrent pending claim of one number has exactly one winner");
+        var raceWinner=raceResults[0]?rivalOwner:addOwner;var raceLoser=raceResults[0]?addOwner:rivalOwner;
+        check(await db.FindPendingWalletPhoneOwnerAsync(racePhone,default)==raceWinner.UserId,"Race winner owns the pending number");
+        check(!await db.SavePendingWalletPhoneAsync(raceLoser.UserId,racePhone,default),"Race loser still cannot save the same pending number");
+        check((await db.ReadWalletProfileAsync(raceWinner,default))?.PendingPhone=="+"+racePhone,"Added non-Saudi number is saved pending on the winner profile");
+        check(!await db.HasLinkedWalletPhoneAsync(racePhone,default),"Non-Saudi pending number is not linked or loginable");
         var unknownPhone="9665"+Random.Shared.Next(10000000,99999999).ToString();
         check(await db.FindPendingWalletPhoneOwnerAsync(unknownPhone,default) is null&&!await db.HasWalletIdentityAsync(unknownPhone,default),"Unknown Saudi number has no account or pending claim");
         // For the isolated test database, exhaust the durable shared quota with

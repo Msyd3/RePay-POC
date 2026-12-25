@@ -146,9 +146,9 @@ public static class WalletEndpoints
             if(phone is null&&email is null)return Reason("invalid_format",400);
             // User-requested signup UX; enumeration is bounded by CSRF and the
             // wallet-auth IP limit, and no account detail is returned. Email
-            // is taken when verified or a legacy contact; phone is taken
-            // only when verified-linked or a legacy identity — a number typed
-            // at signup but never SMS-verified remains available.
+            // is taken when verified or a legacy contact; phone is taken in
+            // every state — verified-linked, legacy identity, or saved
+            // pending/unactivated — so a number is never duplicated.
             var phoneTaken=phone is not null&&(await db.HasWalletIdentityAsync(phone,ct)||await db.FindPendingWalletPhoneOwnerAsync(phone,ct) is not null);
             var emailTaken=email is not null&&await db.FindWalletAccountByEmailAsync(email,ct) is not null;
             var registered=phoneTaken||emailTaken;
@@ -276,22 +276,27 @@ public static class WalletEndpoints
             var profile=await db.ReadWalletProfileAsync(owner,ct);
             return profile is null?Results.Unauthorized():Results.Ok(new{status="verified",profile=PublicProfile(profile)});
         }).RequireRateLimiting("wallet-otp-verify");
-        // Phone linking: the only way a typed signup phone becomes the
-        // account's loginable phone. Saudi numbers only (Bevatel SMS);
-        // other countries are told verification is unavailable, and the
-        // number is never claimed without the SMS code.
+        // Add/activate phone from the profile (or after signup). A number
+        // belonging to another account in any state — verified, legacy, or
+        // pending/unactivated — is rejected and nothing is sent. Saudi
+        // numbers are saved pending then sent an SMS code (Bevatel) whose
+        // verification links them; other countries are saved pending with
+        // no SMS and verification reported unavailable.
         routes.MapPost("/profile/phone/request",async (WalletPhoneLink request,HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db,MetaWhatsAppClient channel,BevatelOtpClient sms,CancellationToken ct)=>{
             ctx.Response.Headers.CacheControl="no-store";var token=Token(ctx,options.Value);
             if(!Enabled(ctx,options.Value,db))return Results.StatusCode(503);
             if(!Csrf(ctx,options.Value,token))return Results.StatusCode(403);
             var owner=await db.ReadWalletSessionAsync(token!,DateTimeOffset.UtcNow,ct);if(owner is null)return Reason("session_expired",401);
-            var phone=Normalize(request.Phone);
-            if(phone is null)return NormalizeE164(request.Phone) is not null
-                ? Reason("phone_verification_unavailable",400,field:"phone")
-                : Reason("invalid_format",400,field:"phone");
-            var phoneOwner=await db.FindWalletPhoneOwnerAsync(phone,ct);
+            var e164=NormalizeE164(request.Phone);
+            if(e164 is null)return Reason("invalid_format",400,field:"phone");
+            var phoneOwner=await db.FindWalletPhoneOwnerAsync(e164,ct);
             if(phoneOwner is not null&&phoneOwner!=owner.UserId)return Reason("already_registered",field:"phone");
             if(phoneOwner==owner.UserId)return Results.Ok(new{status="already_linked",phoneVerificationRequired=false});
+            var pendingOwner=await db.FindPendingWalletPhoneOwnerAsync(e164,ct);
+            if(pendingOwner is not null&&pendingOwner!=owner.UserId)return Reason("already_registered",field:"phone");
+            if(!await db.SavePendingWalletPhoneAsync(owner.UserId,e164,ct))return Reason("already_registered",field:"phone");
+            var phone=Normalize(request.Phone);
+            if(phone is null)return Results.Ok(new{status="pending_saved",phoneVerificationRequired=false,reason="phone_verification_unavailable"});
             return await Challenge(phone,token!,db,channel,sms,options.Value,ct,forceSend:true,registeredOverride:true);
         }).RequireRateLimiting("wallet-otp-send");
         routes.MapPost("/profile/phone/verify",async (WalletVerification request,HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db,CancellationToken ct)=>{
