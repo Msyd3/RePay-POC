@@ -79,7 +79,8 @@ public static class WalletSecurity
             || path.StartsWithSegments("/transactions") || path.StartsWithSegments("/approval")
             || path.StartsWithSegments("/summary") || path.StartsWithSegments("/api/wallet")
             || path.StartsWithSegments("/api/auth") || path.StartsWithSegments("/api/profile")
-            || path.StartsWithSegments("/api/session");
+            || path.StartsWithSegments("/api/session") || path.StartsWithSegments("/api/subscriptions")
+            || path.StartsWithSegments("/subscriptions");
     }
 
     public static void ApplyHeaders(HttpContext context, RePayOptions options)

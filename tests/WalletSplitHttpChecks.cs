@@ -36,9 +36,11 @@ internal static class WalletSplitHttpChecks
         var mailTransport=new MailRecordingHandler();
         builder.Services.AddSingleton(new ResendOtpClient(new HttpClient(mailTransport),wrapped,NullLogger<ResendOtpClient>.Instance));
         builder.Services.AddSingleton(new VaultSandboxClient(new HttpClient(bridgeTransport),wrapped));
-        builder.Services.AddCors(o=>o.AddPolicy("wallet-summary",p=>p.WithOrigins(options.WalletOrigins).WithMethods("GET","POST","PATCH").WithHeaders("Accept","Authorization","Content-Type","X-CSRF-Token")));
+        builder.Services.AddSingleton(new WalletSubscriptionSearchClient(new HttpClient(new SubscriptionSearchNoNetworkHandler()),wrapped));
+        builder.Services.AddCors(o=>o.AddPolicy("wallet-summary",p=>p.WithOrigins(options.WalletOrigins).WithMethods("GET","POST","PATCH","DELETE").WithHeaders("Accept","Authorization","Content-Type","X-CSRF-Token")));
         builder.Services.AddRateLimiter(o=>{
             o.AddPolicy("wallet-auth",ctx=>WalletSecurity.IpLimit(ctx,120));
+            o.AddPolicy("wallet-subscription-search",ctx=>WalletSecurity.IpLimit(ctx,8));
             o.AddPolicy("wallet-otp-send",ctx=>WalletSecurity.IpLimit(ctx,20));
             o.AddPolicy("wallet-otp-verify",ctx=>WalletSecurity.IpLimit(ctx,40));
         });
@@ -106,6 +108,26 @@ internal static class WalletSplitHttpChecks
         var renewed=(await refreshing.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("csrfToken").GetString()!;
         using(var patch=await Send(HttpMethod.Patch,"/api/profile",authenticated,renewed,new{fullName="محمد سالم"}))
             check(patch.IsSuccessStatusCode && (await db.FindByMobileAsync(phone,default))?.DisplayName=="محمد سالم","Profile edit uses the shared account directory");
+        var subscriptionDraft=new {serviceId="netflix",name="Netflix",amountMinor=3500,currency="SAR",interval="monthly",
+            startedDate="2027-01-01",nextPaymentDate="2027-01-07",trialEndDate=(string?)null};
+        using(var anonymousSubscriptions=await Send(HttpMethod.Get,"/api/subscriptions",token))
+            check(anonymousSubscriptions.StatusCode==HttpStatusCode.Unauthorized,"Anonymous subscription list blocked");
+        using(var noSubscriptionCsrf=await Send(HttpMethod.Post,"/api/subscriptions",authenticated,data:subscriptionDraft))
+            check(noSubscriptionCsrf.StatusCode==HttpStatusCode.Forbidden,"Subscription mutation requires CSRF");
+        using var addSubscription=await Send(HttpMethod.Post,"/api/subscriptions",authenticated,renewed,subscriptionDraft);
+        var savedSubscription=(await addSubscription.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("subscription");
+        var subscriptionId=savedSubscription.GetProperty("id").GetString()!;
+        check(addSubscription.StatusCode==HttpStatusCode.Created&&!savedSubscription.GetProperty("agentAuthorized").GetBoolean()&&!savedSubscription.TryGetProperty("userId",out _),"Verified owner adds subscription; no agent grant or owner identifier returned");
+        using(var subscriptionList=await Send(HttpMethod.Get,"/api/subscriptions",authenticated))
+            check((await subscriptionList.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("subscriptions").EnumerateArray().Any(x=>x.GetProperty("id").GetString()==subscriptionId),"Subscription belongs to authenticated owner");
+        using(var changeSubscription=await Send(HttpMethod.Patch,"/api/subscriptions/"+subscriptionId,authenticated,renewed,new{serviceId="netflix",name="Netflix",amountMinor=1299,currency="USD",interval="monthly",startedDate="2027-01-01",nextPaymentDate="2027-01-07",trialEndDate=(string?)null}))
+            check(changeSubscription.IsSuccessStatusCode&&(await changeSubscription.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("subscription").GetProperty("currency").GetString()=="USD","Owner can edit subscription and currency");
+        using(var searchUnavailable=await Send(HttpMethod.Post,"/api/subscriptions/search",authenticated,renewed,new{query="Adobe"}))
+            check(searchUnavailable.IsSuccessStatusCode&&!(await searchUnavailable.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("available").GetBoolean(),"Unconfigured company search explicitly unavailable, manual entry still works");
+        using(var invalidSearch=await Send(HttpMethod.Post,"/api/subscriptions/search",authenticated,renewed,new{query="person@example.com"}))
+            check(invalidSearch.StatusCode==HttpStatusCode.BadRequest,"Company search rejects email address");
+        using(var removeSubscription=await Send(HttpMethod.Delete,"/api/subscriptions/"+subscriptionId,authenticated,renewed))
+            check(removeSubscription.IsSuccessStatusCode&&(await removeSubscription.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("deleted").GetBoolean(),"Owner deletes local subscription record");
         using(var saveCard=await Send(HttpMethod.Post,"/api/wallet/test-cards",authenticated,renewed,new{fixture="visa"}))
             check(saveCard.StatusCode==HttpStatusCode.NoContent,"Verified owner saves a test card");
         using(var duplicate=await Send(HttpMethod.Post,"/api/wallet/test-cards",authenticated,renewed,new{fixture="visa"}))
@@ -320,6 +342,9 @@ internal static class WalletSplitHttpChecks
         check(emailCode.Length==6&&mailTransport.ValidEnvelope,"Resend request pinned HTTPS, bearer, sender and single recipient");
         var emailHtml=mailTransport.Messages[1].GetProperty("html").GetString()!;
         check(emailHtml.Contains("dir=\"rtl\"")&&emailHtml.Contains(emailCode)&&!emailHtml.Contains("#008cff")&&emailHtml.Contains("#000000")&&emailHtml.Contains("repay-logo.png")&&emailHtml.Contains("لا تشارك")&&!emailHtml.Contains("hi@repay.sa")&&emailHtml.Contains("repay.sa"),"Resend email uses the Arabic RTL RePay template with validity and do-not-share warning");
+        check(emailHtml.Contains("width=\"48\" height=\"48\"")&&emailHtml.Contains("dir=\"rtl\" align=\"right\"")&&emailHtml.Contains("dir=\"ltr\" align=\"right\""),"Arabic email has a 48px logo and right-aligned RTL text and LTR code");
+        check(Regex.Matches(emailHtml,$@">{Regex.Escape(emailCode)}<").Count==1&&mailTransport.Messages[1].GetProperty("text").GetString()!.StartsWith($"رمز التحقق {emailCode}\n",StringComparison.Ordinal),"Email contains one contiguous verification code near the top of both alternatives");
+        check(!mailTransport.Messages[1].GetProperty("subject").GetString()!.Contains(emailCode),"Email subject does not expose the code");
         using(var emailResend=await Send(HttpMethod.Post,"/api/auth/otp/resend",emailLogin.Token,emailLogin.Csrf,new{challengeId=emailId}))
         {
             var body=await emailResend.Content.ReadFromJsonAsync<JsonElement>();

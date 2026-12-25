@@ -17,6 +17,12 @@ public static class ServiceRegistration
         services.AddHttpClient<ResendOtpClient>(client => client.Timeout=TimeSpan.FromSeconds(10))
             .RemoveAllLoggers().ConfigurePrimaryHttpMessageHandler(() =>
                 new HttpClientHandler { AllowAutoRedirect=false, UseCookies=false });
+        services.AddHttpClient<WalletSubscriptionSearchClient>(client =>
+        {
+            client.Timeout=TimeSpan.FromSeconds(8);
+            client.MaxResponseContentBufferSize=131072;
+        }).RemoveAllLoggers().ConfigurePrimaryHttpMessageHandler(()=>
+            new HttpClientHandler { AllowAutoRedirect=false, UseCookies=false });
         services.AddHttpClient<VaultSandboxClient>(client =>
         {
             client.Timeout=TimeSpan.FromSeconds(8);
@@ -48,6 +54,7 @@ public static class ServiceRegistration
         services.AddSingleton<WebhookInboxQueue>();
         services.AddHostedService<WebhookInboxWorker>();
         services.AddHostedService<ReminderWorker>();
+        services.AddHostedService<WalletAccountErasureWorker>();
         return services;
     }
 }

@@ -9,9 +9,14 @@ public sealed class RePayOptions
     // Service review is hosted by the gateway. Override with a verified custom domain.
     public string ServiceReviewBaseUrl { get; init; } = "https://repay-whatsapp-gateway-xtnyng.tarout.app";
     public bool WalletAuthEnabled { get; init; }
+    // Off by default; even true requires a registered, ready whole-account erasure coordinator.
+    public bool WalletAccountDeletionEnabled { get; init; }
     // Set only when the exact, approved privacy and terms PDFs are published.
     public string WalletLegalVersion { get; init; } = "";
     public bool WalletTestCardsEnabled { get; init; }
+    // Opt-in search suggestions only. No agent access or payment authorization.
+    public bool WalletSubscriptionSearchEnabled { get; init; }
+    public string WalletSubscriptionSearchApiKey { get; init; } = "";
     // Opt-in synthetic-only storage bridge. Independent key, environment only.
     public bool WalletVaultSandboxEnabled { get; init; }
     public string WalletVaultSandboxBridgeKey { get; init; } = "";

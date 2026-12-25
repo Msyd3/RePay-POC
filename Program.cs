@@ -10,13 +10,14 @@ builder.WebHost.ConfigureKestrel(server => server.Limits.MaxRequestBodySize = 10
 builder.Services.AddRePayPlatform(builder.Configuration);
 var repay = builder.Configuration.GetSection(RePayOptions.SectionName).Get<RePayOptions>() ?? new RePayOptions();
 builder.Services.AddCors(options => options.AddPolicy("wallet-summary", policy =>
-    policy.WithOrigins(repay.WalletOrigins).WithMethods("GET", "POST", "PATCH")
+    policy.WithOrigins(repay.WalletOrigins).WithMethods("GET", "POST", "PATCH", "DELETE")
         .WithHeaders("Accept", "Authorization", "Content-Type", "X-CSRF-Token")));
 
 builder.Services.AddRateLimiter(options =>
 {
     options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
     options.AddPolicy("wallet-auth", ctx => WalletSecurity.IpLimit(ctx, 120));
+    options.AddPolicy("wallet-subscription-search", ctx => WalletSecurity.IpLimit(ctx, 8));
     options.AddPolicy("wallet-otp-send", ctx => WalletSecurity.IpLimit(ctx, 20));
     options.AddPolicy("wallet-otp-verify", ctx => WalletSecurity.IpLimit(ctx, 40));
     options.AddFixedWindowLimiter("analytics", limiter =>

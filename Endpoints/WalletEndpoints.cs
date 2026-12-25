@@ -5,7 +5,7 @@ using Microsoft.Extensions.Options;
 
 namespace RePay.WhatsAppPoc.Services;
 
-public static class WalletEndpoints
+public static partial class WalletEndpoints
 {
     private const string Cookie=WalletSecurity.Cookie;
     private static bool Enabled(HttpContext ctx,RePayOptions options,ConversationStore db)=>
@@ -125,6 +125,7 @@ public static class WalletEndpoints
     public static void MapWalletApi(this WebApplication app)
     {
         var routes=app.MapGroup("/api");
+        MapSubscriptions(routes);
         routes.MapGet("/session",(HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db)=>{
             ctx.Response.Headers.CacheControl="no-store";
             if(!Enabled(ctx,options.Value,db))return Results.StatusCode(503);
@@ -231,6 +232,14 @@ public static class WalletEndpoints
             var next=ConversationStore.NewWalletToken();
             var split=WalletSecurity.IsSplitFrontend(ctx,options.Value);
             var verdict=await db.VerifyWalletChallengeDetailedAsync(request.ChallengeId!,token!,request.Code!,next,DateTimeOffset.UtcNow,ct,split,requireSmsAcceptance:IsBevatelOtp(options.Value));
+            if(verdict=="deletion_expired")return Reason("deletion_expired",410);
+            if(verdict=="deletion_pending")
+            {
+                var deadline=await db.ReadWalletRestoreDeadlineAsync(next,DateTimeOffset.UtcNow,ct);
+                if(deadline is null)return Reason("deletion_expired",410);
+                if(split)return Results.Ok(new{status="deletion_pending",deletionDeadline=deadline,sessionToken=next});
+                SetCookie(ctx,next,TimeSpan.FromMinutes(5));return Results.Ok(new{status="deletion_pending",deletionDeadline=deadline});
+            }
             if(verdict!="ok")return VerifyFailure(verdict);
             if(split)return Results.Ok(new{status="verified",sessionToken=next});
             SetCookie(ctx,next,WalletSecurity.SessionLifetime);return Results.Ok(new{status="verified"});
@@ -369,24 +378,22 @@ public static class WalletEndpoints
         }).RequireRateLimiting("wallet-auth");
         routes.MapPost("/wallet/test-cards/primary",async (WalletTestCardRemoval request,HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db,VaultSandboxClient vault,CancellationToken ct)=>{
             ctx.Response.Headers.CacheControl="no-store";var token=Token(ctx,options.Value);
-            if(!Enabled(ctx,options.Value,db)||!options.Value.WalletTestCardsEnabled)return Results.NotFound();
+            if(!Enabled(ctx,options.Value,db)||!options.Value.WalletTestCardsEnabled||!options.Value.WalletVaultSandboxEnabled)return Results.NotFound();
             if(!Csrf(ctx,options.Value,token))return Results.StatusCode(403);
             var owner=await db.ReadWalletSessionAsync(token!,DateTimeOffset.UtcNow,ct);if(owner is null)return Results.Unauthorized();
             if((await db.ReadWalletProfileAsync(owner,ct)) is not {RegistrationRequired:false})return Results.StatusCode(403);
             if(!WalletSecurity.IsOpaqueReviewId(request.Id??""))return Reason("invalid_card_id",400,field:"id");
-            if(options.Value.WalletVaultSandboxEnabled)return await vault.ExecuteAsync(owner.UserId,"primary",ct,card:request.Id);
-            return await db.SetWalletTestCardPrimaryAsync(owner.UserId,request.Id!,ct)?Results.NoContent():Reason("card_not_found",404,field:"id");
+            return await vault.ExecuteAsync(owner.UserId,"primary",ct,card:request.Id);
         }).RequireRateLimiting("wallet-auth");
         routes.MapPost("/wallet/test-cards/agent",async (WalletTestCardAgentPreference request,HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db,VaultSandboxClient vault,CancellationToken ct)=>{
             ctx.Response.Headers.CacheControl="no-store";var token=Token(ctx,options.Value);
-            if(!Enabled(ctx,options.Value,db)||!options.Value.WalletTestCardsEnabled)return Results.NotFound();
+            if(!Enabled(ctx,options.Value,db)||!options.Value.WalletTestCardsEnabled||!options.Value.WalletVaultSandboxEnabled)return Results.NotFound();
             if(!Csrf(ctx,options.Value,token))return Results.StatusCode(403);
             var owner=await db.ReadWalletSessionAsync(token!,DateTimeOffset.UtcNow,ct);if(owner is null)return Results.Unauthorized();
             if((await db.ReadWalletProfileAsync(owner,ct)) is not {RegistrationRequired:false})return Results.StatusCode(403);
             if(!WalletSecurity.IsOpaqueReviewId(request.Id??""))return Reason("invalid_card_id",400,field:"id");
             if(request.Enabled is null)return Reason("invalid_format",400,field:"enabled");
-            if(options.Value.WalletVaultSandboxEnabled)return await vault.ExecuteAsync(owner.UserId,"agent",ct,card:request.Id,enabled:request.Enabled);
-            return await db.SetWalletTestCardAgentEnabledAsync(owner.UserId,request.Id!,request.Enabled.Value,ct)?Results.NoContent():Reason("card_not_found",404,field:"id");
+            return await vault.ExecuteAsync(owner.UserId,"agent",ct,card:request.Id,enabled:request.Enabled);
         }).RequireRateLimiting("wallet-auth");
         routes.MapGet("/wallet/transfer-reviews/{id}",async (string id,HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db,CancellationToken ct)=>{
             ctx.Response.Headers.CacheControl="no-store";
@@ -425,6 +432,35 @@ public static class WalletEndpoints
             return await db.DecideWalletApprovalAsync(owner.UserId,id,request,DateTimeOffset.UtcNow,ct)
                 ? Results.NoContent():Results.Conflict();
         }).RequireRateLimiting("wallet-auth");
+        routes.MapPost("/profile/deletion",async (WalletDeletionConfirmation request,HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db,CancellationToken ct)=>{
+            ctx.Response.Headers.CacheControl="no-store";var token=Token(ctx,options.Value);
+            if(!Enabled(ctx,options.Value,db))return Results.StatusCode(503);
+            if(!Csrf(ctx,options.Value,token))return Results.StatusCode(403);
+            if(request.Confirmed!=true)return Reason("confirmation_required",400);
+            if(await db.ReadWalletSessionAsync(token!,DateTimeOffset.UtcNow,ct) is null)return Reason("session_expired",401);
+            // Must NOT accept a deletion promise when any associated processor
+            // cannot actually erase and suppress access. Not enabled in POC.
+            if(!options.Value.WalletAccountDeletionEnabled||ctx.RequestServices.GetService<IWalletAccountErasureCoordinator>() is not {IsReady:true})
+                return Reason("service_unavailable",503);
+            var result=await db.RequestWalletDeletionAsync(token!,DateTimeOffset.UtcNow,ct);
+            if(result.Status=="reauthentication_required")return Reason(result.Status,409);
+            if(result.Status!="deletion_pending")return Reason(result.Status,401);
+            if(!WalletSecurity.IsSplitFrontend(ctx,options.Value))
+                ctx.Response.Cookies.Delete(Cookie,new CookieOptions{Secure=true,HttpOnly=true,SameSite=SameSiteMode.Strict,Path="/"});
+            return Results.Ok(new{status=result.Status,deadline=result.Deadline});
+        }).RequireRateLimiting("wallet-auth");
+        routes.MapPost("/auth/deletion/restore",async (WalletDeletionConfirmation request,HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db,CancellationToken ct)=>{
+            ctx.Response.Headers.CacheControl="no-store";var token=Token(ctx,options.Value);
+            if(!Enabled(ctx,options.Value,db))return Results.StatusCode(503);
+            if(!Csrf(ctx,options.Value,token))return Results.StatusCode(403);
+            if(request.Confirmed!=true)return Reason("confirmation_required",400);
+            var split=WalletSecurity.IsSplitFrontend(ctx,options.Value);var next=ConversationStore.NewWalletToken();
+            var result=await db.RestoreWalletDeletionAsync(token!,next,DateTimeOffset.UtcNow,split,ct);
+            if(result.Status=="deletion_expired")return Reason(result.Status,410);
+            if(result.Status!="verified")return Reason(result.Status,401);
+            if(split)return Results.Ok(new{status="verified",sessionToken=next});
+            SetCookie(ctx,next,WalletSecurity.SessionLifetime);return Results.Ok(new{status="verified"});
+        }).RequireRateLimiting("wallet-auth");
         routes.MapPost("/auth/logout",async (HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db,CancellationToken ct)=>{
             ctx.Response.Headers.CacheControl="no-store";var token=Token(ctx,options.Value);
             if(!Enabled(ctx,options.Value,db))return Results.StatusCode(503);
@@ -435,6 +471,8 @@ public static class WalletEndpoints
             return Results.NoContent();
         }).RequireRateLimiting("wallet-auth");
     }
+    [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+    public sealed record WalletDeletionConfirmation(bool? Confirmed);
     public sealed record WalletRegistration(string? FullName,string? Email,bool? AcceptedTerms,string? LegalVersion,string? Phone=null);
     [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
     public sealed record WalletTestCardInput(string? Fixture);
