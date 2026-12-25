@@ -19,6 +19,8 @@ public sealed class VaultKeyRing : IDisposable
         foreach (var pair in versions) keys.Add(pair.Key, pair.Value.ToArray());
     }
 
+    internal bool HasVersion(int version) => keys.ContainsKey(version);
+
     internal byte[] Read(int version) => keys.TryGetValue(version, out var key)
         ? key : throw new CryptographicException("Vault key unavailable.");
 

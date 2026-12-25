@@ -17,6 +17,13 @@ void Reject(Action work, string message)
     throw new InvalidOperationException(message);
 }
 
+await WrappedKeyChecks.RunAsync(Check);
+if (args.Contains("--key-checks-only", StringComparer.Ordinal))
+{
+    Console.WriteLine($"RePay vault wrapped-key unit tests: {count} checks passed.");
+    return;
+}
+
 var owner = Guid.NewGuid();
 var other = Guid.NewGuid();
 var cardId = Guid.NewGuid();
@@ -91,6 +98,14 @@ using (var doc = JsonDocument.Parse(dto))
     Check(doc.RootElement[0].EnumerateObject().Select(x => x.Name).ToHashSet().SetEquals(
         new[]{"Id","Brand","Last4","IsPrimary","AgentEnabled","IsTest"}), "Public card contract contains only masked metadata and preferences");
 
+try
+{
+    await new VaultStore(dataSource, newKeyOnly).ValidateKeyCoverageAsync();
+    throw new Exception("Missing historical key was accepted.");
+}
+catch (InvalidOperationException) { Check(true, "Managed startup rejects missing persisted historical key"); }
+await store.ValidateKeyCoverageAsync();
+Check(true, "Managed startup accepts all persisted key versions");
 var rotating = new VaultStore(dataSource, rotatingKeys);
 Check(await rotating.RotateOwnerKeysAsync(owner) == 2, "Both cards moved to new key version");
 Check(await rotating.RotateOwnerKeysAsync(owner) == 0, "Rotation retry is idempotent");
