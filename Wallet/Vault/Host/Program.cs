@@ -47,7 +47,7 @@ try
     if (keyMode == "gcp-kms-wrapped" && schemaMode == "managed-runtime")
     {
         using var keyTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        keys = await GoogleWrappedKeySource.LoadAsync(keyTimeout.Token);
+        keys = await WrappedKeyLoader.LoadFromEnvironmentAsync(new GoogleWrappedKeyProvider(), keyTimeout.Token);
     }
     else if (keyMode == "sandbox-env")
     {

@@ -223,3 +223,44 @@ References: [Google Cloud KMS encryption and decryption](https://docs.cloud.goog
   revocation, backpressure, abuse monitoring and independent security review.
 - Obtain applicable provider, PCI/security and regulatory review with evidence
   for the deployed environment. Keep live enrollment disabled meanwhile.
+
+### Portability: Tarout today, another host or key custodian later
+
+RePay owns the database, card identifiers and encrypted envelope format. The
+`IWrappedKeyProvider` boundary keeps provider-specific resource formats,
+credentials and transport out of the loader and the core project. Google KMS
+is one optional adapter; adding another custodian requires a separately
+reviewed adapter, not a change to card records or the wallet API. KMS does not
+receive card contents; it handles the wrapped data keys. The container and
+PostgreSQL schema are host-neutral; on a different host supply the target's
+trusted CA using `REPAY_VAULT_DB_CA_PATH`, a verified database identity and
+new least-privilege roles rather than reusing Tarout credentials. The existing
+Tarout-specific pooler compatibility case does not apply to other hosts.
+
+For a planned transfer (synthetic staging rehearsal first):
+
+1. Inventory every persisted encryption-key version, vault/identity storage,
+   deployment context and bridge settings. Use stable user UUIDs and card IDs;
+   migrating the identity system must preserve UUIDs, not regenerate them.
+2. Create an isolated destination service and database with separate migration,
+   runtime and backup identities. Verify the region, TLS/private network,
+   restore access and key administration before transferring anything.
+3. In a controlled key ceremony, rewrap each **same** historical data key with
+   the destination custodian under the same context/version AAD. The wrapping
+   key and ciphertext change; the historical data-key bytes and version do not.
+   Do not copy plaintext keys through logs, databases or deployment secrets.
+   Retain the source custodian and recovery materials until the recovery window
+   closes; no key deletion or irreversible source shutdown as part of testing.
+4. Quiesce writes for cutover; encrypt and transfer a database backup using
+   approved `pg_dump`/`pg_restore` (including audit and nonce state). Restore
+   destination schema and identities, revoke unintended privileges and compare
+   row counts and integrity. Verify every key version exists, decrypt test
+   fixtures for every version under the destination adapter, cross-owner denial,
+   primary/agent preference consistency, deletion, API and readiness. A fake
+   adapter test proves record-format portability, not an operational provider
+   migration or backup/restore drill. Do that drill independently before real
+   cutover. Never run the fixture checks against customer data.
+5. Test rollback with both data and identity cutover coordinated. Keep one
+   writer at a time; a stale snapshot is not a rollback once new writes exist.
+   Do not enable live card collection until the live migration and continuity
+   runbook has been tested and independently reviewed.
