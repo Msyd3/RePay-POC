@@ -14,7 +14,7 @@ public sealed record WalletAvatar(string Id);
 // none is verified yet. PendingPhone is the full unverified number typed
 // at signup (own account only, needed to start activation); it is never
 // an identity or login credential until SMS-verified and linked.
-public sealed record WalletProfile(string UserId, string FullName, string? Email, string? Phone, WalletAvatar? Avatar, string? PublicId,bool RegistrationRequired=false,bool PhoneVerified=false,string? PendingPhone=null);
+public sealed record WalletProfile(string UserId, string FullName, string? Email, string? Phone, WalletAvatar? Avatar, string? PublicId,bool RegistrationRequired=false,bool PhoneVerified=false,string? PendingPhone=null,bool EmailVerified=false);
 public sealed record WalletTestCard(string Id,string Brand,string Last4);
 public sealed partial class ConversationStore
 {
@@ -573,6 +573,7 @@ public sealed partial class ConversationStore
         // contact address (canonicalized) before any verification exists.
         cmd.Parameters.Clear();cmd.CommandText=$"SELECT email FROM {SchemaPrefix}repay_wallet_verified_emails WHERE user_id=@user";Add(cmd,"user",owner.UserId);
         var email=await cmd.ExecuteScalarAsync(ct) as string;
+        var emailVerified=email is not null;
         if(email is null)
         {
             cmd.Parameters.Clear();cmd.CommandText=$"SELECT email FROM {SchemaPrefix}repay_wallet_contact_emails WHERE user_id=@user";Add(cmd,"user",owner.UserId);
@@ -588,7 +589,7 @@ public sealed partial class ConversationStore
         var pendingPhone=await cmd.ExecuteScalarAsync(ct) as string;
         if(verifiedPhone is not null)pendingPhone=null;
         var shownPhone=verifiedPhone??pendingPhone;
-        return new WalletProfile(owner.UserId,customer?.DisplayName??"",email,shownPhone is null?null:ConversationLifecycle.MaskPhone(shownPhone),new WalletAvatar(avatar),customer?.PublicId??await EnsurePublicIdAsync(db,null,owner.UserId,ct),customer is null,verifiedPhone is not null,pendingPhone is null?null:"+"+pendingPhone);
+        return new WalletProfile(owner.UserId,customer?.DisplayName??"",email,shownPhone is null?null:ConversationLifecycle.MaskPhone(shownPhone),new WalletAvatar(avatar),customer?.PublicId??await EnsurePublicIdAsync(db,null,owner.UserId,ct),customer is null,verifiedPhone is not null,pendingPhone is null?null:"+"+pendingPhone,emailVerified);
     }
 
     public async Task<bool> UpdateWalletProfileAsync(WalletPrincipal owner,string? fullName,string? avatarId,CancellationToken ct)
@@ -635,6 +636,22 @@ public sealed partial class ConversationStore
         await using var db=CreateConnection();await db.OpenAsync(ct);await using var cmd=db.CreateCommand();
         cmd.CommandText=$"SELECT user_id FROM {SchemaPrefix}repay_wallet_linked_phones WHERE phone=@phone";Add(cmd,"phone",phone);
         return await cmd.ExecuteScalarAsync(ct) is string;
+    }
+    // A verified email / linked phone is immutable: once proven by code it
+    // can never be changed from the profile. These return the account's
+    // proven value (null when none is verified yet, e.g. an unverified
+    // legacy contact email that may still verify once).
+    public async Task<string?> GetVerifiedWalletEmailAsync(string userId,CancellationToken ct)
+    {
+        await using var db=CreateConnection();await db.OpenAsync(ct);await using var cmd=db.CreateCommand();
+        cmd.CommandText=$"SELECT email FROM {SchemaPrefix}repay_wallet_verified_emails WHERE user_id=@user";Add(cmd,"user",userId);
+        return await cmd.ExecuteScalarAsync(ct) as string;
+    }
+    public async Task<string?> GetVerifiedWalletPhoneAsync(WalletPrincipal owner,CancellationToken ct)
+    {
+        await using var db=CreateConnection();await db.OpenAsync(ct);await using var cmd=db.CreateCommand();
+        cmd.CommandText=$"SELECT phone FROM {SchemaPrefix}repay_wallet_linked_phones WHERE user_id=@user";Add(cmd,"user",owner.UserId);
+        return await cmd.ExecuteScalarAsync(ct) as string??(IsDigitPhone(owner.Phone)?owner.Phone:null);
     }
     // Email account resolution: verified owner first, then legacy contact
     // owner. Phone is the identity row's phone, which is the "email:..."
@@ -709,6 +726,9 @@ public sealed partial class ConversationStore
             cmd.Parameters.Clear();cmd.CommandText=$"SELECT email FROM {SchemaPrefix}repay_wallet_email_challenges WHERE challenge_id=@id";
             Add(cmd,"id",id);var email=CanonicalEmail(await cmd.ExecuteScalarAsync(ct) as string);
             if(email is null){await tx.RollbackAsync(ct);return "invalid_challenge";}
+            cmd.Parameters.Clear();cmd.CommandText=$"SELECT email FROM {SchemaPrefix}repay_wallet_verified_emails WHERE user_id=@user";
+            Add(cmd,"user",owner.UserId);
+            if(await cmd.ExecuteScalarAsync(ct) is string){await tx.CommitAsync(ct);return "email_verified";}
             cmd.Parameters.Clear();cmd.CommandText=$"SELECT user_id FROM {SchemaPrefix}repay_wallet_verified_emails WHERE email=@email AND user_id<>@user";
             Add(cmd,"email",email);Add(cmd,"user",owner.UserId);
             if(await cmd.ExecuteScalarAsync(ct) is string){await tx.CommitAsync(ct);return "conflict";}
@@ -772,6 +792,10 @@ public sealed partial class ConversationStore
                 Add(cmd,"id",id);var used=Convert.ToInt32(await cmd.ExecuteScalarAsync(ct)??5);
                 await tx.CommitAsync(ct);return used>=5?"too_many_attempts":"invalid_code";
             }
+            cmd.Parameters.Clear();cmd.CommandText=$"SELECT phone FROM {SchemaPrefix}repay_wallet_linked_phones WHERE user_id=@user";
+            Add(cmd,"user",owner.UserId);
+            var ownLinked=await cmd.ExecuteScalarAsync(ct) as string;
+            if((ownLinked is not null&&ownLinked!=phone)||(ownLinked is null&&IsDigitPhone(owner.Phone)&&owner.Phone!=phone)){await tx.CommitAsync(ct);return "phone_verified";}
             cmd.Parameters.Clear();cmd.CommandText=$"SELECT user_id FROM {SchemaPrefix}repay_wallet_linked_phones WHERE phone=@phone AND user_id<>@user";
             Add(cmd,"phone",phone);Add(cmd,"user",owner.UserId);
             if(await cmd.ExecuteScalarAsync(ct) is string){await tx.CommitAsync(ct);return "conflict";}

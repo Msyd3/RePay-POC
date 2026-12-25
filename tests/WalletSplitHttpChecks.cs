@@ -358,33 +358,22 @@ internal static class WalletSplitHttpChecks
         using(var signupRegister=await Send(HttpMethod.Post,"/api/auth/register",signupToken,signupCsrf,new{fullName="سالم أحمد",email="fresh@example.com",acceptedTerms=true,legalVersion="test-doc-v1"}))
         {
             var profile=await signupRegister.Content.ReadFromJsonAsync<JsonElement>();
-            check(signupRegister.IsSuccessStatusCode&&profile.GetProperty("email").GetString()=="fresh@example.com"&&profile.GetProperty("phone").ValueKind==JsonValueKind.Null,"Email signup completes registration; typed phone not shown until linked");
+            check(signupRegister.IsSuccessStatusCode&&profile.GetProperty("email").GetString()=="fresh@example.com"&&profile.GetProperty("emailVerified").GetBoolean()&&profile.GetProperty("pendingPhone").GetString()=="+"+signupPhone,"Email signup completes registration; email verified, typed phone pending");
         }
         using(var takenEmail=await Send(HttpMethod.Post,"/api/profile/email/request",signupToken,signupCsrf,new{email="person@example.com"}))
         {
             var body=await takenEmail.Content.ReadFromJsonAsync<JsonElement>();
             check(takenEmail.IsSuccessStatusCode&&body.GetProperty("status").GetString()=="already_registered"&&mailTransport.Messages.Count==3,"Email change to another account's address is rejected, nothing sent");
         }
-        using var changeRequest=await Send(HttpMethod.Post,"/api/profile/email/request",signupToken,signupCsrf,new{email="updated@example.com"});
-        var changeId=(await changeRequest.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("challengeId").GetString();
-        var changeCode=Regex.Match(mailTransport.Messages[3].GetProperty("text").GetString()!,@"رمز التحقق ([0-9]{6})").Groups[1].Value;
-        check(changeRequest.IsSuccessStatusCode&&mailTransport.Messages.Count==4&&smsTransport.Messages.Count==2,"Email update code emailed via Resend only");
-        using(var beforeVerify=await Send(HttpMethod.Get,"/api/profile",signupToken))
-            check((await beforeVerify.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("email").GetString()=="fresh@example.com","New email is not saved before verification");
-        using(var wrongChange=await Send(HttpMethod.Post,"/api/profile/email/verify",signupToken,signupCsrf,new{challengeId=changeId,code="000000"}))
+        using(var changeRequest=await Send(HttpMethod.Post,"/api/profile/email/request",signupToken,signupCsrf,new{email="updated@example.com"}))
         {
-            var body=await wrongChange.Content.ReadFromJsonAsync<JsonElement>();
-            check(wrongChange.StatusCode==HttpStatusCode.Unauthorized&&body.GetProperty("status").GetString()=="invalid_code","Wrong email-change code reports invalid_code exactly");
+            var body=await changeRequest.Content.ReadFromJsonAsync<JsonElement>();
+            check(changeRequest.StatusCode==HttpStatusCode.Forbidden&&body.GetProperty("status").GetString()=="email_verified"&&mailTransport.Messages.Count==3,"Verified signup email is immutable, nothing sent");
         }
         using(var expiredResend=await Send(HttpMethod.Post,"/api/auth/otp/resend",signupToken,signupCsrf,new{challengeId=ConversationStore.NewWalletToken()}))
         {
             var body=await expiredResend.Content.ReadFromJsonAsync<JsonElement>();
             check((int)expiredResend.StatusCode==410&&body.GetProperty("status").GetString()=="expired","Resend of dead challenge reports expired exactly");
-        }
-        using(var changeVerify=await Send(HttpMethod.Post,"/api/profile/email/verify",signupToken,signupCsrf,new{challengeId=changeId,code=changeCode}))
-        {
-            var body=await changeVerify.Content.ReadFromJsonAsync<JsonElement>();
-            check(changeVerify.IsSuccessStatusCode&&body.GetProperty("profile").GetProperty("email").GetString()=="updated@example.com","Verified email update is saved and returned");
         }
         // The typed signup phone cannot log in until SMS-linked; linking
         // uses Bevatel exactly as before, then phone login works.
@@ -392,10 +381,10 @@ internal static class WalletSplitHttpChecks
         using(var unverifiedPhone=await Send(HttpMethod.Post,"/api/auth/otp/request",phoneOnly.Token,phoneOnly.Csrf,new{phone=signupPhone}))
         {
             var body=await unverifiedPhone.Content.ReadFromJsonAsync<JsonElement>();
-            check(unverifiedPhone.IsSuccessStatusCode&&body.GetProperty("status").GetString()=="not_registered"&&smsTransport.Messages.Count==2&&mailTransport.Messages.Count==4,"Unverified signup phone login returns not_registered and sends NO SMS");
+            check(unverifiedPhone.IsSuccessStatusCode&&body.GetProperty("status").GetString()=="not_registered"&&smsTransport.Messages.Count==2&&mailTransport.Messages.Count==3,"Unverified signup phone login returns not_registered and sends NO SMS");
         }
         using var smsLinkRequest=await Send(HttpMethod.Post,"/api/profile/phone/request",signupToken,signupCsrf,new{phone=signupPhone});
-        check(smsLinkRequest.IsSuccessStatusCode&&smsTransport.Messages.Count==3&&mailTransport.Messages.Count==4,"Phone link code sent via Bevatel only");
+        check(smsLinkRequest.IsSuccessStatusCode&&smsTransport.Messages.Count==3&&mailTransport.Messages.Count==3,"Phone link code sent via Bevatel only");
         var smsLinkId=(await smsLinkRequest.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("challengeId").GetString();
         var smsLinkCode=Regex.Match(smsTransport.Messages[2].GetProperty("body").GetString()!,@"رمز التحقق ([0-9]{6})").Groups[1].Value;
         check(smsTransport.Messages[2].GetProperty("dests")[0].GetString()==signupPhone,"Phone link SMS addressed to the Saudi number");
@@ -409,21 +398,26 @@ internal static class WalletSplitHttpChecks
             var body=await smsLinkVerify.Content.ReadFromJsonAsync<JsonElement>();
             check(smsLinkVerify.IsSuccessStatusCode&&body.GetProperty("profile").GetProperty("phone").GetString()==ConversationLifecycle.MaskPhone(signupPhone),"Bevatel-verified phone link shows masked phone");
         }
+        using(var phoneChange=await Send(HttpMethod.Post,"/api/profile/phone/request",signupToken,signupCsrf,new{phone="9665"+Random.Shared.Next(10000000,99999999).ToString()}))
+        {
+            var body=await phoneChange.Content.ReadFromJsonAsync<JsonElement>();
+            check(phoneChange.StatusCode==HttpStatusCode.Forbidden&&body.GetProperty("status").GetString()=="phone_verified"&&smsTransport.Messages.Count==3,"Verified phone is immutable, nothing sent");
+        }
         using(var phoneRequest=await Send(HttpMethod.Post,"/api/auth/otp/request",phoneOnly.Token,phoneOnly.Csrf,new{phone=signupPhone}))
-            check(phoneRequest.IsSuccessStatusCode&&smsTransport.Messages.Count==4&&mailTransport.Messages.Count==4,"Phone-only login for linked number uses Bevatel exactly as before");
+            check(phoneRequest.IsSuccessStatusCode&&smsTransport.Messages.Count==4&&mailTransport.Messages.Count==3,"Phone-only login for linked number uses Bevatel exactly as before");
         // Signup without a phone is rejected: phone_required, nothing sent.
         var onlySignup=await Bootstrap();
         using(var noPhoneRequest=await Send(HttpMethod.Post,"/api/auth/otp/request",onlySignup.Token,onlySignup.Csrf,new{email="only@example.com",signup=true}))
         {
             var body=await noPhoneRequest.Content.ReadFromJsonAsync<JsonElement>();
-            check(noPhoneRequest.StatusCode==HttpStatusCode.BadRequest&&body.GetProperty("status").GetString()=="phone_required"&&body.GetProperty("field").GetString()=="phone"&&mailTransport.Messages.Count==4&&smsTransport.Messages.Count==4,"Signup without phone returns phone_required and sends NO code");
+            check(noPhoneRequest.StatusCode==HttpStatusCode.BadRequest&&body.GetProperty("status").GetString()=="phone_required"&&body.GetProperty("field").GetString()=="phone"&&mailTransport.Messages.Count==3&&smsTransport.Messages.Count==4,"Signup without phone returns phone_required and sends NO code");
         }
         // With a phone the same signup proceeds; it is saved pending.
         var onlyPhone="9665"+Random.Shared.Next(10000000,99999999).ToString();
         using var onlyRequest=await Send(HttpMethod.Post,"/api/auth/otp/request",onlySignup.Token,onlySignup.Csrf,new{email="only@example.com",signup=true,phone="+"+onlyPhone});
         var onlyBody=await onlyRequest.Content.ReadFromJsonAsync<JsonElement>();
-        check(onlyRequest.IsSuccessStatusCode&&onlyBody.GetProperty("status").GetString()=="sent"&&onlyBody.GetProperty("phoneVerificationRequired").GetBoolean()&&mailTransport.Messages.Count==5,"Signup with required phone sent and flags phone verification required");
-        var onlyCode=Regex.Match(mailTransport.Messages[4].GetProperty("text").GetString()!,@"رمز التحقق ([0-9]{6})").Groups[1].Value;
+        check(onlyRequest.IsSuccessStatusCode&&onlyBody.GetProperty("status").GetString()=="sent"&&onlyBody.GetProperty("phoneVerificationRequired").GetBoolean()&&mailTransport.Messages.Count==4,"Signup with required phone sent and flags phone verification required");
+        var onlyCode=Regex.Match(mailTransport.Messages[3].GetProperty("text").GetString()!,@"رمز التحقق ([0-9]{6})").Groups[1].Value;
         using var onlyVerify=await Send(HttpMethod.Post,"/api/auth/otp/verify",onlySignup.Token,onlySignup.Csrf,new{challengeId=onlyBody.GetProperty("challengeId").GetString(),code=onlyCode});
         var onlyToken=(await onlyVerify.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("sessionToken").GetString()!;
         using var onlyRefresh=await Send(HttpMethod.Get,"/api/session",onlyToken);
@@ -437,7 +431,7 @@ internal static class WalletSplitHttpChecks
         using(var knownRequest=await Send(HttpMethod.Post,"/api/auth/otp/request",knownSignup.Token,knownSignup.Csrf,new{email="only@example.com",signup=true,phone="+966500000078"}))
         {
             var body=await knownRequest.Content.ReadFromJsonAsync<JsonElement>();
-            check(knownRequest.IsSuccessStatusCode&&body.GetProperty("status").GetString()=="already_registered"&&body.GetProperty("field").GetString()=="email"&&mailTransport.Messages.Count==5,"Signup with registered email returns already_registered/email, nothing sent");
+            check(knownRequest.IsSuccessStatusCode&&body.GetProperty("status").GetString()=="already_registered"&&body.GetProperty("field").GetString()=="email"&&mailTransport.Messages.Count==4,"Signup with registered email returns already_registered/email, nothing sent");
         }
         wrapped.Value=new RePayOptions { WalletAuthEnabled=true,WalletSplitFrontendEnabled=true,WalletOtpProvider="disabled",DatabaseConnectionString=pg };
         using(var disabledSms=await Send(HttpMethod.Post,"/api/auth/otp/request",refusal.Token,refusal.Csrf,new{phone}))
@@ -446,7 +440,7 @@ internal static class WalletSplitHttpChecks
         // ignored, no sample code is issued, and its verify route is gone.
         var sandbox=await Bootstrap();
         using(var legacyField=await Send(HttpMethod.Post,"/api/auth/otp/request",sandbox.Token,sandbox.Csrf,new{phone,allowPreview=true}))
-            check(legacyField.StatusCode==HttpStatusCode.ServiceUnavailable&&smsTransport.Messages.Count==4&&mailTransport.Messages.Count==5,"Removed trial mode issues no challenge and sends nothing");
+            check(legacyField.StatusCode==HttpStatusCode.ServiceUnavailable&&smsTransport.Messages.Count==4&&mailTransport.Messages.Count==4,"Removed trial mode issues no challenge and sends nothing");
         using(var goneRoute=await Send(HttpMethod.Post,"/api/auth/otp/preview-verify",sandbox.Token,sandbox.Csrf,new{challengeId=ConversationStore.NewWalletToken(),code="123456"}))
             check(goneRoute.StatusCode==HttpStatusCode.NotFound,"Removed trial verify route returns 404");
         using(var inaccessible=await Send(HttpMethod.Get,"/api/profile",sandbox.Token))

@@ -133,6 +133,22 @@ internal static class WalletSecurityChecks
         check(await db.MarkWalletSmsAcceptedAsync(rivalLink,rivalSession,default),"Rival phone-link SMS acceptance recorded");
         check(await db.VerifyWalletPhoneLinkAsync(rivalOwner!,rivalLink,rivalSession,"778899",emailBase.AddMinutes(10),default,requireSmsAcceptance:true)=="conflict","Linking another account's phone conflicts even with the code");
         check(await db.FindWalletPhoneOwnerAsync(typedPhone,default)==emailOwner.UserId,"Phone remains linked to its original account");
+        // Verified email and verified phone are immutable.
+        check(emailProfile is {EmailVerified:true},"Profile reports the signup email as verified");
+        check(await db.GetVerifiedWalletEmailAsync(emailOwner.UserId,default)==signupEmail,"Verified email lookup returns the proven address");
+        check(await db.GetVerifiedWalletPhoneAsync(loginOwner!,default)==typedPhone,"Verified phone lookup returns the linked number");
+        var changeEmail="changed-"+Guid.NewGuid().ToString("N")+"@example.com";
+        var changeChallenge=ConversationStore.NewWalletToken();
+        check(await db.CreateWalletChallengeAsync(changeChallenge,ConversationStore.EmailChallengeKey(changeEmail),loginSession,"135790",emailBase.AddMinutes(11),default,limitPaidEmail:true),"Email-change challenge created for immutability check");
+        check(await db.MarkWalletEmailAcceptedAsync(changeChallenge,loginSession,changeEmail,default),"Email-change acceptance recorded");
+        check(await db.VerifyWalletEmailChangeAsync(loginOwner!,changeChallenge,loginSession,"135790",emailBase.AddMinutes(11),default)=="email_verified","Verified email cannot be changed even with the new code");
+        check((await db.ReadWalletProfileAsync(loginOwner!,default))?.Email==signupEmail,"Email unchanged after blocked change");
+        var otherPhone="9665"+Random.Shared.Next(10000000,99999999).ToString();
+        var relinkChallenge=ConversationStore.NewWalletToken();
+        check(await db.CreateWalletChallengeAsync(relinkChallenge,otherPhone,loginSession,"246801",emailBase.AddMinutes(11),default,limitPaidSms:true),"Phone-change challenge created for immutability check");
+        check(await db.MarkWalletSmsAcceptedAsync(relinkChallenge,loginSession,default),"Phone-change SMS acceptance recorded");
+        check(await db.VerifyWalletPhoneLinkAsync(loginOwner!,relinkChallenge,loginSession,"246801",emailBase.AddMinutes(11),default,requireSmsAcceptance:true)=="phone_verified","Verified phone cannot be changed even with the new code");
+        check(await db.FindWalletPhoneOwnerAsync(typedPhone,default)==emailOwner.UserId&&!await db.HasLinkedWalletPhoneAsync(otherPhone,default),"Phone unchanged after blocked change");
         // Pending phone: typed at signup, saved shown-but-unverified, then
         // SMS login proves possession, logs into that account and links it.
         var pendingEmail="pending-"+Guid.NewGuid().ToString("N")+"@example.com";

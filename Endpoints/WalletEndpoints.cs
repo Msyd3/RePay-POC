@@ -21,7 +21,7 @@ public static class WalletEndpoints
         if(Regex.IsMatch(value,@"^05[0-9]{8}$"))value="966"+value[1..];
         return Regex.IsMatch(value,@"^9665[0-9]{8}$")?value:null;
     }
-    private static object PublicProfile(WalletProfile profile)=>new{profile.PublicId,profile.FullName,profile.Email,profile.Phone,profile.PhoneVerified,profile.PendingPhone,profile.Avatar,profile.RegistrationRequired};
+    private static object PublicProfile(WalletProfile profile)=>new{profile.PublicId,profile.FullName,profile.Email,profile.Phone,profile.PhoneVerified,profile.PendingPhone,profile.EmailVerified,profile.Avatar,profile.RegistrationRequired};
     private static bool ValidCode(string? code)=>code is not null&&Regex.IsMatch(code,@"^[0-9]{6}$");
     private static bool IsMetaOtp(RePayOptions options)=>string.Equals(options.WalletOtpProvider,"meta",StringComparison.OrdinalIgnoreCase);
     private static bool IsBevatelOtp(RePayOptions options)=>string.Equals(options.WalletOtpProvider,"bevatel",StringComparison.OrdinalIgnoreCase);
@@ -44,6 +44,8 @@ public static class WalletEndpoints
         "too_many_attempts"=>Reason("too_many_attempts",429),
         "invalid_code"=>Reason("invalid_code",401),
         "already_registered"=>Reason("already_registered",field:"email"),
+        "email_verified"=>Reason("email_verified",403,field:"email"),
+        "phone_verified"=>Reason("phone_verified",403,field:"phone"),
         _=>Reason("invalid_challenge",401)
     };
     private static string? NormalizeE164(string? input)
@@ -248,8 +250,9 @@ public static class WalletEndpoints
             if(!await db.UpdateWalletProfileAsync(owner,request.FullName,request.Avatar?.Id,ct))return Results.BadRequest();
             var profile=await db.ReadWalletProfileAsync(owner,ct);return profile is null?Results.Unauthorized():Results.Ok(PublicProfile(profile));
         }).RequireRateLimiting("wallet-auth");
-        // Add/update email: code goes to the NEW address via Resend only and
-        // the address is saved only after verification. Bevatel untouched.
+        // Add email (only while none is code-verified yet; a verified email is
+        // immutable): code goes to the NEW address via Resend only and the
+        // address is saved only after verification. Bevatel untouched.
         routes.MapPost("/profile/email/request",async (WalletEmailChange request,HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db,ResendOtpClient mail,CancellationToken ct)=>{
             ctx.Response.Headers.CacheControl="no-store";var token=Token(ctx,options.Value);
             if(!Enabled(ctx,options.Value,db))return Results.StatusCode(503);
@@ -259,6 +262,9 @@ public static class WalletEndpoints
             if(!EmailAvailable(options.Value))return Reason("service_unavailable",503);
             var existing=await db.FindWalletAccountByEmailAsync(email,ct);
             if(existing is not null&&existing.Value.UserId!=owner.UserId)return Reason("already_registered",field:"email");
+            // A code-verified email can never be changed; only an account
+            // with no verified email yet may add/verify one (once).
+            if(await db.GetVerifiedWalletEmailAsync(owner.UserId,ct) is not null)return Reason("email_verified",403,field:"email");
             return await EmailChallenge(ConversationStore.EmailChallengeKey(email),email,token!,db,mail,options.Value,ct,request.Language,registered:true);
         }).RequireRateLimiting("wallet-otp-send");
         routes.MapPost("/profile/email/verify",async (WalletVerification request,HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db,CancellationToken ct)=>{
@@ -290,6 +296,8 @@ public static class WalletEndpoints
             var phoneOwner=await db.FindWalletPhoneOwnerAsync(e164,ct);
             if(phoneOwner is not null&&phoneOwner!=owner.UserId)return Reason("already_registered",field:"phone");
             if(phoneOwner==owner.UserId)return Results.Ok(new{status="already_linked",phoneVerificationRequired=false});
+            // A code-verified phone can never be changed to another number.
+            if(await db.GetVerifiedWalletPhoneAsync(owner,ct) is not null)return Reason("phone_verified",403,field:"phone");
             var pendingOwner=await db.FindPendingWalletPhoneOwnerAsync(e164,ct);
             if(pendingOwner is not null&&pendingOwner!=owner.UserId)return Reason("already_registered",field:"phone");
             if(!await db.SavePendingWalletPhoneAsync(owner.UserId,e164,ct))return Reason("already_registered",field:"phone");
