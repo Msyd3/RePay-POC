@@ -691,17 +691,21 @@ Check((await registrationStore.FindByMobileAsync(registrationPhone,default))?.Di
 Check((await registrationStore.ReadWalletProfileAsync(walletOwner!,default))?.Avatar?.Id=="remoji-01","Avatar is keyed by canonical user ID");
 Check(await registrationStore.ReadWalletSessionAsync(walletSession,walletNow.AddMinutes(20),default) is not null,"Recent activity extends idle window");
 Check(await registrationStore.ReadWalletSessionAsync(walletSession,walletNow.AddMinutes(40),default) is not null,"Idle activity remains renewable within absolute expiry");
-Check(await registrationStore.ReadWalletSessionAsync(walletSession,walletNow.AddMinutes(71),default) is null,"Idle wallet session expires after 30 minutes");
-Check(await registrationStore.ReadWalletSessionAsync(walletSession,walletNow.AddHours(9),default) is null,"Wallet session expires");
+Check(await registrationStore.ReadWalletSessionAsync(walletSession,walletNow.AddMinutes(71),default) is not null,"No idle logout before one month");
+Check(await registrationStore.ReadWalletSessionAsync(walletSession,walletNow.AddDays(29),default) is not null,"Wallet session still valid after 29 days");
+Check(await registrationStore.ReadWalletSessionAsync(walletSession,walletNow.AddDays(31),default) is null,"Wallet session expires after 30 days");
 await registrationStore.DeleteWalletSessionAsync(walletSession,default);
 Check(await registrationStore.ReadWalletSessionAsync(walletSession,walletNow,default) is null,"Logout revokes wallet session server-side");
 var limitedChallenge=ConversationStore.NewWalletToken();
 Check(await registrationStore.CreateWalletChallengeAsync(limitedChallenge,registrationPhone,browserA,"123456",walletNow.AddMinutes(1),default),"New code after cooldown");
-for(var i=0;i<5;i++)Check(!await registrationStore.VerifyWalletChallengeAsync(limitedChallenge,browserA,"000000",walletSession,walletNow.AddMinutes(1),default),"Invalid code rejected");
-Check(!await registrationStore.VerifyWalletChallengeAsync(limitedChallenge,browserA,"123456",walletSession,walletNow.AddMinutes(1),default),"Attempt limit blocks correct code after guessing limit");
+Check(await registrationStore.VerifyWalletChallengeDetailedAsync(limitedChallenge,browserA,"000000",walletSession,walletNow.AddMinutes(1),default)=="invalid_code","Wrong code reason is invalid_code exactly");
+for(var i=0;i<3;i++)Check(!await registrationStore.VerifyWalletChallengeAsync(limitedChallenge,browserA,"000000",walletSession,walletNow.AddMinutes(1),default),"Invalid code rejected");
+Check(await registrationStore.VerifyWalletChallengeDetailedAsync(limitedChallenge,browserA,"000000",walletSession,walletNow.AddMinutes(1),default)=="too_many_attempts","Fifth wrong code reason is too_many_attempts exactly");
+Check(await registrationStore.VerifyWalletChallengeDetailedAsync(limitedChallenge,browserA,"123456",walletSession,walletNow.AddMinutes(1),default)=="too_many_attempts","Attempt limit blocks correct code after guessing limit");
 var expiredChallenge=ConversationStore.NewWalletToken();
 Check(await registrationStore.CreateWalletChallengeAsync(expiredChallenge,registrationPhone,browserA,"654321",walletNow.AddMinutes(2),default),"Create replacement challenge");
-Check(!await registrationStore.VerifyWalletChallengeAsync(expiredChallenge,browserA,"654321",walletSession,walletNow.AddMinutes(8),default),"Expired OTP rejected");
+Check(await registrationStore.VerifyWalletChallengeDetailedAsync(expiredChallenge,browserA,"654321",walletSession,walletNow.AddMinutes(8),default)=="expired","Expired OTP reason is expired exactly");
+Check(await registrationStore.VerifyWalletChallengeDetailedAsync(ConversationStore.NewWalletToken(),browserA,"654321",walletSession,walletNow.AddMinutes(2),default)=="invalid_challenge","Unknown challenge reason is invalid_challenge exactly");
 
 await WalletSecurityChecks.RunAsync(registrationStore,registeredId,registrationPhone,Check);
 var pgEnvironment=Environment.GetEnvironmentVariable("REPAY_TEST_POSTGRES");

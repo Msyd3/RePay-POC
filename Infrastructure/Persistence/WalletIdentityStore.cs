@@ -134,6 +134,20 @@ public sealed partial class ConversationStore
         return await cmd.ExecuteScalarAsync(ct) as string;
     }
 
+    // Seconds until a new code may be requested for this phone (60s
+    // cooldown from the last challenge), or null when no live challenge
+    // exists, which means a quota/rate limit is the blocker instead.
+    public async Task<int?> WalletChallengeRetryAfterAsync(string phone,DateTimeOffset now,CancellationToken ct)
+    {
+        await using var db=CreateConnection();await db.OpenAsync(ct);await using var cmd=db.CreateCommand();
+        cmd.CommandText=$"SELECT created_at FROM {SchemaPrefix}repay_wallet_challenges WHERE phone=@phone AND expires_at>@now";
+        Add(cmd,"phone",phone);Add(cmd,"now",WalletTime(now));
+        var created=await cmd.ExecuteScalarAsync(ct) as string;
+        if(created is null||!DateTimeOffset.TryParse(created,out var at))return null;
+        var wait=(int)Math.Ceiling((at.AddMinutes(1)-now).TotalSeconds);
+        return wait>0?wait:null;
+    }
+
     public async Task<string?> WalletChallengePhoneAsync(string id,string browserToken,DateTimeOffset now,CancellationToken ct,bool requireSmsAcceptance=false)
     {
         await using var db=CreateConnection();await db.OpenAsync(ct);await using var cmd=db.CreateCommand();
@@ -143,7 +157,27 @@ public sealed partial class ConversationStore
     }
 
     public async Task<bool> VerifyWalletChallengeAsync(string id,string browserToken,string code,string newToken,DateTimeOffset now,CancellationToken ct,bool splitFrontend=false,bool requireSmsAcceptance=false)
+        => await VerifyWalletChallengeDetailedAsync(id,browserToken,code,newToken,now,ct,splitFrontend,requireSmsAcceptance)=="ok";
+    // Exact failure reason so the UI can tell the user precisely what
+    // happened: ok | invalid_code | expired | too_many_attempts |
+    // invalid_challenge (unknown/consumed/wrong browser/not accepted).
+    public async Task<string> VerifyWalletChallengeDetailedAsync(string id,string browserToken,string code,string newToken,DateTimeOffset now,CancellationToken ct,bool splitFrontend=false,bool requireSmsAcceptance=false)
     {
+        {
+            await using var probe=CreateConnection();await probe.OpenAsync(ct);await using var pc=probe.CreateCommand();
+            pc.CommandText=$"""
+                SELECT expires_at,attempts,
+                (id IN (SELECT challenge_id FROM {SchemaPrefix}repay_wallet_sms_acceptances) OR id IN (SELECT challenge_id FROM {SchemaPrefix}repay_wallet_email_challenges))
+                FROM {SchemaPrefix}repay_wallet_challenges WHERE id=@id AND browser_hash=@browser
+                """;
+            Add(pc,"id",id);Add(pc,"browser",WalletHash(browserToken));
+            await using var pr=await pc.ExecuteReaderAsync(ct);
+            if(!await pr.ReadAsync(ct))return "invalid_challenge";
+            var expires=pr.GetString(0);var attempts=pr.GetInt32(1);var accepted=!pr.IsDBNull(2)&&pr.GetValue(2) is true or 1L or 1;
+            if(requireSmsAcceptance&&!accepted)return "invalid_challenge";
+            if(string.CompareOrdinal(expires,WalletTime(now))<=0)return "expired";
+            if(attempts>=5)return "too_many_attempts";
+        }
         await using var db=CreateConnection(); await db.OpenAsync(ct);await using var tx=await db.BeginTransactionAsync(ct);
         await using var cmd=db.CreateCommand();cmd.Transaction=tx;
         // Atomic attempt count limits concurrent guesses across replicas.
@@ -156,11 +190,17 @@ public sealed partial class ConversationStore
         Add(cmd,"id",id); Add(cmd,"browser",WalletHash(browserToken)); Add(cmd,"now",WalletTime(now));
         string? phone=null,pin=null;
         await using(var r=await cmd.ExecuteReaderAsync(ct)){if(await r.ReadAsync(ct)){phone=r.GetString(0);pin=r.GetString(1);}}
-        if(phone is null || !WalletEqual(pin,WalletMac(browserToken,"otp:"+id+":"+code))){await tx.CommitAsync(ct);return false;}
+        if(phone is null){await tx.CommitAsync(ct);return "invalid_challenge";}
+        if(!WalletEqual(pin,WalletMac(browserToken,"otp:"+id+":"+code)))
+        {
+            cmd.Parameters.Clear();cmd.CommandText=$"SELECT attempts FROM {SchemaPrefix}repay_wallet_challenges WHERE id=@id";
+            Add(cmd,"id",id);var used=Convert.ToInt32(await cmd.ExecuteScalarAsync(ct)??5);
+            await tx.CommitAsync(ct);return used>=5?"too_many_attempts":"invalid_code";
+        }
         // Consume challenge before minting session; rollback on any failure.
         cmd.Parameters.Clear();cmd.CommandText=$"DELETE FROM {SchemaPrefix}repay_wallet_challenges WHERE id=@id AND browser_hash=@browser";
         Add(cmd,"id",id);Add(cmd,"browser",WalletHash(browserToken));
-        if(await cmd.ExecuteNonQueryAsync(ct)!=1){await tx.RollbackAsync(ct);return false;}
+        if(await cmd.ExecuteNonQueryAsync(ct)!=1){await tx.RollbackAsync(ct);return "invalid_challenge";}
         cmd.Parameters.Clear();cmd.CommandText=$"DELETE FROM {SchemaPrefix}repay_wallet_sms_acceptances WHERE challenge_id=@id";
         Add(cmd,"id",id);await cmd.ExecuteNonQueryAsync(ct);
         cmd.Parameters.Clear();cmd.CommandText=$"DELETE FROM {SchemaPrefix}repay_wallet_email_challenges WHERE challenge_id=@id";
@@ -175,7 +215,7 @@ public sealed partial class ConversationStore
         cmd.Parameters.Clear();cmd.CommandText=$"INSERT INTO {SchemaPrefix}repay_wallet_session_activity(token_hash,last_seen) VALUES(@token,@now)";
         Add(cmd,"token",WalletHash(newToken));Add(cmd,"now",WalletTime(now));await cmd.ExecuteNonQueryAsync(ct);
         await AppendWalletAuditAsync(db,tx,userId,"session.login",now,ct);
-        await tx.CommitAsync(ct);return true;
+        await tx.CommitAsync(ct);return "ok";
     }
 
     public async Task<WalletPrincipal?> ReadWalletSessionAsync(string token,DateTimeOffset now,CancellationToken ct)
@@ -297,10 +337,24 @@ public sealed partial class ConversationStore
             """;
         Add(cmd,"id",id);Add(cmd,"browser",WalletHash(browserToken));Add(cmd,"phone",owner.Phone);Add(cmd,"now",WalletTime(now));
         var pin=await cmd.ExecuteScalarAsync(ct) as string;
-        if(pin is null||!WalletEqual(pin,WalletMac(browserToken,"otp:"+id+":"+code))){await tx.CommitAsync(ct);return "invalid";}
+        if(pin is null)
+        {
+            cmd.Parameters.Clear();cmd.CommandText=$"SELECT expires_at,attempts FROM {SchemaPrefix}repay_wallet_challenges WHERE id=@id AND browser_hash=@browser AND phone=@phone";
+            Add(cmd,"id",id);Add(cmd,"browser",WalletHash(browserToken));Add(cmd,"phone",owner.Phone);
+            string reason="invalid_challenge";
+            await using(var r=await cmd.ExecuteReaderAsync(ct))
+                if(await r.ReadAsync(ct))reason=string.CompareOrdinal(r.GetString(0),WalletTime(now))<=0?"expired":r.GetInt32(1)>=5?"too_many_attempts":"invalid_challenge";
+            await tx.CommitAsync(ct);return reason;
+        }
+        if(!WalletEqual(pin,WalletMac(browserToken,"otp:"+id+":"+code)))
+        {
+            cmd.Parameters.Clear();cmd.CommandText=$"SELECT attempts FROM {SchemaPrefix}repay_wallet_challenges WHERE id=@id";
+            Add(cmd,"id",id);var used=Convert.ToInt32(await cmd.ExecuteScalarAsync(ct)??5);
+            await tx.CommitAsync(ct);return used>=5?"too_many_attempts":"invalid_code";
+        }
         cmd.Parameters.Clear();cmd.CommandText=$"SELECT email FROM {SchemaPrefix}repay_wallet_email_challenges WHERE challenge_id=@id";
         Add(cmd,"id",id);var email=await cmd.ExecuteScalarAsync(ct) as string;
-        if(email is null){await tx.RollbackAsync(ct);return "invalid";}
+        if(email is null){await tx.RollbackAsync(ct);return "invalid_challenge";}
         cmd.Parameters.Clear();cmd.CommandText=$"SELECT user_id FROM {SchemaPrefix}repay_wallet_contact_emails WHERE lower(email)=lower(@email) AND user_id<>@user LIMIT 1";
         Add(cmd,"email",email);Add(cmd,"user",owner.UserId);
         if(await cmd.ExecuteScalarAsync(ct) is string){await tx.CommitAsync(ct);return "conflict";}

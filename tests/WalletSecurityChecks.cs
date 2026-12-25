@@ -11,8 +11,9 @@ internal static class WalletSecurityChecks
         var challenge=ConversationStore.NewWalletToken();
         check(await db.CreateWalletChallengeAsync(challenge,phone,browser,"123456",now,default),"Create new quota-window OTP");
         check(await db.VerifyWalletChallengeAsync(challenge,browser,"123456",session,now,default),"Authenticate test wallet");
-        check(await db.ReadWalletSessionAsync(session,now.AddMinutes(29),default) is not null,"Idle boundary accepts recent session");
-        check(await db.ReadWalletSessionAsync(session,now.AddMinutes(60),default) is null,"Idle expired session rejected");
+        check(WalletSecurity.SessionLifetime==TimeSpan.FromDays(30)&&WalletSecurity.SplitSessionLifetime==TimeSpan.FromDays(30),"Session lifetime is one month in both modes");
+        check(await db.ReadWalletSessionAsync(session,now.AddDays(29),default) is not null,"Session still valid after 29 days");
+        check(await db.ReadWalletSessionAsync(session,now.AddDays(31),default) is null,"Session expired after 30 days rejected");
         for(int i=1;i<WalletSecurity.OtpSendsPerHour;i++)
             check(await db.CreateWalletChallengeAsync(ConversationStore.NewWalletToken(),phone,browser,"123456",now.AddMinutes(i),default),"OTP quota slot");
         check(!await db.CreateWalletChallengeAsync(ConversationStore.NewWalletToken(),phone,ConversationStore.NewWalletToken(),"123456",now.AddMinutes(10),default),"Durable per-phone hourly OTP quota blocks browser rotation");

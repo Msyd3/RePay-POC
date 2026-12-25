@@ -6,10 +6,11 @@ namespace RePay.WhatsAppPoc.Services;
 public static class WalletSecurity
 {
     public static readonly TimeSpan ChallengeLifetime = TimeSpan.FromMinutes(5);
-    public static readonly TimeSpan SessionLifetime = TimeSpan.FromHours(8);
-    public static readonly TimeSpan SessionIdleTimeout = TimeSpan.FromMinutes(30);
-    // The split frontend has no persistent browser credentials.
-    public static readonly TimeSpan SplitSessionLifetime = TimeSpan.FromMinutes(15);
+    // A verified login stays signed in for one month (30 days) from login,
+    // then logs out automatically. No shorter idle timeout cuts it short.
+    public static readonly TimeSpan SessionLifetime = TimeSpan.FromDays(30);
+    public static readonly TimeSpan SessionIdleTimeout = TimeSpan.FromDays(30);
+    public static readonly TimeSpan SplitSessionLifetime = TimeSpan.FromDays(30);
     public const int OtpSendsPerHour = 5;
     public const int OtpSendsPerDay = 15;
     // Paid SMS pilot caps across all phones and replicas, in addition to per-phone/IP limits.
