@@ -443,7 +443,7 @@ internal static class WalletSplitHttpChecks
         using(var onlyRegister=await Send(HttpMethod.Post,"/api/auth/register",onlyToken,onlyCsrf,new{fullName="سالم أحمد",email="only@example.com",acceptedTerms=true,legalVersion="test-doc-v1",phone="+"+onlyPhone}))
         {
             var profile=await onlyRegister.Content.ReadFromJsonAsync<JsonElement>();
-            check(onlyRegister.IsSuccessStatusCode&&profile.GetProperty("email").GetString()=="only@example.com"&&profile.GetProperty("phone").ValueKind==JsonValueKind.Null&&profile.GetProperty("pendingPhone").GetString()=="+"+onlyPhone,"Signup phone saved pending, not linked until SMS-verified");
+            check(onlyRegister.IsSuccessStatusCode&&profile.GetProperty("email").GetString()=="only@example.com"&&profile.GetProperty("phone").GetString()==ConversationLifecycle.MaskPhone(onlyPhone)&&!profile.GetProperty("phoneVerified").GetBoolean()&&profile.GetProperty("pendingPhone").GetString()=="+"+onlyPhone&&!await db.HasLinkedWalletPhoneAsync(onlyPhone,default),"Signup shows masked pending phone without marking it verified or linked");
         }
         var knownSignup=await Bootstrap();
         using(var knownRequest=await Send(HttpMethod.Post,"/api/auth/otp/request",knownSignup.Token,knownSignup.Csrf,new{email="only@example.com",signup=true,phone="+966500000078"}))
