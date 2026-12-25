@@ -390,34 +390,37 @@ internal static class WalletSplitHttpChecks
             var body=await expiredResend.Content.ReadFromJsonAsync<JsonElement>();
             check(body.GetProperty("status").GetString()=="expired","Resend of dead challenge reports expired exactly");
         }
-        // The typed signup phone cannot log in until SMS-linked; linking
-        // uses Bevatel exactly as before, then phone login works.
-        var phoneOnly=await Bootstrap();
-        using(var unverifiedPhone=await Send(HttpMethod.Post,"/api/auth/otp/request",phoneOnly.Token,phoneOnly.Csrf,new{phone=signupPhone}))
+        // Current intended pending-phone login: the saved number can
+        // request an SMS, but it cannot access the account until possession
+        // is proven. Confirm the existing email identity is preserved.
+        var pendingLogin=await Bootstrap();
+        using var pendingRequest=await Send(HttpMethod.Post,"/api/auth/otp/request",pendingLogin.Token,pendingLogin.Csrf,new{phone=signupPhone});
+        var pendingBody=await pendingRequest.Content.ReadFromJsonAsync<JsonElement>();
+        check(pendingRequest.IsSuccessStatusCode&&pendingBody.GetProperty("status").GetString()=="sent"&&smsTransport.Messages.Count==3&&mailTransport.Messages.Count==3,"Pending signup phone receives a sign-in challenge via Bevatel only");
+        var pendingId=pendingBody.GetProperty("challengeId").GetString();
+        var pendingCode=Regex.Match(smsTransport.Messages[2].GetProperty("body").GetString()!,@"رمز التحقق ([0-9]{6})").Groups[1].Value;
+        check(smsTransport.Messages[2].GetProperty("dests")[0].GetString()==signupPhone&&pendingCode.Length==6,"Pending login SMS addressed to the Saudi fixture number");
+        using(var unproved=await Send(HttpMethod.Get,"/api/profile",pendingLogin.Token))
+            check(unproved.StatusCode==HttpStatusCode.Unauthorized&&!await db.HasLinkedWalletPhoneAsync(signupPhone,default),"Pending phone without verification has no session or linked identity");
+        using(var wrongPending=await Send(HttpMethod.Post,"/api/auth/otp/verify",pendingLogin.Token,pendingLogin.Csrf,new{challengeId=pendingId,code=pendingCode=="000000"?"111111":"000000"}))
         {
-            var body=await unverifiedPhone.Content.ReadFromJsonAsync<JsonElement>();
-            check(unverifiedPhone.IsSuccessStatusCode&&body.GetProperty("status").GetString()=="not_registered"&&smsTransport.Messages.Count==2&&mailTransport.Messages.Count==3,"Unverified signup phone login returns not_registered and sends NO SMS");
+            var body=await wrongPending.Content.ReadFromJsonAsync<JsonElement>();
+            check(wrongPending.StatusCode==HttpStatusCode.Unauthorized&&body.GetProperty("status").GetString()=="invalid_code"&&!await db.HasLinkedWalletPhoneAsync(signupPhone,default),"Wrong pending-phone OTP links nothing");
         }
-        using var smsLinkRequest=await Send(HttpMethod.Post,"/api/profile/phone/request",signupToken,signupCsrf,new{phone=signupPhone});
-        check(smsLinkRequest.IsSuccessStatusCode&&smsTransport.Messages.Count==3&&mailTransport.Messages.Count==3,"Phone link code sent via Bevatel only");
-        var smsLinkId=(await smsLinkRequest.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("challengeId").GetString();
-        var smsLinkCode=Regex.Match(smsTransport.Messages[2].GetProperty("body").GetString()!,@"رمز التحقق ([0-9]{6})").Groups[1].Value;
-        check(smsTransport.Messages[2].GetProperty("dests")[0].GetString()==signupPhone,"Phone link SMS addressed to the Saudi number");
-        using(var wrongSmsLink=await Send(HttpMethod.Post,"/api/profile/phone/verify",signupToken,signupCsrf,new{challengeId=smsLinkId,code="000000"}))
+        using var pendingVerify=await Send(HttpMethod.Post,"/api/auth/otp/verify",pendingLogin.Token,pendingLogin.Csrf,new{challengeId=pendingId,code=pendingCode});
+        check(pendingVerify.IsSuccessStatusCode,"Correct pending-phone OTP verifies");
+        var linkedToken=(await pendingVerify.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("sessionToken").GetString()!;
+        using(var linkedProfile=await Send(HttpMethod.Get,"/api/profile",linkedToken))
         {
-            var body=await wrongSmsLink.Content.ReadFromJsonAsync<JsonElement>();
-            check(wrongSmsLink.StatusCode==HttpStatusCode.Unauthorized&&body.GetProperty("status").GetString()=="invalid_code"&&!await db.HasLinkedWalletPhoneAsync(signupPhone,default),"Wrong Bevatel link code links nothing");
-        }
-        using(var smsLinkVerify=await Send(HttpMethod.Post,"/api/profile/phone/verify",signupToken,signupCsrf,new{challengeId=smsLinkId,code=smsLinkCode}))
-        {
-            var body=await smsLinkVerify.Content.ReadFromJsonAsync<JsonElement>();
-            check(smsLinkVerify.IsSuccessStatusCode&&body.GetProperty("profile").GetProperty("phone").GetString()==ConversationLifecycle.MaskPhone(signupPhone),"Bevatel-verified phone link shows masked phone");
+            var profile=await linkedProfile.Content.ReadFromJsonAsync<JsonElement>();
+            check(linkedProfile.IsSuccessStatusCode&&profile.GetProperty("email").GetString()=="fresh@example.com"&&profile.GetProperty("phone").GetString()==ConversationLifecycle.MaskPhone(signupPhone)&&await db.HasLinkedWalletPhoneAsync(signupPhone,default),"OTP links phone to original verified email account, not a new account");
         }
         using(var phoneChange=await Send(HttpMethod.Post,"/api/profile/phone/request",signupToken,signupCsrf,new{phone="9665"+Random.Shared.Next(10000000,99999999).ToString()}))
         {
             var body=await phoneChange.Content.ReadFromJsonAsync<JsonElement>();
             check(phoneChange.StatusCode==HttpStatusCode.Forbidden&&body.GetProperty("status").GetString()=="phone_verified"&&smsTransport.Messages.Count==3,"Verified phone is immutable, nothing sent");
         }
+        var phoneOnly=await Bootstrap();
         using(var phoneRequest=await Send(HttpMethod.Post,"/api/auth/otp/request",phoneOnly.Token,phoneOnly.Csrf,new{phone=signupPhone}))
             check(phoneRequest.IsSuccessStatusCode&&smsTransport.Messages.Count==4&&mailTransport.Messages.Count==3,"Phone-only login for linked number uses Bevatel exactly as before");
         // Signup without a phone is rejected: phone_required, nothing sent.
