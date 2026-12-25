@@ -285,6 +285,24 @@ internal static class WalletSplitHttpChecks
         var signupCsrf=(await signupRefresh.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("csrfToken").GetString()!;
         using(var signupRegister=await Send(HttpMethod.Post,"/api/auth/register",signupToken,signupCsrf,new{fullName="سالم أحمد",email="fresh@example.com",acceptedTerms=true,legalVersion="test-doc-v1"}))
             check(signupRegister.IsSuccessStatusCode&&(await signupRegister.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("email").GetString()=="fresh@example.com","Email signup completes registration with contact email");
+        using(var takenEmail=await Send(HttpMethod.Post,"/api/profile/email/request",signupToken,signupCsrf,new{email="person@example.com"}))
+        {
+            var body=await takenEmail.Content.ReadFromJsonAsync<JsonElement>();
+            check(takenEmail.IsSuccessStatusCode&&body.GetProperty("status").GetString()=="already_registered"&&mailTransport.Messages.Count==2,"Email change to another account's address is rejected, nothing sent");
+        }
+        using var changeRequest=await Send(HttpMethod.Post,"/api/profile/email/request",signupToken,signupCsrf,new{email="updated@example.com"});
+        var changeId=(await changeRequest.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("challengeId").GetString();
+        var changeCode=Regex.Match(mailTransport.Messages[2].GetProperty("text").GetString()!,@"رمز التحقق ([0-9]{6})").Groups[1].Value;
+        check(changeRequest.IsSuccessStatusCode&&mailTransport.Messages.Count==3&&smsTransport.Messages.Count==3,"Email update code emailed via Resend only");
+        using(var beforeVerify=await Send(HttpMethod.Get,"/api/profile",signupToken))
+            check((await beforeVerify.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("email").GetString()=="fresh@example.com","New email is not saved before verification");
+        using(var wrongChange=await Send(HttpMethod.Post,"/api/profile/email/verify",signupToken,signupCsrf,new{challengeId=changeId,code="000000"}))
+            check(wrongChange.StatusCode==HttpStatusCode.Unauthorized,"Wrong email-change code is rejected");
+        using(var changeVerify=await Send(HttpMethod.Post,"/api/profile/email/verify",signupToken,signupCsrf,new{challengeId=changeId,code=changeCode}))
+        {
+            var body=await changeVerify.Content.ReadFromJsonAsync<JsonElement>();
+            check(changeVerify.IsSuccessStatusCode&&body.GetProperty("profile").GetProperty("email").GetString()=="updated@example.com","Verified email update is saved and returned");
+        }
         var phoneOnly=await Bootstrap();
         using(var phoneRequest=await Send(HttpMethod.Post,"/api/auth/otp/request",phoneOnly.Token,phoneOnly.Csrf,new{phone}))
             check(phoneRequest.IsSuccessStatusCode&&smsTransport.Messages.Count==4&&mailTransport.Messages.Count==2,"Phone-only login still uses Bevatel exactly as before");

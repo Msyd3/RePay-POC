@@ -250,6 +250,31 @@ public static class WalletEndpoints
             if(!await db.UpdateWalletProfileAsync(owner,request.FullName,request.Avatar?.Id,ct))return Results.BadRequest();
             var profile=await db.ReadWalletProfileAsync(owner,ct);return profile is null?Results.Unauthorized():Results.Ok(PublicProfile(profile));
         }).RequireRateLimiting("wallet-auth");
+        // Add/update email: code goes to the NEW address via Resend only and
+        // the address is saved only after verification. Bevatel untouched.
+        routes.MapPost("/profile/email/request",async (WalletEmailChange request,HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db,ResendOtpClient mail,CancellationToken ct)=>{
+            ctx.Response.Headers.CacheControl="no-store";var token=Token(ctx,options.Value);
+            if(!Enabled(ctx,options.Value,db))return Results.StatusCode(503);
+            if(!Csrf(ctx,options.Value,token))return Results.StatusCode(403);
+            var owner=await db.ReadWalletSessionAsync(token!,DateTimeOffset.UtcNow,ct);if(owner is null)return Results.Unauthorized();
+            if(!WalletRegistrationName.TryValidateEmail(request.Email,out var email))return Results.BadRequest();
+            if(!EmailAvailable(options.Value))return Results.StatusCode(503);
+            var existing=await db.FindWalletByEmailAsync(email,ct);
+            if(existing is not null&&existing.Value.Phone!=owner.Phone)return Results.Ok(new{status="already_registered"});
+            return await EmailChallenge(owner.Phone,email,token!,db,mail,options.Value,ct);
+        }).RequireRateLimiting("wallet-otp-send");
+        routes.MapPost("/profile/email/verify",async (WalletVerification request,HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db,CancellationToken ct)=>{
+            ctx.Response.Headers.CacheControl="no-store";var token=Token(ctx,options.Value);
+            if(!Enabled(ctx,options.Value,db))return Results.StatusCode(503);
+            if(!Csrf(ctx,options.Value,token))return Results.StatusCode(403);
+            var owner=await db.ReadWalletSessionAsync(token!,DateTimeOffset.UtcNow,ct);if(owner is null)return Results.Unauthorized();
+            if(!ConversationStore.ValidWalletToken(request.ChallengeId)||!ValidCode(request.Code))return Results.BadRequest();
+            var result=await db.VerifyWalletEmailChangeAsync(owner,request.ChallengeId!,token!,request.Code!,DateTimeOffset.UtcNow,ct);
+            if(result=="conflict")return Results.Ok(new{status="already_registered"});
+            if(result!="ok")return Results.Unauthorized();
+            var profile=await db.ReadWalletProfileAsync(owner,ct);
+            return profile is null?Results.Unauthorized():Results.Ok(new{status="verified",profile=PublicProfile(profile)});
+        }).RequireRateLimiting("wallet-otp-verify");
         routes.MapPost("/auth/register",async (WalletRegistration request,HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db,CancellationToken ct)=>{
             ctx.Response.Headers.CacheControl="no-store";var token=Token(ctx,options.Value);
             if(!Enabled(ctx,options.Value,db))return Results.StatusCode(503);
@@ -365,6 +390,7 @@ public static class WalletEndpoints
     public sealed record WalletCheck(string? Email=null,string? Phone=null);
     public sealed record WalletChallenge(string? ChallengeId);
     public sealed record WalletVerification(string? ChallengeId,string? Code);
+    public sealed record WalletEmailChange(string? Email);
     public sealed record WalletProfilePatch(string? FullName,WalletAvatar? Avatar);
 }
 

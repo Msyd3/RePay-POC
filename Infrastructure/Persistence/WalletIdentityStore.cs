@@ -283,6 +283,35 @@ public sealed partial class ConversationStore
         if(phone is not null&&await HasWalletIdentityAsync(phone,ct))return true;
         return email is not null&&await FindWalletByEmailAsync(email,ct) is not null;
     }
+    // Email add/update: the pending address lives only on the accepted email
+    // challenge until the code verifies; nothing is saved before that.
+    public async Task<string> VerifyWalletEmailChangeAsync(WalletPrincipal owner,string id,string browserToken,string code,DateTimeOffset now,CancellationToken ct)
+    {
+        await using var db=CreateConnection();await db.OpenAsync(ct);await using var tx=await db.BeginTransactionAsync(ct);
+        await using var cmd=db.CreateCommand();cmd.Transaction=tx;
+        cmd.CommandText=$"""
+            UPDATE {SchemaPrefix}repay_wallet_challenges SET attempts=attempts+1
+                WHERE id=@id AND browser_hash=@browser AND phone=@phone AND expires_at>@now AND attempts<5
+                AND id IN (SELECT challenge_id FROM {SchemaPrefix}repay_wallet_email_challenges)
+                RETURNING pin_hash
+            """;
+        Add(cmd,"id",id);Add(cmd,"browser",WalletHash(browserToken));Add(cmd,"phone",owner.Phone);Add(cmd,"now",WalletTime(now));
+        var pin=await cmd.ExecuteScalarAsync(ct) as string;
+        if(pin is null||!WalletEqual(pin,WalletMac(browserToken,"otp:"+id+":"+code))){await tx.CommitAsync(ct);return "invalid";}
+        cmd.Parameters.Clear();cmd.CommandText=$"SELECT email FROM {SchemaPrefix}repay_wallet_email_challenges WHERE challenge_id=@id";
+        Add(cmd,"id",id);var email=await cmd.ExecuteScalarAsync(ct) as string;
+        if(email is null){await tx.RollbackAsync(ct);return "invalid";}
+        cmd.Parameters.Clear();cmd.CommandText=$"SELECT user_id FROM {SchemaPrefix}repay_wallet_contact_emails WHERE lower(email)=lower(@email) AND user_id<>@user LIMIT 1";
+        Add(cmd,"email",email);Add(cmd,"user",owner.UserId);
+        if(await cmd.ExecuteScalarAsync(ct) is string){await tx.CommitAsync(ct);return "conflict";}
+        cmd.Parameters.Clear();cmd.CommandText=$"INSERT INTO {SchemaPrefix}repay_wallet_contact_emails(user_id,email,created_at) VALUES(@user,@email,@at) ON CONFLICT(user_id) DO UPDATE SET email=excluded.email,created_at=excluded.created_at";
+        Add(cmd,"user",owner.UserId);Add(cmd,"email",email);Add(cmd,"at",WalletTime(now));await cmd.ExecuteNonQueryAsync(ct);
+        cmd.Parameters.Clear();cmd.CommandText=$"DELETE FROM {SchemaPrefix}repay_wallet_challenges WHERE id=@id";Add(cmd,"id",id);await cmd.ExecuteNonQueryAsync(ct);
+        cmd.Parameters.Clear();cmd.CommandText=$"DELETE FROM {SchemaPrefix}repay_wallet_email_challenges WHERE challenge_id=@id";Add(cmd,"id",id);await cmd.ExecuteNonQueryAsync(ct);
+        cmd.Parameters.Clear();cmd.CommandText=$"DELETE FROM {SchemaPrefix}repay_wallet_sms_acceptances WHERE challenge_id=@id";Add(cmd,"id",id);await cmd.ExecuteNonQueryAsync(ct);
+        await AppendWalletAuditAsync(db,tx,owner.UserId,"profile.email.updated",now,ct);
+        await tx.CommitAsync(ct);return "ok";
+    }
     public async Task<bool> CompleteWalletRegistrationAsync(WalletPrincipal owner,string? name,string? email,string legalVersion,CancellationToken ct)
     {
         if(!WalletRegistrationName.TryValidate(name,out var validated)||!WalletRegistrationName.TryValidateEmail(email,out var validatedEmail)||!WalletRegistrationName.ValidLegalVersion(legalVersion))return false;
