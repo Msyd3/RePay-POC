@@ -546,14 +546,22 @@ public sealed partial class ConversationStore(IOptions<RePayOptions> options, IH
         decimal totalAmounts = 0;
         var nextNumber = waitlistNumbers.Values.DefaultIfEmpty(0).Max() + 1;
         var seenPhones = new HashSet<string>();
+        static string PhoneKey(string? v){var d=new string((v??"").Where(char.IsDigit).ToArray());return d.Length>9?d[^9..]:d;}
         foreach (var id in identities)
         {
-            seenPhones.Add(id.Phone);
-            conversations.TryGetValue(id.Phone, out var state);
-            state?.RecordTransferAmount();
             var mobile = id.Linked ?? id.Pending ?? (Digits(id.Phone) ? id.Phone : null);
-            var email = id.Email ?? (id.Phone.StartsWith("email:",StringComparison.Ordinal) ? id.Phone[6..] : null);
-            var number = waitlistNumbers.TryGetValue(id.Phone, out var w) ? w : nextNumber++;
+            // A wallet identity (often keyed email:...) and its WhatsApp
+            // conversation (keyed by mobile digits) are the same user: merge
+            // by linked/pending mobile so the row keeps its email instead of
+            // appearing again as a conversation-only row without one.
+            foreach (var key in new[]{id.Phone,id.Linked,id.Pending,mobile}) if(key is not null) seenPhones.Add(key);
+            var state = conversations.TryGetValue(id.Phone,out var byId) ? byId
+                : conversations.FirstOrDefault(kv=>PhoneKey(kv.Key).Length==9&&PhoneKey(kv.Key)==PhoneKey(mobile)).Value;
+            state?.RecordTransferAmount();
+            var email = (id.Email ?? (id.Phone.StartsWith("email:",StringComparison.Ordinal) ? id.Phone[6..] : null))?.Trim().ToLowerInvariant();
+            if (string.IsNullOrEmpty(email)) email = null;
+            var known = new[]{id.Phone,id.Linked,id.Pending,mobile}.Where(k=>k is not null&&waitlistNumbers.ContainsKey(k!)).Select(k=>waitlistNumbers[k!]).ToList();
+            var number = known.Count>0 ? known.Min() : nextNumber++;
             userList.Add(new { userId = id.UserId, publicId = id.PublicId, waitlistNumber = number, userNumber = number,
                 phoneAvatarKey = mobile is null ? null : AvatarKey(mobile), avatarId = id.Avatar,
                 name = state?.Name ?? "لم يحدد الاسم", email,
@@ -567,7 +575,7 @@ public sealed partial class ConversationStore(IOptions<RePayOptions> options, IH
         // Conversation-only rows (no identity yet) still appear.
         foreach (var (phone, state) in conversations)
         {
-            if (seenPhones.Contains(phone)) continue;
+            if (seenPhones.Contains(phone) || identities.Any(id=>PhoneKey(phone).Length==9&&PhoneKey(phone)==PhoneKey(id.Linked??id.Pending??(Digits(id.Phone)?id.Phone:null)))) continue;
             state.RecordTransferAmount();
             var number = waitlistNumbers[phone];
             userList.Add(new { userId = (string?)null, publicId = (string?)null, waitlistNumber = number, userNumber = number,
