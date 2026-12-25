@@ -17,6 +17,13 @@ void Reject(Action work, string message)
     throw new InvalidOperationException(message);
 }
 
+CardVaultPrototypeChecks.Run(Check);
+if (args.Contains("--card-vault-only"))
+{
+    Console.WriteLine($"RePay card vault prototype: {count} checks passed. Fixtures only.");
+    return;
+}
+
 var owner = Guid.NewGuid();
 var other = Guid.NewGuid();
 var cardId = Guid.NewGuid();

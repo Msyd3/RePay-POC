@@ -1,54 +1,56 @@
-# RePay card vault — self-hosted, no provider (initial phase)
+# RePay self-hosted card vault: release gates
 
-Mohammed's direction (2026-12-25): initially the vault lives at RePay,
-without a third-party provider. This document records what is built and the
-hard gate before any real card.
+Status: **synthetic-only; do not enter real payment credentials.** The public
+wallet card endpoints accept only fixture identifiers. `CardVaultService`
+and its alias simulation are isolated core prototypes, not a deployed card
+capture service or a real browser/checkout integration. The established
+PostgreSQL vault host stores encrypted random synthetic credentials and is a
+different implementation; it does not persist the prototype's PAN records.
 
-## Built (local only, not published, no real PAN ever entered)
+## What can be verified now
+- `dotnet run --project Wallet/Vault/Checks -- --card-vault-only` executes
+  focused fixture-only tests without a database or network (including owner
+  isolation, role, currency, origin, expiry, replay, and the real-card lock).
+- The existing disposable PostgreSQL vault test job is separate and does
+  not establish real capture, PCI compliance or actual production isolation.
+- `RealCardsEnabled` and `PciAttested` are legacy prototype options. A
+  caller-supplied flag is not attestation. The prototype rejects any attempt
+  to enable real enrollment and accepts known public test fixtures only.
+- The simulated swap transforms a string and is not a real payment
+  authorization, authenticated service identity, or approved egress control.
+  Do not expose that method to an untrusted client or the agent. Real
+  payment integrations need explicit destination and structured checkout
+  validation, not generic body replacement.
 
-- Isolated module: `Wallet/Vault/Core/CardVault.cs` (excluded from the
-  gateway build; the gateway/agent/MCP never hold decrypt capability).
-- Envelope encryption: fresh AES-256-GCM data key per card encrypts the PAN;
-  the data key is wrapped by a master key from `IMasterKeyProvider`
-  (environment-injected key ring today: `REPAY_CARD_VAULT_MASTER_KEY_V{n}` +
-  `REPAY_CARD_VAULT_ACTIVE_KEY_VERSION`; KMS/HSM provider later).
-- Stored: ciphertext, nonces, tags, wrapped DEK, key version, brand, last4,
-  expiry. **CVV is never accepted by any API, so it can never be stored**
-  (PCI DSS Req. 3.3.1.2 prohibits storing CVV after authorization anyway).
-- Decryption exists in exactly one place: redemption of a single-use,
-  2-minute autofill grant bound to merchant + amount + session, by the
-  filler role only. Agent APIs return masked metadata only; audit entries
-  contain no PAN; errors never echo card data; DEK/plaintext buffers are
-  zeroed best-effort.
-- Master-key rotation re-wraps DEKs without touching PAN ciphertext.
-- Wallet secure-entry page posts to the vault endpoint only
-  (`POST /vault/cards`, same-origin); test fixtures are gated by env flag,
-  default off.
-- Checks: `dotnet run --project Wallet/Vault/Checks -- --card-vault-only`
-  (20 checks: roundtrip, tamper, agent cannot redeem, single-use, binding,
-  expiry, rotation, startup gates). Dev keys are generated in memory in
-  tests only.
+## Required before a real card
+1. Select the enrollment/execution architecture: self-hosted by RePay, or
+   a hosted provider with an approved Saudi/mada service. Obtain written
+   processor, scheme and regulatory confirmation for the intended use case.
+2. Separate first-party capture origin and cardholder-data environment;
+   no general wallet frontend or agent response/log may receive credentials.
+   Authenticate and reauthenticate the cardholder, bind the canonical user
+   ID on the server, rate-limit, stop collection when a prerequisite fails.
+3. Provision dedicated private vault database with TLS hostname validation,
+   migration/runtime roles, separate identities and network restrictions.
+   Implement durable encrypted records and deletion/audit lifecycle. The
+   in-memory prototype is not durable storage. Review the separate managed
+   key custody work and verify actual KMS/HSM access and key rotation,
+   backup restore and incident response before collecting real card data.
+4. Only verified merchant/processor destinations and orders may execute.
+   Approval must bind identity, merchant, exact amount, currency, card,
+   order and expiry, and be consumed atomically across retries/replicas.
+   Handle 3-D Secure with direct cardholder verification, never through the
+   agent. Never retain CVV for future use. Prevent real data in prompts,
+   snapshots, browser agent tools, logs or analytics.
+5. Obtain applicable PCI DSS assessment/validation from qualified parties,
+   security testing of the actual deployed environment, and Saudi
+   regulatory/payment network authorization. Validate retention, deletion,
+   data residency and recovery before any real payment credential is
+   entered. Maintain a documented release decision.
 
-## The gate: real cards stay OFF until attestation
+PCI SSC references:
+- https://www.pcisecuritystandards.org/faqs/1318/
+- https://www.pcisecuritystandards.org/faqs/1319/
 
-`RealCardsEnabled` requires `PciAttested`; startup validation refuses
-real cards without it, and refuses production without a master key.
-Self-hosting real PANs puts RePay itself in full PCI DSS scope — likely
-Level 1/2 depending on volume — meaning before the first real card:
-
-- QSA assessment and Attestation of Compliance (not self-assessment alone
-  at higher levels), annual ROC/AOC cycle.
-- HSM/KMS-backed key custody with dual control / split knowledge, key
-  rotation and destruction procedures, usage monitoring.
-- Network segmentation of the cardholder-data environment, separate
-  database/service identities, least-privilege runtime roles, egress denial.
-- Vulnerability management, quarterly ASV scans, annual penetration tests,
-  file-integrity monitoring, centralized logging/SIEM, incident response.
-- SAMA perimeter confirmation (payment services licensing) and PDPL
-  compliance for card data as sensitive personal data, incl. residency.
-- mada rules: online mada requires CVV + 3-D Secure at purchase time; the
-  user enters CVV transiently at approval — it is never stored.
-
-Until that attestation exists, the code is ready but the real-card flag
-stays off, and only public test fixtures can be enrolled (flag-gated).
-This is an engineering summary, not legal/compliance advice.
+A successful CI job, encryption at rest, or a configuration flag is not
+approval for live use. Do not turn the prototype into a public PAN API.

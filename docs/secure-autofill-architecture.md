@@ -155,15 +155,4 @@ Kept only as fallback if self-hosted PCI attestation proves impractical. Primary
   to be replaced by provider hosted fields.
 
 ## Prototype vs production
-Prototype proves the grant/role/binding logic with public test fixtures.
-Production (self-hosted, chosen path) additionally requires, all owned
-by RePay: PCI DSS attestation via QSA (likely Level 1/2, ROC/AOC)
-before first real PAN; HSM/KMS with dual control + key rotation;
-CDE network segmentation (vault + TLS-intercepting proxy + admin paths);
-TLS interception CA trust installed in the agent browser (managed
-profile/extension), failing closed on cert pinning; ASV scans, pen
-tests, vuln management, IR plan; 3-D Secure challenge handoff to user;
-SAMA licensing perimeter + PDPL confirmation; mada support proof;
-persistent encrypted store, rate limits, fraud controls, security
-review. No real card may be entered until attestation — real-card
-flag stays off.
+The current branch is fixture-only. The actual wallet endpoints accept fixture IDs; the in-memory alias and filler prototype has no deployed enrollment, TLS proxy, real authorization or durable PAN store. See [release gates](card-vault-pci.md). Currency and exact HTTPS origin checks in the simulated prototype are unit-test safeguards only, not a production egress or payment proof. The prototype rejects all real-card enablement, even with a Boolean attestation flag. Do not store or submit real payment credentials.
