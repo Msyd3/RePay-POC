@@ -14,6 +14,7 @@ public static class AnalyticsUserListChecks
         try
         {
             await store.InitializeAsync();
+            await store.InitializeWalletAsync();
             // Email-first account with typed number; a separate conversation
             // for that exact number must not become this account's profile.
             const string emailKey="email:synthetic@example.test";
