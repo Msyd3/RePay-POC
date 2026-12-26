@@ -6,6 +6,7 @@ internal static class WalletSecurityChecks
     public static async Task RunAsync(ConversationStore db,string owner,string phone,Action<bool,string> check)
     {
         await WalletSubscriptionChecks.RunAsync(db,owner,check);
+        await WalletCardNicknameChecks.RunAsync(db,owner,check);
         var now=new DateTimeOffset(2031,1,1,11,0,0,TimeSpan.Zero);
         var browser=ConversationStore.NewWalletToken();
         var session=ConversationStore.NewWalletToken();

@@ -151,7 +151,18 @@ internal static class WalletSplitHttpChecks
             var all=(await listed.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("cards");
             check(all.GetArrayLength()==1&&all[0].GetProperty("last4").GetString()=="4242","Test cards persisted; only metadata returned");
             cardId=all[0].GetProperty("id").GetString()!;
+            check(all[0].GetProperty("nickname").ValueKind==JsonValueKind.Null,"Legacy fixture has no custom name by default");
         }
+        using(var noNameCsrf=await Send(HttpMethod.Patch,"/api/wallet/test-cards/"+cardId+"/name",authenticated,data:new{nickname="Travel"}))
+            check(noNameCsrf.StatusCode==HttpStatusCode.Forbidden,"Card nickname mutation needs CSRF");
+        using(var unsafeName=await Send(HttpMethod.Patch,"/api/wallet/test-cards/"+cardId+"/name",authenticated,renewed,new{nickname="Card 4242 4242 4242 4242"}))
+            check(unsafeName.StatusCode==HttpStatusCode.BadRequest,"PAN-like nickname denied");
+        using(var missingName=await Send(HttpMethod.Patch,"/api/wallet/test-cards/"+cardId+"/name",authenticated,renewed,new{}))
+            check(missingName.StatusCode==HttpStatusCode.BadRequest,"Missing nickname member cannot silently clear name");
+        using(var rename=await Send(HttpMethod.Patch,"/api/wallet/test-cards/"+cardId+"/name",authenticated,renewed,new{nickname="  بطاقة   السفر  "}))
+            check(rename.IsSuccessStatusCode&&(await rename.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("nickname").GetString()=="بطاقة السفر","Owner renames legacy fixture");
+        using(var named=await Send(HttpMethod.Get,"/api/wallet/test-cards",authenticated))
+            check((await named.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("cards")[0].GetProperty("nickname").GetString()=="بطاقة السفر","Legacy list returns persisted nickname");
         var newPhone="9665"+Random.Shared.Next(10000000,99999999).ToString();
         using var newStart=await Send(HttpMethod.Get,"/api/session");
         var newBootstrap=await newStart.Content.ReadFromJsonAsync<JsonElement>();
@@ -255,6 +266,8 @@ internal static class WalletSplitHttpChecks
             var body=await relink.Content.ReadFromJsonAsync<JsonElement>();
             check(relink.IsSuccessStatusCode&&body.GetProperty("status").GetString()=="already_linked","Re-linking own phone reports already_linked");
         }
+        using(var otherName=await Send(HttpMethod.Patch,"/api/wallet/test-cards/"+cardId+"/name",newToken,newCsrf,new{nickname="Other"}))
+            check(otherName.StatusCode==HttpStatusCode.NotFound,"Other account cannot rename legacy card");
         using(var otherCard=await Send(HttpMethod.Post,"/api/wallet/test-cards/remove",newToken,newCsrf,new{id=cardId}))
             check(otherCard.StatusCode==HttpStatusCode.NotFound,"Other account cannot remove owner's card");
         using(var remove=await Send(HttpMethod.Post,"/api/wallet/test-cards/remove",authenticated,renewed,new{id=cardId}))
@@ -272,17 +285,29 @@ internal static class WalletSplitHttpChecks
         using(var addVault=await Send(HttpMethod.Post,"/api/wallet/test-cards",authenticated,renewed,new{fixture="visa"}))
             check(addVault.StatusCode==HttpStatusCode.NoContent,"Authenticated gateway forwards signed synthetic add");
         check((await db.ReadWalletTestCardsAsync((await db.FindByMobileAsync(phone,default))!.UserId,default)).Count==0,"Vault mode does not write the legacy card store");
+        string vaultCardId;
         using(var listVault=await Send(HttpMethod.Get,"/api/wallet/test-cards",authenticated))
         {
             var result=await listVault.Content.ReadFromJsonAsync<JsonElement>();
             check(listVault.IsSuccessStatusCode&&result.GetProperty("backend").GetString()=="vault"&&result.GetProperty("cards").GetArrayLength()==1,"Authenticated wallet returns only vault metadata");
+            vaultCardId=result.GetProperty("cards")[0].GetProperty("id").GetString()!;
+            check(result.GetProperty("cards")[0].GetProperty("nickname").ValueKind==JsonValueKind.Null,"Vault fixture default label is not a fake name");
         }
-        using(var preference=await Send(HttpMethod.Post,"/api/wallet/test-cards/agent",authenticated,renewed,new{id=cardId,enabled=true}))
+        using(var vaultName=await Send(HttpMethod.Patch,"/api/wallet/test-cards/"+vaultCardId+"/name",authenticated,renewed,new{nickname="Travel card"}))
+            check(vaultName.IsSuccessStatusCode&&(await vaultName.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("nickname").GetString()=="Travel card","Gateway persists vault nickname without sending it to bridge");
+        using(var namedVault=await Send(HttpMethod.Get,"/api/wallet/test-cards",authenticated))
+            check((await namedVault.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("cards")[0].GetProperty("nickname").GetString()=="Travel card","Vault list merges owner-scoped gateway nickname and masked digits");
+        using(var preference=await Send(HttpMethod.Post,"/api/wallet/test-cards/agent",authenticated,renewed,new{id=vaultCardId,enabled=true}))
             check(preference.StatusCode==HttpStatusCode.NoContent,"Gateway forwards agent preference only");
         var canonical=Guid.Parse((await db.FindByMobileAsync(phone,default))!.UserId);
-        check(bridgeTransport.Requests.All(r=>r.Owner==canonical),"Gateway derives immutable owner from session; no phone sent");
-        using(var removeVault=await Send(HttpMethod.Post,"/api/wallet/test-cards/remove",authenticated,renewed,new{id=cardId}))
+        check(bridgeTransport.Requests.All(r=>r.Owner==canonical),"Gateway derives immutable owner from session; no phone or nickname sent");
+        using(var foreignVaultName=await Send(HttpMethod.Patch,"/api/wallet/test-cards/"+vaultCardId+"/name",newToken,newCsrf,new{nickname="Foreign"}))
+            check(foreignVaultName.StatusCode==HttpStatusCode.NotFound,"Other account cannot rename vault card");
+        using(var removeVault=await Send(HttpMethod.Post,"/api/wallet/test-cards/remove",authenticated,renewed,new{id=vaultCardId}))
             check(removeVault.StatusCode==HttpStatusCode.NoContent,"Gateway forwards signed synthetic deletion");
+        check(!(await db.ReadVaultTestCardNicknamesAsync(canonical.ToString(),default)).ContainsKey(vaultCardId),"Vault nickname removed after confirmed deletion");
+        using(var vanished=await Send(HttpMethod.Get,"/api/wallet/test-cards",authenticated))
+            check((await vanished.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("cards").GetArrayLength()==0,"Removed vault fixture cannot reappear with old name");
                 using(var logout=await Send(HttpMethod.Post,"/api/auth/logout",authenticated,renewed))
             check(logout.StatusCode==HttpStatusCode.NoContent,"Split logout revokes server session");
         using(var revoked=await Send(HttpMethod.Get,"/api/profile",authenticated))
@@ -540,6 +565,7 @@ internal static class WalletSplitHttpChecks
     {
         public List<VaultBridgeRequest> Requests {get;}=[];
         private readonly HashSet<Guid> observedNonces = []; // test double only; actual host uses durable DB claims
+        private readonly Dictionary<Guid,VaultBridgeCard> ownerCards=[];
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken ct)
         {
             var body=await request.Content!.ReadAsByteArrayAsync(ct);
@@ -552,7 +578,16 @@ internal static class WalletSplitHttpChecks
             var value=JsonSerializer.Deserialize<VaultBridgeRequest>(body,VaultBridgeProtocol.Json)!;
             if(!value.Valid())return new HttpResponseMessage(HttpStatusCode.BadRequest);
             Requests.Add(value);
-            if(value.Operation=="list")return new HttpResponseMessage(HttpStatusCode.OK){Content=JsonContent.Create(new VaultBridgeList([new VaultBridgeCard(new string('a',32),"Visa","4242",true,false,true)]),options:VaultBridgeProtocol.Json)};
+            if(value.Operation=="list")return new HttpResponseMessage(HttpStatusCode.OK){Content=JsonContent.Create(new VaultBridgeList(ownerCards.TryGetValue(value.Owner,out var owned)?[owned]:[]),options:VaultBridgeProtocol.Json)};
+            if(value.Operation=="add")
+            {
+                ownerCards[value.Owner]=new VaultBridgeCard(Guid.NewGuid().ToString("N"),"Visa","4242",true,false,true);
+                return new HttpResponseMessage(HttpStatusCode.NoContent);
+            }
+            if(!ownerCards.TryGetValue(value.Owner,out var card)||value.Card?.ToString("N")!=card.Id)
+                return new HttpResponseMessage(HttpStatusCode.NotFound);
+            if(value.Operation=="remove")ownerCards.Remove(value.Owner);
+            if(value.Operation=="agent")ownerCards[value.Owner]=card with {AgentEnabled=value.Enabled!.Value};
             return new HttpResponseMessage(HttpStatusCode.NoContent);
         }
     }

@@ -15,7 +15,7 @@ public sealed record WalletAvatar(string Id);
 // at signup (own account only, needed to start activation); it is never
 // an identity or login credential until SMS-verified and linked.
 public sealed record WalletProfile(string UserId, string FullName, string? Email, string? Phone, WalletAvatar? Avatar, string? PublicId,bool RegistrationRequired=false,bool PhoneVerified=false,string? PendingPhone=null,bool EmailVerified=false);
-public sealed record WalletTestCard(string Id,string Brand,string Last4);
+public sealed record WalletTestCard(string Id,string Brand,string Last4,string? Nickname=null);
 public sealed partial class ConversationStore
 {
     // No account table duplication. Wallet credentials reference the same
@@ -135,6 +135,7 @@ public sealed partial class ConversationStore
         await InitializeWalletApprovalsAsync(db);
         await InitializeWalletSubscriptionsAsync(db);
         await InitializeWalletDeletionAsync(db);
+        await InitializeWalletCardNicknamesAsync(db);
     }
 
     public static string NewWalletToken()=>Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32));
@@ -903,10 +904,20 @@ public sealed partial class ConversationStore
     public async Task<List<WalletTestCard>> ReadWalletTestCardsAsync(string userId,CancellationToken ct)
     {
         await using var db=CreateConnection();await db.OpenAsync(ct);await using var cmd=db.CreateCommand();
-        cmd.CommandText=$"SELECT id,fixture FROM {SchemaPrefix}repay_wallet_test_cards WHERE user_id=@user ORDER BY created_at,id";Add(cmd,"user",userId);
+        cmd.CommandText=$"""
+            SELECT c.id,c.fixture,n.nickname FROM {SchemaPrefix}repay_wallet_test_cards c
+            LEFT JOIN {SchemaPrefix}repay_wallet_test_card_nicknames n ON n.user_id=c.user_id AND n.backend='legacy' AND n.card_id=c.id
+            WHERE c.user_id=@user AND NOT EXISTS(SELECT 1 FROM {SchemaPrefix}repay_wallet_deletion_requests WHERE user_id=@user)
+            ORDER BY c.created_at,c.id
+            """;
+        Add(cmd,"user",userId);
         var cards=new List<WalletTestCard>();
         await using var reader=await cmd.ExecuteReaderAsync(ct);
-        while(await reader.ReadAsync(ct))if(TestCardFixture(reader.GetString(1)) is {} fixture)cards.Add(new WalletTestCard(reader.GetString(0),fixture.Brand,fixture.Last4));
+        while(await reader.ReadAsync(ct))if(TestCardFixture(reader.GetString(1)) is {} fixture)
+        {
+            var nickname=reader.IsDBNull(2)?null:reader.GetString(2);
+            cards.Add(new WalletTestCard(reader.GetString(0),fixture.Brand,fixture.Last4,WalletCardNickname.TryNormalize(nickname,out var label)?label:null));
+        }
         return cards;
     }
     public async Task<bool> AddWalletTestCardAsync(string userId,string fixture,CancellationToken ct)
@@ -921,8 +932,10 @@ public sealed partial class ConversationStore
     public async Task<bool> RemoveWalletTestCardAsync(string userId,string id,CancellationToken ct)
     {
         await using var db=CreateConnection();await db.OpenAsync(ct);await using var tx=await db.BeginTransactionAsync(ct);await using var cmd=db.CreateCommand();cmd.Transaction=tx;
+        if(!await CardMetadataOwnerActiveAsync(db,tx,userId,ct))return false;
         cmd.CommandText=$"DELETE FROM {SchemaPrefix}repay_wallet_test_cards WHERE user_id=@user AND id=@id";Add(cmd,"user",userId);Add(cmd,"id",id);
         if(await cmd.ExecuteNonQueryAsync(ct)!=1){await tx.RollbackAsync(ct);return false;}
+        await DeleteCardNicknameAsync(db,tx,userId,"legacy",id,ct);
         await AppendWalletAuditAsync(db,tx,userId,"test-card.removed",DateTimeOffset.UtcNow,ct);await tx.CommitAsync(ct);return true;
     }
 }

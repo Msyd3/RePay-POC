@@ -28,12 +28,16 @@ internal static class WalletDeletionChecks
         var subscription=new WalletSubscriptionData(null,"Synthetic service",500,"SAR","monthly","2040-01-01","2040-02-01",null);
         var saved=await db.CreateWalletSubscriptionAsync(owner.UserId,subscription,default);
         check(saved is not null,"Subscription exists before deletion request");
+        check(await db.AddWalletTestCardAsync(owner.UserId,"mada",default),"Synthetic named card exists before deletion");
+        var namedCard=(await db.ReadWalletTestCardsAsync(owner.UserId,default)).Single(c=>c.Brand=="mada");
+        check(await db.SetWalletTestCardNicknameAsync(owner.UserId,namedCard.Id,"Travel",null,default)=="ok","Synthetic card nickname saved before deletion");
         var deletion=await db.RequestWalletDeletionAsync(second.Token,now.AddMinutes(13),default);
         check(deletion.Status=="deletion_pending"&&deletion.Deadline==now.AddMinutes(13).AddDays(30),"Confirmed deletion gets exact 30 day deadline");
         check(await db.ReadWalletSessionAsync(first.Token,now.AddMinutes(13),default) is null&&await db.ReadWalletSessionAsync(second.Token,now.AddMinutes(13),default) is null,"All owner sessions immediately revoked");
         check(await db.ReadWalletSessionAsync(unrelated.Token,now.AddMinutes(13),default) is not null,"Other owner unaffected");
         check(await db.ReadWalletApprovalAsync(owner.UserId,quote.Id,now.AddMinutes(13),default) is null,"Pending account cannot see approval");
         check((await db.ListWalletSubscriptionsAsync(owner.UserId,default)).Count==0,"Pending deletion hides subscription records");
+        check((await db.ReadWalletTestCardsAsync(owner.UserId,default)).Count==0&&await db.SetWalletTestCardNicknameAsync(owner.UserId,namedCard.Id,"Changed",null,default)=="not_found","Pending deletion hides card metadata and blocks stale nickname writes");
         check(await db.CreateWalletSubscriptionAsync(owner.UserId,subscription,default) is null
             &&await db.UpdateWalletSubscriptionAsync(owner.UserId,saved!.Id,subscription,default) is null
             &&!await db.DeleteWalletSubscriptionAsync(owner.UserId,saved.Id,default)
@@ -52,6 +56,7 @@ internal static class WalletDeletionChecks
         check((await db.RestoreWalletDeletionAsync(restricted.Token,fresh,now.AddDays(1),true,default)).Status=="verified","Explicit restoration rotates to normal session");
         check((await db.ReadWalletSessionAsync(fresh,now.AddDays(1),default))?.UserId==owner.UserId,"Restored owner identity preserved");
         check((await db.ListWalletSubscriptionsAsync(owner.UserId,default)).Any(x=>x.Id==saved!.Id),"Restored account may access unchanged subscription metadata");
+        check((await db.ReadWalletTestCardsAsync(owner.UserId,default)).Single(c=>c.Id==namedCard.Id).Nickname=="Travel","Restoration preserves existing nickname");
         check((await db.RestoreWalletDeletionAsync(restricted.Token,ConversationStore.NewWalletToken(),now.AddDays(1),true,default)).Status!="verified","Restricted token cannot be replayed");
         // Request again, then verify deadline enforcement on fresh login,
         // claim lease and final indexed sweep on disposable test records.
@@ -70,6 +75,7 @@ internal static class WalletDeletionChecks
         check(await db.FindWalletAccountByEmailAsync(email,default) is null&&await db.FindWalletAccountByEmailAsync(otherEmail,default) is not null,"Purged account no longer resolves; other owner remains");
         check(await db.ReadWalletSessionAsync(fresh,deadline,default) is null,"Revoked session remains dead after purge");
         check((await db.ListWalletSubscriptionsAsync(owner.UserId,default)).Count==0,"Purged account cannot access former subscriptions");
+        check((await db.ReadWalletTestCardsAsync(owner.UserId,default)).Count==0,"Purged account cannot access former test-card nicknames");
         check(!new RePayOptions().WalletAccountDeletionEnabled,"Deletion requests disabled by default pending coordinator");
     }
 }
