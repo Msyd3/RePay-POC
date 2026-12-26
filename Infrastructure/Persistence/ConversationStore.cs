@@ -410,7 +410,7 @@ public sealed partial class ConversationStore(IOptions<RePayOptions> options, IH
             Add(cmd,"user",userId);Add(cmd,"email",canonicalEmail);Add(cmd,"at",WalletTime(DateTimeOffset.UtcNow));
             await cmd.ExecuteNonQueryAsync(ct);
             cmd.Parameters.Clear();
-            cmd.CommandText=$"INSERT INTO {SchemaPrefix}repay_wallet_verified_emails(user_id,email,verified_at) VALUES(@user,@email,@at) ON CONFLICT(user_id) DO UPDATE SET email=excluded.email,verified_at=excluded.verified_at";
+            cmd.CommandText=$"INSERT INTO {SchemaPrefix}repay_wallet_verified_emails(user_id,email,verified_at,proof_kind) VALUES(@user,@email,@at,'otp') ON CONFLICT(user_id) DO UPDATE SET email=excluded.email,verified_at=excluded.verified_at,proof_kind=excluded.proof_kind";
             Add(cmd,"user",userId);Add(cmd,"email",canonicalEmail);Add(cmd,"at",WalletTime(DateTimeOffset.UtcNow));
             await cmd.ExecuteNonQueryAsync(ct);
             if(walletSessionToken is not null&&ValidWalletToken(walletSessionToken))

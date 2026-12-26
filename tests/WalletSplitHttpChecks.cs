@@ -179,6 +179,31 @@ internal static class WalletSplitHttpChecks
         // Email-first signup with a required typed phone: the code proves
         // the email only; the phone stays unclaimed until SMS linking.
         wrapped.Value=new RePayOptions { WalletAuthEnabled=true,WalletLegalVersion="test-doc-v1",WalletSplitFrontendEnabled=true,WalletTestCardsEnabled=true,WalletOtpProvider="meta",WalletOtpTemplateName="repay_test_otp",WalletEmailOtpEnabled=true,WalletResendApiKey="test-only-resend-key",DatabaseConnectionString=pg,MetaAccessToken="test-only",MetaPhoneNumberId="test" };
+        // Synthetic PostgreSQL migration fixture: contact plus a stale
+        // auto-promoted verified row, neither can authorize email login.
+        var historicalId=Guid.NewGuid().ToString("D");
+        var historicalPhone="9665"+Random.Shared.Next(10000000,99999999).ToString();
+        var historicalEmail="historical-"+Guid.NewGuid().ToString("N")+"@example.com";
+        await using(var legacyDb=new Npgsql.NpgsqlConnection(pg))
+        {
+            await legacyDb.OpenAsync();
+            await using var legacyCmd=legacyDb.CreateCommand();
+            legacyCmd.CommandText="INSERT INTO repay_user_identities(user_id,phone,created_at) VALUES(@id,@phone,@at); INSERT INTO repay_wallet_contact_emails(user_id,email,created_at,email_normalized) VALUES(@id,@email,@at,@email); INSERT INTO repay_wallet_verified_emails(user_id,email,verified_at,proof_kind) VALUES(@id,@email,@at,NULL);";
+            legacyCmd.Parameters.AddWithValue("id",historicalId);legacyCmd.Parameters.AddWithValue("phone",historicalPhone);
+            legacyCmd.Parameters.AddWithValue("email",historicalEmail);legacyCmd.Parameters.AddWithValue("at",DateTimeOffset.UtcNow.ToString("O"));
+            await legacyCmd.ExecuteNonQueryAsync();
+        }
+        await db.InitializeWalletAsync();
+        using(var blockedHistorical=await Send(HttpMethod.Post,"/api/auth/otp/request",freshToken,freshCsrf,new{email=historicalEmail}))
+        {
+            var body=await blockedHistorical.Content.ReadFromJsonAsync<JsonElement>();
+            check(blockedHistorical.StatusCode==HttpStatusCode.Forbidden&&body.GetProperty("status").GetString()=="email_reverification_required"&&mailTransport.Messages.Count==0&&!body.TryGetProperty("userId",out _)&&!body.TryGetProperty("challengeId",out _),"Historical email login requires independent recovery; no OTP, identity, or challenge disclosed");
+        }
+        using(var blockedHistoricalSignup=await Send(HttpMethod.Post,"/api/auth/otp/request",freshToken,freshCsrf,new{email=historicalEmail,signup=true,phone=newPhone}))
+        {
+            var body=await blockedHistoricalSignup.Content.ReadFromJsonAsync<JsonElement>();
+            check(body.GetProperty("status").GetString()=="already_registered"&&mailTransport.Messages.Count==0,"Historical email is reserved from duplicate signup");
+        }
         using var newRequest=await Send(HttpMethod.Post,"/api/auth/otp/request",freshToken,freshCsrf,new{email="Person@Example.com",signup=true,phone=newPhone});
         var newRequestBody=await newRequest.Content.ReadFromJsonAsync<JsonElement>();
         check(newRequest.IsSuccessStatusCode&&newRequestBody.GetProperty("status").GetString()=="sent"&&newRequestBody.GetProperty("phoneVerificationRequired").GetBoolean()&&mailTransport.Messages.Count==1&&transport.Bodies.Count==metaBodiesBefore,"Email signup with typed phone emails code and flags phone verification required");
@@ -440,30 +465,38 @@ internal static class WalletSplitHttpChecks
             var body=await expiredResend.Content.ReadFromJsonAsync<JsonElement>();
             check(body.GetProperty("status").GetString()=="expired","Resend of dead challenge reports expired exactly");
         }
-        // Current intended pending-phone login: the saved number can
-        // request an SMS, but it cannot access the account until possession
-        // is proven. Confirm the existing email identity is preserved.
+        // Pending-only numbers must activate from the already authenticated
+        // email account, never assign an account to a caller by SMS alone.
         var pendingLogin=await Bootstrap();
-        using var pendingRequest=await Send(HttpMethod.Post,"/api/auth/otp/request",pendingLogin.Token,pendingLogin.Csrf,new{phone=signupPhone});
-        var pendingBody=await pendingRequest.Content.ReadFromJsonAsync<JsonElement>();
-        check(pendingRequest.IsSuccessStatusCode&&pendingBody.GetProperty("status").GetString()=="sent"&&smsTransport.Messages.Count==3&&mailTransport.Messages.Count==3,"Pending signup phone receives a sign-in challenge via Bevatel only");
-        var pendingId=pendingBody.GetProperty("challengeId").GetString();
-        var pendingCode=Regex.Match(smsTransport.Messages[2].GetProperty("body").GetString()!,@"رمز التحقق ([0-9]{6})").Groups[1].Value;
-        check(smsTransport.Messages[2].GetProperty("dests")[0].GetString()==signupPhone&&pendingCode.Length==6,"Pending login SMS addressed to the Saudi fixture number");
-        using(var unproved=await Send(HttpMethod.Get,"/api/profile",pendingLogin.Token))
-            check(unproved.StatusCode==HttpStatusCode.Unauthorized&&!await db.HasLinkedWalletPhoneAsync(signupPhone,default),"Pending phone without verification has no session or linked identity");
-        using(var wrongPending=await Send(HttpMethod.Post,"/api/auth/otp/verify",pendingLogin.Token,pendingLogin.Csrf,new{challengeId=pendingId,code=pendingCode=="000000"?"111111":"000000"}))
+        using(var pendingRequest=await Send(HttpMethod.Post,"/api/auth/otp/request",pendingLogin.Token,pendingLogin.Csrf,new{phone=signupPhone}))
         {
-            var body=await wrongPending.Content.ReadFromJsonAsync<JsonElement>();
-            check(wrongPending.StatusCode==HttpStatusCode.Unauthorized&&body.GetProperty("status").GetString()=="invalid_code"&&!await db.HasLinkedWalletPhoneAsync(signupPhone,default),"Wrong pending-phone OTP links nothing");
+            var body=await pendingRequest.Content.ReadFromJsonAsync<JsonElement>();
+            check(pendingRequest.StatusCode==HttpStatusCode.Forbidden&&body.GetProperty("status").GetString()=="phone_verification_required"&&smsTransport.Messages.Count==2&&mailTransport.Messages.Count==3&&!body.TryGetProperty("challengeId",out _),"Pending-only signup phone cannot request login OTP");
         }
-        using var pendingVerify=await Send(HttpMethod.Post,"/api/auth/otp/verify",pendingLogin.Token,pendingLogin.Csrf,new{challengeId=pendingId,code=pendingCode});
-        check(pendingVerify.IsSuccessStatusCode,"Correct pending-phone OTP verifies");
-        var linkedToken=(await pendingVerify.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("sessionToken").GetString()!;
-        using(var linkedProfile=await Send(HttpMethod.Get,"/api/profile",linkedToken))
+        var pendingId=ConversationStore.NewWalletToken();
+        const string pendingCode="123456";
+        check(await db.CreateWalletChallengeAsync(pendingId,signupPhone,pendingLogin.Token,pendingCode,DateTimeOffset.UtcNow,default,limitPaidSms:true),"Synthetic previously issued pending login OTP");
+        check(await db.MarkWalletSmsAcceptedAsync(pendingId,pendingLogin.Token,default),"Synthetic pending login acceptance");
+        using(var deniedResend=await Send(HttpMethod.Post,"/api/auth/otp/resend",pendingLogin.Token,pendingLogin.Csrf,new{challengeId=pendingId}))
+            check(deniedResend.StatusCode==HttpStatusCode.Forbidden&&smsTransport.Messages.Count==2,"Old pending login challenge cannot be resent");
+        using(var pendingVerify=await Send(HttpMethod.Post,"/api/auth/otp/verify",pendingLogin.Token,pendingLogin.Csrf,new{challengeId=pendingId,code=pendingCode}))
         {
-            var profile=await linkedProfile.Content.ReadFromJsonAsync<JsonElement>();
-            check(linkedProfile.IsSuccessStatusCode&&profile.GetProperty("email").GetString()=="fresh@example.com"&&profile.GetProperty("phone").GetString()==ConversationLifecycle.MaskPhone(signupPhone)&&await db.HasLinkedWalletPhoneAsync(signupPhone,default),"OTP links phone to original verified email account, not a new account");
+            var body=await pendingVerify.Content.ReadFromJsonAsync<JsonElement>();
+            check(pendingVerify.StatusCode==HttpStatusCode.Forbidden&&body.GetProperty("status").GetString()=="phone_verification_required"&&!body.TryGetProperty("sessionToken",out _)&&!await db.HasLinkedWalletPhoneAsync(signupPhone,default),"Correct stale pending-only code cannot mint a session or link account");
+        }
+        using(var unproved=await Send(HttpMethod.Get,"/api/profile",pendingLogin.Token))
+            check(unproved.StatusCode==HttpStatusCode.Unauthorized,"Pending caller cannot access original account profile");
+        using var activationRequest=await Send(HttpMethod.Post,"/api/profile/phone/request",signupToken,signupCsrf,new{phone=signupPhone});
+        var activation=await activationRequest.Content.ReadFromJsonAsync<JsonElement>();
+        check(activationRequest.IsSuccessStatusCode&&activation.GetProperty("status").GetString()=="sent"&&smsTransport.Messages.Count==3&&mailTransport.Messages.Count==3,"Authenticated verified-email owner requests Profile phone activation");
+        var activationId=activation.GetProperty("challengeId").GetString();
+        var activationCode=Regex.Match(smsTransport.Messages[2].GetProperty("body").GetString()!,@"رمز التحقق ([0-9]{6})").Groups[1].Value;
+        check(smsTransport.Messages[2].GetProperty("dests")[0].GetString()==signupPhone&&activationCode.Length==6,"Activation SMS addressed to Saudi fixture");
+        using(var activationVerify=await Send(HttpMethod.Post,"/api/profile/phone/verify",signupToken,signupCsrf,new{challengeId=activationId,code=activationCode}))
+        {
+            var body=await activationVerify.Content.ReadFromJsonAsync<JsonElement>();
+            var profile=body.GetProperty("profile");
+            check(activationVerify.IsSuccessStatusCode&&profile.GetProperty("email").GetString()=="fresh@example.com"&&profile.GetProperty("phone").GetString()==ConversationLifecycle.MaskPhone(signupPhone)&&await db.HasLinkedWalletPhoneAsync(signupPhone,default),"Authenticated activation OTP links phone to original verified email account");
         }
         using(var phoneChange=await Send(HttpMethod.Post,"/api/profile/phone/request",signupToken,signupCsrf,new{phone="9665"+Random.Shared.Next(10000000,99999999).ToString()}))
         {
@@ -472,7 +505,15 @@ internal static class WalletSplitHttpChecks
         }
         var phoneOnly=await Bootstrap();
         using(var phoneRequest=await Send(HttpMethod.Post,"/api/auth/otp/request",phoneOnly.Token,phoneOnly.Csrf,new{phone=signupPhone}))
+        {
             check(phoneRequest.IsSuccessStatusCode&&smsTransport.Messages.Count==4&&mailTransport.Messages.Count==3,"Phone-only login for linked number uses Bevatel exactly as before");
+            var linkedChallenge=(await phoneRequest.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("challengeId").GetString();
+            var linkedCode=Regex.Match(smsTransport.Messages[3].GetProperty("body").GetString()!,@"رمز التحقق ([0-9]{6})").Groups[1].Value;
+            using var linkedVerify=await Send(HttpMethod.Post,"/api/auth/otp/verify",phoneOnly.Token,phoneOnly.Csrf,new{challengeId=linkedChallenge,code=linkedCode});
+            var linkedToken=(await linkedVerify.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("sessionToken").GetString()!;
+            using var linkedProfile=await Send(HttpMethod.Get,"/api/profile",linkedToken);
+            check(linkedProfile.IsSuccessStatusCode&&(await linkedProfile.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("email").GetString()=="fresh@example.com","Established linked phone authenticates original verified email account");
+        }
         // Signup without a phone is rejected: phone_required, nothing sent.
         var onlySignup=await Bootstrap();
         using(var noPhoneRequest=await Send(HttpMethod.Post,"/api/auth/otp/request",onlySignup.Token,onlySignup.Csrf,new{email="only@example.com",signup=true}))

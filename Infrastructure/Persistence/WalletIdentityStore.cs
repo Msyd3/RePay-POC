@@ -119,19 +119,10 @@ public sealed partial class ConversationStore
             Add(cmd,"user",identity.UserId);Add(cmd,"phone",identity.Phone);Add(cmd,"at",identity.CreatedAt);
             await cmd.ExecuteNonQueryAsync();
         }
-        // Compatibility assumption: a legacy contact email is treated as
-        // verified for its account, because email login already resolved
-        // accounts by it and registration collected it after OTP. Earliest
-        // contact wins a canonical address; later duplicates keep only
-        // their contact row and must re-verify via email change. Idempotent.
-        cmd.CommandText=$"""
-            INSERT INTO {SchemaPrefix}repay_wallet_verified_emails(user_id,email,verified_at)
-            SELECT user_id,lower(trim(email)),created_at FROM {SchemaPrefix}repay_wallet_contact_emails
-            WHERE lower(trim(email)) LIKE '%@%.%'
-            ORDER BY created_at
-            ON CONFLICT DO NOTHING
-            """;
-        await cmd.ExecuteNonQueryAsync();
+        // Never infer verified ownership from a historical contact address.
+        // Establish explicit proof and quarantine ambiguous legacy credentials
+        // without deleting or moving accounts.
+        await InitializeWalletEmailRecoveryAsync(db);
         await InitializeWalletApprovalsAsync(db);
         await InitializeWalletSubscriptionsAsync(db);
         await InitializeWalletDeletionAsync(db);
@@ -341,6 +332,7 @@ public sealed partial class ConversationStore
         await using var db=CreateConnection(); await db.OpenAsync(ct);await using var tx=await db.BeginTransactionAsync(ct);
         await using var cmd=db.CreateCommand();cmd.Transaction=tx;
         var emailChallenge=false;
+        var authChannel="phone";
         try
         {
             // Atomic attempt count limits concurrent guesses across replicas.
@@ -380,28 +372,29 @@ public sealed partial class ConversationStore
             {
                 verifiedEmail=CanonicalEmail(challengeEmail);
                 if(verifiedEmail is null){await tx.RollbackAsync(ct);return "invalid_challenge";}
-                // Resolve the account by the proven email: verified owner
-                // first, then a legacy contact-email owner, otherwise a new
-                // email-only identity whose sentinel claims no phone.
-                cmd.Parameters.Clear();cmd.CommandText=$"SELECT user_id FROM {SchemaPrefix}repay_wallet_verified_emails WHERE email=@email";
+                // Only a credential with explicit independent provenance
+                // may select an existing account by email. Contact addresses
+                // and formerly auto-promoted rows reserve the address but
+                // cannot mint a session for any existing or duplicate owner.
+                authChannel="email";
+                cmd.Parameters.Clear();cmd.CommandText=$"SELECT user_id FROM {SchemaPrefix}repay_wallet_verified_emails WHERE email=@email AND proof_kind IS NOT NULL";
                 Add(cmd,"email",verifiedEmail);
                 userId=await cmd.ExecuteScalarAsync(ct) as string??"";
                 var verifiedOwner=userId.Length>0;
                 priorVerifiedLogin=verifiedOwner;
                 if(userId.Length==0)
                 {
-                    cmd.Parameters.Clear();cmd.CommandText=$"SELECT user_id FROM {SchemaPrefix}repay_wallet_contact_emails WHERE email_normalized=@email OR lower(trim(email))=@email ORDER BY created_at LIMIT 1";
-                    Add(cmd,"email",verifiedEmail);
-                    userId=await cmd.ExecuteScalarAsync(ct) as string??"";
+                    if(await WalletEmailReservedAsync(db,tx,verifiedEmail,null,ct))
+                    {await tx.CommitAsync(ct);return "email_reverification_required";}
+                    userId=await EnsureUserIdAsync(db,tx,EmailChallengeKey(verifiedEmail),ct);
                 }
-                if(userId.Length==0)userId=await EnsureUserIdAsync(db,tx,EmailChallengeKey(verifiedEmail),ct);
-                var deletionLogin=await HandleDeletionLoginAsync(db,tx,userId,newToken,verifiedOwner,now,ct);
+                var deletionLogin=await HandleDeletionLoginAsync(db,tx,userId,newToken,verifiedOwner,"email",now,ct);
                 if(deletionLogin is not null){await tx.CommitAsync(ct);return deletionLogin;}
 
                 // Claim/refresh the verified email. If a concurrent claim by
                 // another account won the unique constraint, the catch below
                 // reports already_registered and nothing is minted.
-                cmd.Parameters.Clear();cmd.CommandText=$"INSERT INTO {SchemaPrefix}repay_wallet_verified_emails(user_id,email,verified_at) VALUES(@user,@email,@at) ON CONFLICT(user_id) DO UPDATE SET email=excluded.email,verified_at=excluded.verified_at";
+                cmd.Parameters.Clear();cmd.CommandText=$"INSERT INTO {SchemaPrefix}repay_wallet_verified_emails(user_id,email,verified_at,proof_kind) VALUES(@user,@email,@at,'otp') ON CONFLICT(user_id) DO UPDATE SET email=excluded.email,verified_at=excluded.verified_at,proof_kind=excluded.proof_kind";
                 Add(cmd,"user",userId);Add(cmd,"email",verifiedEmail);Add(cmd,"at",WalletTime(now));await cmd.ExecuteNonQueryAsync(ct);
                 // Phone typed at signup is saved pending (display +
                 // activation) for this account. It claims nothing: skipped
@@ -453,20 +446,28 @@ public sealed partial class ConversationStore
                 if(linkedOwner is not null)userId=linkedOwner;
                 else
                 {
-                    // Pending Saudi phone saved at signup: the SMS code just
-                    // proven binds this login to that account and links the
-                    // phone permanently. Legacy identity wins over pending.
+                    // An original legacy phone is an independent identity.
+                    // A merely typed/pending number is not: even possession
+                    // of a correct OTP cannot choose its associated account.
                     cmd.Parameters.Clear();cmd.CommandText=$"SELECT user_id FROM {SchemaPrefix}repay_user_identities WHERE phone=@phone";Add(cmd,"phone",phone);
                     var legacyOwner=await cmd.ExecuteScalarAsync(ct) as string;
                     if(legacyOwner is not null){userId=legacyOwner;previouslyVerified=true;}
                     else
                     {
-                        cmd.Parameters.Clear();cmd.CommandText=$"SELECT user_id FROM {SchemaPrefix}repay_wallet_pending_phones WHERE phone=@phone ORDER BY created_at LIMIT 1";Add(cmd,"phone",phone);
-                        userId=await cmd.ExecuteScalarAsync(ct) as string??await EnsureUserIdAsync(db,tx,phone,ct);
+                        cmd.Parameters.Clear();cmd.CommandText=$"SELECT 1 FROM {SchemaPrefix}repay_wallet_pending_phones WHERE phone=@phone LIMIT 1";Add(cmd,"phone",phone);
+                        if(await cmd.ExecuteScalarAsync(ct) is not null)
+                        {
+                            // Consume the stale code, but leave the pending
+                            // reservation, credentials and owner unchanged.
+                            // The independent authenticated Profile flow is
+                            // the only route that may link this phone.
+                            await tx.CommitAsync(ct);return "phone_verification_required";
+                        }
+                        userId=await EnsureUserIdAsync(db,tx,phone,ct);
                     }
                 }
                 priorVerifiedLogin=previouslyVerified;
-                var deletionLogin=await HandleDeletionLoginAsync(db,tx,userId,newToken,previouslyVerified,now,ct);
+                var deletionLogin=await HandleDeletionLoginAsync(db,tx,userId,newToken,previouslyVerified,authChannel,now,ct);
                 if(deletionLogin is not null){await tx.CommitAsync(ct);return deletionLogin;}
                 if(IsDigitPhone(phone))
                 {
@@ -478,8 +479,8 @@ public sealed partial class ConversationStore
             await EnsurePublicIdAsync(db,tx,userId,ct);
             cmd.Parameters.Clear();cmd.CommandText=$"DELETE FROM {SchemaPrefix}repay_wallet_sessions WHERE expires_at<=@now OR token_hash=@old";Add(cmd,"now",WalletTime(now));Add(cmd,"old",WalletHash(browserToken));await cmd.ExecuteNonQueryAsync(ct);
             cmd.Parameters.Clear();cmd.CommandText=$"DELETE FROM {SchemaPrefix}repay_wallet_pending_registrations WHERE token_hash=@old";Add(cmd,"old",WalletHash(browserToken));await cmd.ExecuteNonQueryAsync(ct);
-            cmd.Parameters.Clear();cmd.CommandText=$"INSERT INTO {SchemaPrefix}repay_wallet_sessions(token_hash,user_id,expires_at) VALUES(@token,@user,@expires)";
-            Add(cmd,"token",WalletHash(newToken));Add(cmd,"user",userId);Add(cmd,"expires",WalletTime(now.Add(splitFrontend?WalletSecurity.SplitSessionLifetime:WalletSecurity.SessionLifetime)));await cmd.ExecuteNonQueryAsync(ct);
+            cmd.Parameters.Clear();cmd.CommandText=$"INSERT INTO {SchemaPrefix}repay_wallet_sessions(token_hash,user_id,expires_at,auth_channel) VALUES(@token,@user,@expires,@channel)";
+            Add(cmd,"token",WalletHash(newToken));Add(cmd,"user",userId);Add(cmd,"channel",authChannel);Add(cmd,"expires",WalletTime(now.Add(splitFrontend?WalletSecurity.SplitSessionLifetime:WalletSecurity.SessionLifetime)));await cmd.ExecuteNonQueryAsync(ct);
             cmd.Parameters.Clear();cmd.CommandText=$"DELETE FROM {SchemaPrefix}repay_wallet_session_activity WHERE token_hash NOT IN (SELECT token_hash FROM {SchemaPrefix}repay_wallet_sessions)";
             await cmd.ExecuteNonQueryAsync(ct);
             cmd.Parameters.Clear();cmd.CommandText=$"INSERT INTO {SchemaPrefix}repay_wallet_session_activity(token_hash,last_seen) VALUES(@token,@now)";
@@ -516,7 +517,7 @@ public sealed partial class ConversationStore
         cmd.CommandText=$"""
             UPDATE {SchemaPrefix}repay_wallet_session_activity SET last_seen=@now
             WHERE token_hash=@token AND last_seen>@idle AND last_seen<=@touch AND EXISTS
-                (SELECT 1 FROM {SchemaPrefix}repay_wallet_sessions s WHERE s.token_hash=@token AND s.expires_at>@now AND NOT EXISTS (SELECT 1 FROM {SchemaPrefix}repay_wallet_deletion_requests d WHERE d.user_id=s.user_id))
+                (SELECT 1 FROM {SchemaPrefix}repay_wallet_sessions s WHERE s.token_hash=@token AND s.expires_at>@now AND {WalletSessionProvenancePredicate("s")} AND NOT EXISTS (SELECT 1 FROM {SchemaPrefix}repay_wallet_deletion_requests d WHERE d.user_id=s.user_id))
             """;
         Add(cmd,"token",WalletHash(token));Add(cmd,"idle",WalletTime(now-WalletSecurity.SessionIdleTimeout));
         Add(cmd,"touch",WalletTime(now-WalletSecurity.SessionTouchInterval));Add(cmd,"now",WalletTime(now));
@@ -527,6 +528,7 @@ public sealed partial class ConversationStore
             JOIN {SchemaPrefix}repay_user_identities u ON u.user_id=s.user_id
             JOIN {SchemaPrefix}repay_wallet_session_activity a ON a.token_hash=s.token_hash
             WHERE s.token_hash=@token AND s.expires_at>@now AND a.last_seen>@idle
+              AND {WalletSessionProvenancePredicate("s")}
               AND NOT EXISTS (SELECT 1 FROM {SchemaPrefix}repay_wallet_deletion_requests d WHERE d.user_id=s.user_id)
             """;
         Add(cmd,"idle",WalletTime(now-WalletSecurity.SessionIdleTimeout));
@@ -587,7 +589,7 @@ public sealed partial class ConversationStore
         }
         // Shown email is the verified one, falling back to the legacy
         // contact address (canonicalized) before any verification exists.
-        cmd.Parameters.Clear();cmd.CommandText=$"SELECT email FROM {SchemaPrefix}repay_wallet_verified_emails WHERE user_id=@user";Add(cmd,"user",owner.UserId);
+        cmd.Parameters.Clear();cmd.CommandText=$"SELECT email FROM {SchemaPrefix}repay_wallet_verified_emails WHERE user_id=@user AND proof_kind IS NOT NULL";Add(cmd,"user",owner.UserId);
         var email=await cmd.ExecuteScalarAsync(ct) as string;
         var emailVerified=email is not null;
         if(email is null)
@@ -660,7 +662,7 @@ public sealed partial class ConversationStore
     public async Task<string?> GetVerifiedWalletEmailAsync(string userId,CancellationToken ct)
     {
         await using var db=CreateConnection();await db.OpenAsync(ct);await using var cmd=db.CreateCommand();
-        cmd.CommandText=$"SELECT email FROM {SchemaPrefix}repay_wallet_verified_emails WHERE user_id=@user";Add(cmd,"user",userId);
+        cmd.CommandText=$"SELECT email FROM {SchemaPrefix}repay_wallet_verified_emails WHERE user_id=@user AND proof_kind IS NOT NULL";Add(cmd,"user",userId);
         return await cmd.ExecuteScalarAsync(ct) as string;
     }
     public async Task<string?> GetVerifiedWalletPhoneAsync(WalletPrincipal owner,CancellationToken ct)
@@ -669,9 +671,8 @@ public sealed partial class ConversationStore
         cmd.CommandText=$"SELECT phone FROM {SchemaPrefix}repay_wallet_linked_phones WHERE user_id=@user";Add(cmd,"user",owner.UserId);
         return await cmd.ExecuteScalarAsync(ct) as string??(IsDigitPhone(owner.Phone)?owner.Phone:null);
     }
-    // Email account resolution: verified owner first, then legacy contact
-    // owner. Phone is the identity row's phone, which is the "email:..."
-    // sentinel for email-only accounts and must never be dialled or shown.
+    // Resolve only authoritative email credentials, never a legacy contact.
+    // Phone is the identity key, potentially a non-dialable email sentinel.
     public async Task<(string UserId,string Phone,string Email)?> FindWalletAccountByEmailAsync(string email,CancellationToken ct)
     {
         var canonical=CanonicalEmail(email);if(canonical is null)return null;
@@ -679,20 +680,12 @@ public sealed partial class ConversationStore
         cmd.CommandText=$"""
             SELECT u.user_id,u.phone,v.email FROM {SchemaPrefix}repay_wallet_verified_emails v
             JOIN {SchemaPrefix}repay_user_identities u ON u.user_id=v.user_id
-            WHERE v.email=@email
+            WHERE v.email=@email AND v.proof_kind IS NOT NULL
             """;
         Add(cmd,"email",canonical);
         await using(var r=await cmd.ExecuteReaderAsync(ct))
             if(await r.ReadAsync(ct))return (r.GetString(0),r.GetString(1),r.GetString(2));
-        cmd.Parameters.Clear();
-        cmd.CommandText=$"""
-            SELECT u.user_id,u.phone FROM {SchemaPrefix}repay_wallet_contact_emails e
-            JOIN {SchemaPrefix}repay_user_identities u ON u.user_id=e.user_id
-            WHERE e.email_normalized=@email OR lower(trim(e.email))=@email ORDER BY e.created_at LIMIT 1
-            """;
-        Add(cmd,"email",canonical);
-        await using var legacy=await cmd.ExecuteReaderAsync(ct);
-        return await legacy.ReadAsync(ct)?(legacy.GetString(0),legacy.GetString(1),canonical):null;
+        return null;
     }
     public async Task<(string Phone,string Email)?> FindWalletByEmailAsync(string email,CancellationToken ct)
     {
@@ -702,7 +695,7 @@ public sealed partial class ConversationStore
     public async Task<bool> WalletRegisteredAsync(string? phone,string? email,CancellationToken ct)
     {
         if(phone is not null&&await HasWalletIdentityAsync(phone,ct))return true;
-        return email is not null&&await FindWalletAccountByEmailAsync(email,ct) is not null;
+        return email is not null&&await WalletEmailReservedAsync(email,null,ct);
     }
     // Email add/update: the pending address lives only on the accepted email
     // challenge until the code verifies; nothing is saved before that. The
@@ -742,18 +735,16 @@ public sealed partial class ConversationStore
             cmd.Parameters.Clear();cmd.CommandText=$"SELECT email FROM {SchemaPrefix}repay_wallet_email_challenges WHERE challenge_id=@id";
             Add(cmd,"id",id);var email=CanonicalEmail(await cmd.ExecuteScalarAsync(ct) as string);
             if(email is null){await tx.RollbackAsync(ct);return "invalid_challenge";}
-            cmd.Parameters.Clear();cmd.CommandText=$"SELECT email FROM {SchemaPrefix}repay_wallet_verified_emails WHERE user_id=@user";
+            cmd.Parameters.Clear();cmd.CommandText=$"SELECT email FROM {SchemaPrefix}repay_wallet_verified_emails WHERE user_id=@user AND proof_kind IS NOT NULL";
             Add(cmd,"user",owner.UserId);
             if(await cmd.ExecuteScalarAsync(ct) is string){await tx.CommitAsync(ct);return "email_verified";}
-            cmd.Parameters.Clear();cmd.CommandText=$"SELECT user_id FROM {SchemaPrefix}repay_wallet_verified_emails WHERE email=@email AND user_id<>@user";
-            Add(cmd,"email",email);Add(cmd,"user",owner.UserId);
-            if(await cmd.ExecuteScalarAsync(ct) is string){await tx.CommitAsync(ct);return "conflict";}
-            cmd.Parameters.Clear();cmd.CommandText=$"SELECT user_id FROM {SchemaPrefix}repay_wallet_contact_emails WHERE (email_normalized=@email OR lower(trim(email))=@email) AND user_id<>@user LIMIT 1";
-            Add(cmd,"email",email);Add(cmd,"user",owner.UserId);
-            if(await cmd.ExecuteScalarAsync(ct) is string){await tx.CommitAsync(ct);return "conflict";}
+            if(!await WalletEmailRecoverySessionAsync(db,tx,owner.UserId,browserToken,now,ct))
+            {await tx.CommitAsync(ct);return "email_reverification_required";}
+            if(await WalletEmailReservedAsync(db,tx,email,owner.UserId,ct))
+            {await tx.CommitAsync(ct);return "conflict";}
             cmd.Parameters.Clear();cmd.CommandText=$"INSERT INTO {SchemaPrefix}repay_wallet_contact_emails(user_id,email,created_at,email_normalized) VALUES(@user,@email,@at,@email) ON CONFLICT(user_id) DO UPDATE SET email=excluded.email,created_at=excluded.created_at,email_normalized=excluded.email_normalized";
             Add(cmd,"user",owner.UserId);Add(cmd,"email",email);Add(cmd,"at",WalletTime(now));await cmd.ExecuteNonQueryAsync(ct);
-            cmd.Parameters.Clear();cmd.CommandText=$"INSERT INTO {SchemaPrefix}repay_wallet_verified_emails(user_id,email,verified_at) VALUES(@user,@email,@at) ON CONFLICT(user_id) DO UPDATE SET email=excluded.email,verified_at=excluded.verified_at";
+            cmd.Parameters.Clear();cmd.CommandText=$"INSERT INTO {SchemaPrefix}repay_wallet_verified_emails(user_id,email,verified_at,proof_kind) VALUES(@user,@email,@at,'otp') ON CONFLICT(user_id) DO UPDATE SET email=excluded.email,verified_at=excluded.verified_at,proof_kind=excluded.proof_kind";
             Add(cmd,"user",owner.UserId);Add(cmd,"email",email);Add(cmd,"at",WalletTime(now));await cmd.ExecuteNonQueryAsync(ct);
             // Keep a not-yet-registered session's pending email in step with
             // the address just proven, so registration cannot mismatch it.
@@ -864,7 +855,7 @@ public sealed partial class ConversationStore
                 Add(cmd,"token",WalletHash(sessionToken));
                 pendingEmail=CanonicalEmail(await cmd.ExecuteScalarAsync(ct) as string);
             }
-            cmd.Parameters.Clear();cmd.CommandText=$"SELECT email FROM {SchemaPrefix}repay_wallet_verified_emails WHERE user_id=@user";Add(cmd,"user",owner.UserId);
+            cmd.Parameters.Clear();cmd.CommandText=$"SELECT email FROM {SchemaPrefix}repay_wallet_verified_emails WHERE user_id=@user AND proof_kind IS NOT NULL";Add(cmd,"user",owner.UserId);
             verifiedEmail=await cmd.ExecuteScalarAsync(ct) as string;
             cmd.Parameters.Clear();cmd.CommandText=$"SELECT email FROM {SchemaPrefix}repay_wallet_contact_emails WHERE user_id=@user";Add(cmd,"user",owner.UserId);
             contactEmail=CanonicalEmail(await cmd.ExecuteScalarAsync(ct) as string);

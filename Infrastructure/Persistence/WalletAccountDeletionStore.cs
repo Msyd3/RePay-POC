@@ -23,6 +23,7 @@ public sealed partial class ConversationStore
             $"CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_wallet_restore_tokens (token_hash TEXT PRIMARY KEY,user_id TEXT NOT NULL,request_id TEXT NOT NULL,expires_at TEXT NOT NULL)",
             $"CREATE INDEX IF NOT EXISTS repay_wallet_restore_owner ON {SchemaPrefix}repay_wallet_restore_tokens(user_id)"
         }){cmd.CommandText=sql;await cmd.ExecuteNonQueryAsync();}
+        await AddWalletColumnAsync(db,"repay_wallet_restore_tokens","auth_channel");
     }
 
     // Every state transition and new approval/OTP session takes the same
@@ -58,7 +59,7 @@ public sealed partial class ConversationStore
     // Called only AFTER a valid consumed OTP. An unverified pending contact
     // cannot recover an already-deleting identity. A restricted token is
     // stored separately and is never accepted by ReadWalletSessionAsync.
-    private async Task<string?> HandleDeletionLoginAsync(DbConnection db,DbTransaction tx,string userId,string token,bool previouslyVerified,DateTimeOffset now,CancellationToken ct)
+    private async Task<string?> HandleDeletionLoginAsync(DbConnection db,DbTransaction tx,string userId,string token,bool previouslyVerified,string authChannel,DateTimeOffset now,CancellationToken ct)
     {
         if(!await LockWalletAccountAsync(db,tx,userId,ct))return "invalid_challenge";
         var pending=await PendingDeletionAsync(db,tx,userId,ct);
@@ -69,8 +70,8 @@ public sealed partial class ConversationStore
         cmd.CommandText=$"DELETE FROM {SchemaPrefix}repay_wallet_restore_tokens WHERE expires_at<=@now";
         Add(cmd,"now",WalletTime(now));await cmd.ExecuteNonQueryAsync(ct);
         cmd.Parameters.Clear();
-        cmd.CommandText=$"INSERT INTO {SchemaPrefix}repay_wallet_restore_tokens(token_hash,user_id,request_id,expires_at) VALUES(@token,@user,@request,@expires)";
-        Add(cmd,"token",WalletHash(token));Add(cmd,"user",userId);Add(cmd,"request",pending.Value.Request);
+        cmd.CommandText=$"INSERT INTO {SchemaPrefix}repay_wallet_restore_tokens(token_hash,user_id,request_id,expires_at,auth_channel) VALUES(@token,@user,@request,@expires,@channel)";
+        Add(cmd,"token",WalletHash(token));Add(cmd,"user",userId);Add(cmd,"request",pending.Value.Request);Add(cmd,"channel",authChannel);
         Add(cmd,"expires",WalletTime(pending.Value.Deadline<now+RestoreTokenLifetime?pending.Value.Deadline:now+RestoreTokenLifetime));
         await cmd.ExecuteNonQueryAsync(ct);return "deletion_pending";
     }
@@ -102,7 +103,7 @@ public sealed partial class ConversationStore
             SELECT s.user_id FROM {SchemaPrefix}repay_wallet_sessions s
             JOIN {SchemaPrefix}repay_wallet_session_activity a ON a.token_hash=s.token_hash
             JOIN {SchemaPrefix}repay_wallet_reauth_proofs p ON p.token_hash=s.token_hash AND p.user_id=s.user_id
-            WHERE s.token_hash=@token AND s.user_id=@user AND s.expires_at>@now AND a.last_seen>@idle AND p.expires_at>@now
+            WHERE s.token_hash=@token AND s.user_id=@user AND s.expires_at>@now AND a.last_seen>@idle AND p.expires_at>@now AND {WalletSessionProvenancePredicate("s")}
             """;
         Add(cmd,"token",WalletHash(token));Add(cmd,"user",user);Add(cmd,"now",WalletTime(now));Add(cmd,"idle",WalletTime(now-WalletSecurity.SessionIdleTimeout));
         if(await cmd.ExecuteScalarAsync(ct) is not string)return new("reauthentication_required");
@@ -144,9 +145,10 @@ public sealed partial class ConversationStore
         var pending=await PendingDeletionAsync(db,tx,user,ct);
         if(pending is null)return new("session_expired");
         if(pending.Value.Deadline<=now)return new("deletion_expired");
-        cmd.Parameters.Clear();cmd.CommandText=$"SELECT request_id FROM {SchemaPrefix}repay_wallet_restore_tokens WHERE token_hash=@token AND user_id=@user AND expires_at>@now";
-        Add(cmd,"token",WalletHash(restrictedToken));Add(cmd,"user",user);Add(cmd,"now",WalletTime(now));
-        if(await cmd.ExecuteScalarAsync(ct) as string!=pending.Value.Request)return new("session_expired");
+        cmd.Parameters.Clear();cmd.CommandText=$"SELECT auth_channel FROM {SchemaPrefix}repay_wallet_restore_tokens WHERE token_hash=@token AND user_id=@user AND expires_at>@now AND request_id=@request";
+        Add(cmd,"token",WalletHash(restrictedToken));Add(cmd,"user",user);Add(cmd,"now",WalletTime(now));Add(cmd,"request",pending.Value.Request);
+        var authChannel=await cmd.ExecuteScalarAsync(ct) as string;
+        if(authChannel!="phone"&&authChannel!="email")return new("session_expired");
         cmd.Parameters.Clear();
         cmd.CommandText=$"""
             DELETE FROM {SchemaPrefix}repay_wallet_deletion_requests WHERE user_id=@user AND deadline>@now AND lease_id IS NULL
@@ -155,8 +157,8 @@ public sealed partial class ConversationStore
         Add(cmd,"user",user);Add(cmd,"now",WalletTime(now));Add(cmd,"token",WalletHash(restrictedToken));
         if(await cmd.ExecuteNonQueryAsync(ct)!=1)return new("deletion_expired");
         await DeleteOwnerSessionsAsync(db,tx,user,ct);
-        cmd.Parameters.Clear();cmd.CommandText=$"INSERT INTO {SchemaPrefix}repay_wallet_sessions(token_hash,user_id,expires_at) VALUES(@token,@user,@expires)";
-        Add(cmd,"token",WalletHash(newToken));Add(cmd,"user",user);Add(cmd,"expires",WalletTime(now+(split?WalletSecurity.SplitSessionLifetime:WalletSecurity.SessionLifetime)));
+        cmd.Parameters.Clear();cmd.CommandText=$"INSERT INTO {SchemaPrefix}repay_wallet_sessions(token_hash,user_id,expires_at,auth_channel) VALUES(@token,@user,@expires,@channel)";
+        Add(cmd,"token",WalletHash(newToken));Add(cmd,"user",user);Add(cmd,"channel",authChannel);Add(cmd,"expires",WalletTime(now+(split?WalletSecurity.SplitSessionLifetime:WalletSecurity.SessionLifetime)));
         await cmd.ExecuteNonQueryAsync(ct);
         cmd.Parameters.Clear();cmd.CommandText=$"INSERT INTO {SchemaPrefix}repay_wallet_session_activity(token_hash,last_seen) VALUES(@token,@now)";
         Add(cmd,"token",WalletHash(newToken));Add(cmd,"now",WalletTime(now));await cmd.ExecuteNonQueryAsync(ct);
@@ -204,7 +206,7 @@ public sealed partial class ConversationStore
             SELECT phone FROM {SchemaPrefix}repay_user_identities WHERE user_id=@user
             UNION SELECT l.phone FROM {SchemaPrefix}repay_wallet_linked_phones l WHERE l.user_id=@user
               AND NOT EXISTS (SELECT 1 FROM {SchemaPrefix}repay_user_identities u WHERE u.phone=l.phone AND u.user_id<>@user)
-            UNION SELECT 'email:'||email FROM {SchemaPrefix}repay_wallet_verified_emails WHERE user_id=@user
+            UNION SELECT 'email:'||email FROM {SchemaPrefix}repay_wallet_verified_emails WHERE user_id=@user AND proof_kind IS NOT NULL
             """;
         // Subscriptions ship independently; explicit cleanup also covers
         // SQLite deployments where FK enforcement may not be configured.
@@ -216,7 +218,7 @@ public sealed partial class ConversationStore
             if(Convert.ToInt64(await cmd.ExecuteScalarAsync(ct))!=1)continue;
             cmd.Parameters.Clear();cmd.CommandText=$"DELETE FROM {SchemaPrefix}{table} WHERE user_id=@user";Add(cmd,"user",claim.UserId);await cmd.ExecuteNonQueryAsync(ct);
         }
-        var challenges=$"SELECT id FROM {SchemaPrefix}repay_wallet_challenges WHERE phone IN ({keys}) UNION SELECT challenge_id FROM {SchemaPrefix}repay_wallet_email_challenges WHERE email IN (SELECT email FROM {SchemaPrefix}repay_wallet_verified_emails WHERE user_id=@user)";
+        var challenges=$"SELECT id FROM {SchemaPrefix}repay_wallet_challenges WHERE phone IN ({keys}) UNION SELECT challenge_id FROM {SchemaPrefix}repay_wallet_email_challenges WHERE email IN (SELECT email FROM {SchemaPrefix}repay_wallet_verified_emails WHERE user_id=@user AND proof_kind IS NOT NULL)";
         // Materialize IDs before marker deletion; legacy email challenges
         // can have a non-email key.
         var challengeIds=new List<string>();
@@ -230,7 +232,7 @@ public sealed partial class ConversationStore
             }
         }
         foreach(var part in new[]{
-            $"repay_wallet_pending_registrations WHERE email IN (SELECT email FROM {SchemaPrefix}repay_wallet_verified_emails WHERE user_id=@user)",
+            $"repay_wallet_pending_registrations WHERE email IN (SELECT email FROM {SchemaPrefix}repay_wallet_verified_emails WHERE user_id=@user AND proof_kind IS NOT NULL)",
             $"repay_wallet_otp_budget WHERE phone IN ({keys})",
             $"repay_conversations WHERE phone IN ({keys})",
             $"repay_reminders WHERE phone IN ({keys})",
@@ -242,6 +244,7 @@ public sealed partial class ConversationStore
             "repay_wallet_pending_phones WHERE user_id=@user",
             "repay_wallet_linked_phones WHERE user_id=@user",
             "repay_wallet_verified_emails WHERE user_id=@user",
+            "repay_wallet_email_recovery WHERE user_id=@user",
             "repay_wallet_contact_emails WHERE user_id=@user",
             "repay_user_public_ids WHERE user_id=@user",
             "repay_user_identities WHERE user_id=@user",

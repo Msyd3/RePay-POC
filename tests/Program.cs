@@ -790,9 +790,45 @@ await WalletSecurityChecks.RunAsync(registrationStore,registeredId,registrationP
         countCommand.Parameters.AddWithValue("@email",duplicateEmail);
         Check(Convert.ToInt64(await countCommand.ExecuteScalarAsync())==2,"Duplicate contact emails are preserved, never deleted at startup");
     }
-    Check((await registrationStore.FindWalletAccountByEmailAsync(duplicateEmail,default))?.UserId==duplicateA,"Verified-email backfill keeps the earliest duplicate contact");
+    Check(await registrationStore.FindWalletAccountByEmailAsync(duplicateEmail,default) is null,"Duplicate historical contacts do not create a login credential");
+    Check(await registrationStore.WalletEmailReservedAsync(duplicateEmail,null,default),"Duplicate historical contacts reserve the email from new signups");
+    // Also simulate a previously deployed unsafe backfill; a refreshed
+    // timestamp is not evidence of independent verification.
+    await SqlExec("INSERT INTO repay_wallet_verified_emails(user_id,email,verified_at,proof_kind) VALUES(@id,@email,@at,NULL)",
+        ("@id",duplicateA),("@email",duplicateEmail),("@at",raceAt.ToString("O")));
+    await registrationStore.InitializeWalletAsync();await registrationStore.InitializeWalletAsync();
+    Check(await registrationStore.FindWalletAccountByEmailAsync(duplicateEmail,default) is null,"Already auto-promoted historical credential is still untrusted after restarts");
+    Check(await SqlScalar("SELECT email FROM repay_wallet_verified_emails WHERE user_id=@id",("@id",duplicateA))==duplicateEmail,"Quarantine preserves prior credential row without trusting it");
+    var dupBrowser=ConversationStore.NewWalletToken();var dupChallenge=ConversationStore.NewWalletToken();var dupSession=ConversationStore.NewWalletToken();
+    var recoverAt=raceAt.AddDays(2);
+    Check(await registrationStore.CreateWalletChallengeAsync(dupChallenge,ConversationStore.EmailChallengeKey(duplicateEmail),dupBrowser,"123456",recoverAt,default,limitPaidEmail:true),"Fixture simulates an in-flight legacy email challenge");
+    Check(await registrationStore.MarkWalletEmailAcceptedAsync(dupChallenge,dupBrowser,duplicateEmail,default),"Existing legacy challenge marked accepted");
+    Check(await registrationStore.VerifyWalletChallengeDetailedAsync(dupChallenge,dupBrowser,"123456",dupSession,recoverAt,default,requireSmsAcceptance:true)=="email_reverification_required","Valid email OTP alone cannot select arbitrary duplicate historical account");
+    Check(await registrationStore.ReadWalletSessionAsync(dupSession,recoverAt,default) is null,"Legacy email OTP minted no session");
+    var legacyPhone="9665"+Random.Shared.Next(10000000,99999999).ToString();
+    var legacy=await PhoneAccount(legacyPhone,recoverAt);
+    var legacyAddress="legacy-"+Guid.NewGuid().ToString("N")+"@example.com";
+    await SqlExec("INSERT INTO repay_wallet_contact_emails(user_id,email,created_at,email_normalized) VALUES(@id,@email,@at,@email)",
+        ("@id",legacy.Owner.UserId),("@email",legacyAddress),("@at",recoverAt.ToString("O")));
+    await SqlExec("INSERT INTO repay_wallet_verified_emails(user_id,email,verified_at,proof_kind) VALUES(@id,@email,@at,NULL)",
+        ("@id",legacy.Owner.UserId),("@email",legacyAddress),("@at",recoverAt.AddMinutes(1).ToString("O")));
+    await SqlExec("UPDATE repay_wallet_sessions SET auth_channel=NULL WHERE token_hash=@token",("@token",ConversationStore.WalletHash(legacy.Session)));
+    await registrationStore.InitializeWalletAsync();
+    Check(await registrationStore.ReadWalletSessionAsync(legacy.Session,recoverAt.AddMinutes(2),default) is null,"Only affected historical sessions lacking channel proof are rejected");
+    var recovered=await PhoneAccount(legacyPhone,recoverAt.AddMinutes(2));
+    Check(recovered.Owner.UserId==legacy.Owner.UserId,"Independent phone OTP keeps the canonical historical identity");
+    Check((await registrationStore.ReadWalletProfileAsync(recovered.Owner,default)) is {EmailVerified:false},"Historical contact is displayed but not marked verified");
+    var restoreEmailChallenge=ConversationStore.NewWalletToken();
+    Check(await registrationStore.CreateWalletChallengeAsync(restoreEmailChallenge,ConversationStore.EmailChallengeKey(legacyAddress),recovered.Session,"123456",recoverAt.AddMinutes(3),default,limitPaidEmail:true),"Recovered phone session requests verification of email");
+    Check(await registrationStore.MarkWalletEmailAcceptedAsync(restoreEmailChallenge,recovered.Session,legacyAddress,default),"Recovery email challenge accepted");
+    Check(await registrationStore.VerifyWalletEmailChangeAsync(recovered.Owner,restoreEmailChallenge,recovered.Session,"123456",recoverAt.AddMinutes(3),default)=="ok","Independent phone OTP and new email OTP establish a credential");
+    Check((await registrationStore.FindWalletAccountByEmailAsync(legacyAddress,default))?.UserId==legacy.Owner.UserId,"Recovered email resolves original canonical user");
+    Check(await registrationStore.ReadWalletSessionAsync(legacy.Session,recoverAt.AddMinutes(4),default) is null,"Unsafe old session cannot revive after recovery");
+    await registrationStore.InitializeWalletAsync();
+    Check((await registrationStore.ReadWalletProfileAsync(recovered.Owner,default)) is {EmailVerified:true},"Explicitly reverified credential survives restart");
     foreach(var duplicateId in new[]{duplicateA,duplicateB})
     {
+        await SqlExec("DELETE FROM repay_wallet_email_recovery WHERE user_id=@id",("@id",duplicateId));
         await SqlExec("DELETE FROM repay_wallet_verified_emails WHERE user_id=@id",("@id",duplicateId));
         await SqlExec("DELETE FROM repay_wallet_contact_emails WHERE user_id=@id",("@id",duplicateId));
         await SqlExec("DELETE FROM repay_wallet_linked_phones WHERE user_id=@id",("@id",duplicateId));
