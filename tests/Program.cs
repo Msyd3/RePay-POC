@@ -770,6 +770,27 @@ await WalletSecurityChecks.RunAsync(registrationStore,registeredId,registrationP
     var raceWinner=raceResults[0]=="ok"?raceA.Owner:raceB.Owner;
     Check((await registrationStore.FindWalletAccountByEmailAsync(raceEmail,default))?.UserId==raceWinner.UserId,"Verified email belongs to the registration winner");
 
+    // Simulate a legitimate email-first account created before proof_kind
+    // existed. It owns the original sentinel, not a selected legacy phone.
+    var sentinelAddress="sentinel-"+Guid.NewGuid().ToString("N")+"@example.com";
+    var sentinelAt=raceAt.AddDays(1);
+    var sentinelBrowser=ConversationStore.NewWalletToken();var sentinelChallenge=ConversationStore.NewWalletToken();var sentinelSession=ConversationStore.NewWalletToken();
+    Check(await registrationStore.CreateWalletChallengeAsync(sentinelChallenge,ConversationStore.EmailChallengeKey(sentinelAddress),sentinelBrowser,"123456",sentinelAt,default,limitPaidEmail:true),"Original email-sentinel account receives synthetic OTP");
+    Check(await registrationStore.MarkWalletEmailAcceptedAsync(sentinelChallenge,sentinelBrowser,sentinelAddress,default),"Original sentinel accepted email OTP");
+    Check(await registrationStore.VerifyWalletChallengeAsync(sentinelChallenge,sentinelBrowser,"123456",sentinelSession,sentinelAt,default,requireSmsAcceptance:true),"Legitimate original sentinel signs in");
+    var sentinelOwner=(await registrationStore.ReadWalletSessionAsync(sentinelSession,sentinelAt,default))!;
+    await SqlExec("UPDATE repay_wallet_verified_emails SET proof_kind=NULL WHERE user_id=@user",("@user",sentinelOwner.UserId));
+    await SqlExec("UPDATE repay_wallet_sessions SET auth_channel=NULL WHERE token_hash=@token",("@token",ConversationStore.WalletHash(sentinelSession)));
+    await registrationStore.InitializeWalletAsync();await registrationStore.InitializeWalletAsync();
+    Check(await SqlScalar("SELECT proof_kind FROM repay_wallet_verified_emails WHERE user_id=@user",("@user",sentinelOwner.UserId))=="email_identity","Existing verified email identity sentinel establishes compatibility proof");
+    Check((await registrationStore.ReadWalletSessionAsync(sentinelSession,sentinelAt.AddMinutes(1),default))?.UserId==sentinelOwner.UserId,"Legitimate original email-sentinel session is not quarantined");
+    Check((await registrationStore.FindWalletAccountByEmailAsync(sentinelAddress,default))?.UserId==sentinelOwner.UserId,"Verified email-sentinel owner remains email-loginable after migration");
+    var sentinelAgain=ConversationStore.NewWalletToken();var sentinelAgainId=ConversationStore.NewWalletToken();
+    Check(await registrationStore.CreateWalletChallengeAsync(sentinelAgainId,ConversationStore.EmailChallengeKey(sentinelAddress),sentinelBrowser,"123456",sentinelAt.AddMinutes(2),default,limitPaidEmail:true),"Original sentinel can receive new OTP after migration");
+    Check(await registrationStore.MarkWalletEmailAcceptedAsync(sentinelAgainId,sentinelBrowser,sentinelAddress,default),"New sentinel OTP accepted");
+    Check(await registrationStore.VerifyWalletChallengeAsync(sentinelAgainId,sentinelBrowser,"123456",sentinelAgain,sentinelAt.AddMinutes(2),default,requireSmsAcceptance:true),"Existing sentinel email login still verifies");
+    Check((await registrationStore.ReadWalletSessionAsync(sentinelAgain,sentinelAt.AddMinutes(2),default))?.UserId==sentinelOwner.UserId,"Existing email login retains the canonical identity");
+
     var duplicateEmail="dup-"+Guid.NewGuid().ToString("N")+"@example.com";
     var duplicateA=Guid.NewGuid().ToString("D");
     var duplicateB=Guid.NewGuid().ToString("D");

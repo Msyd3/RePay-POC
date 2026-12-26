@@ -64,3 +64,10 @@ legacy identities cannot use the Saudi-only phone login normalizer; if any
 are affected, establish an independently verified support recovery process
 or trustworthy provider capability before deploying the migration. Do not
 re-enable unverified email login to avoid lockouts.
+
+This pending guard prevents new privilege assignment from pending-only OTPs.
+Previously established linked-phone rows are preserved, not silently revoked:
+historical proof of whether a particular phone was linked by an independently
+authenticated profile versus the previous pending-login flow is not encoded in
+those rows. Review any suspected historical mislink through an independent
+support process; do not infer abuse or trust from a timestamp.
