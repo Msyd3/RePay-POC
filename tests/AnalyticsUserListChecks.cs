@@ -24,8 +24,8 @@ public static class AnalyticsUserListChecks
             await using(var session=await store.OpenSessionAsync(emailKey,default))
             {
                 session.State.Name="Example Wallet";
-                userId=session.State.UserId!;
                 await session.SaveAsync(default);
+                userId=session.State.UserId!;
             }
             check(await store.SavePendingWalletPhoneAsync(userId,sharedPhone,default),"Analytics fixture stores unverified pending number");
             await using(var db=new SqliteConnection($"Data Source={Path.Combine(dir,"repay.db")}"))
