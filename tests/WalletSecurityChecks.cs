@@ -151,8 +151,8 @@ internal static class WalletSecurityChecks
         check(await db.MarkWalletSmsAcceptedAsync(relinkChallenge,loginSession,default),"Phone-change SMS acceptance recorded");
         check(await db.VerifyWalletPhoneLinkAsync(loginOwner!,relinkChallenge,loginSession,"246801",emailBase.AddMinutes(11),default,requireSmsAcceptance:true)=="phone_verified","Verified phone cannot be changed even with the new code");
         check(await db.FindWalletPhoneOwnerAsync(typedPhone,default)==emailOwner.UserId&&!await db.HasLinkedWalletPhoneAsync(otherPhone,default),"Phone unchanged after blocked change");
-        // Pending phone: typed at signup, saved shown-but-unverified, then
-        // SMS login proves possession, logs into that account and links it.
+        // Pending phone: typed at signup, displayed but not loginable.
+        // An independently authenticated owner may activate in Profile.
         var pendingEmail="pending-"+Guid.NewGuid().ToString("N")+"@example.com";
         var pendingPhone="9665"+Random.Shared.Next(10000000,99999999).ToString();
         var pendingBrowser=ConversationStore.NewWalletToken();
@@ -165,7 +165,7 @@ internal static class WalletSecurityChecks
         var pendingProfile=await db.ReadWalletProfileAsync(pendingOwner!,default);
         check(pendingProfile is {PhoneVerified:false}&&pendingProfile.PendingPhone=="+"+pendingPhone,"Profile shows pending phone unverified");
         check(!await db.HasLinkedWalletPhoneAsync(pendingPhone,default)&&await db.FindWalletPhoneOwnerAsync(pendingPhone,default) is null,"Pending phone is not linked or identity yet");
-        check(await db.FindPendingWalletPhoneOwnerAsync(pendingPhone,default)==pendingOwner!.UserId,"Pending phone resolves to its signup account for SMS login");
+        check(await db.FindPendingWalletPhoneOwnerAsync(pendingPhone,default)==pendingOwner!.UserId,"Pending phone reservation belongs to its signup account, not as login authority");
         check(await db.CompleteWalletRegistrationDetailedAsync(pendingOwner,pendingSession,"سالم أحمد",pendingEmail,"test-doc-v1",default)=="ok","Pending-phone account registers");
         pendingProfile=await db.ReadWalletProfileAsync(pendingOwner,default);
         check(pendingProfile?.PendingPhone=="+"+pendingPhone&&pendingProfile.PhoneVerified==false,"Pending phone survives registration");
@@ -178,15 +178,25 @@ internal static class WalletSecurityChecks
         var smsBrowser=ConversationStore.NewWalletToken();
         var smsSession=ConversationStore.NewWalletToken();
         var smsChallenge=ConversationStore.NewWalletToken();
-        check(await db.CreateWalletChallengeAsync(smsChallenge,pendingPhone,smsBrowser,"998877",emailBase.AddMinutes(14),default,limitPaidSms:true),"Pending Saudi phone SMS login challenge created");
-        check(await db.MarkWalletSmsAcceptedAsync(smsChallenge,smsBrowser,default),"Pending phone SMS acceptance recorded");
+        check(await db.CreateWalletChallengeAsync(smsChallenge,pendingPhone,smsBrowser,"998877",emailBase.AddMinutes(14),default,limitPaidSms:true),"Fixture simulates outstanding old pending-phone login challenge");
+        check(await db.MarkWalletSmsAcceptedAsync(smsChallenge,smsBrowser,default),"Old pending phone SMS acceptance recorded");
         check(await db.VerifyWalletChallengeAsync(smsChallenge,smsBrowser,"000000",smsSession,emailBase.AddMinutes(14),default,requireSmsAcceptance:true)==false,"Wrong SMS code does not log in pending phone");
         check(!await db.HasLinkedWalletPhoneAsync(pendingPhone,default),"Wrong SMS code links nothing");
-        check(await db.VerifyWalletChallengeAsync(smsChallenge,smsBrowser,"998877",smsSession,emailBase.AddMinutes(14),default,requireSmsAcceptance:true),"Pending Saudi phone SMS login verifies");
-        check((await db.ReadWalletSessionAsync(smsSession,emailBase.AddMinutes(14),default))?.UserId==pendingOwner.UserId,"SMS login returns the pending phone account");
-        check(await db.HasLinkedWalletPhoneAsync(pendingPhone,default),"SMS login links the phone permanently");
+        check(await db.VerifyWalletChallengeDetailedAsync(smsChallenge,smsBrowser,"998877",smsSession,emailBase.AddMinutes(14),default,requireSmsAcceptance:true)=="phone_verification_required","Even a correct stale OTP for a pending phone has no account login authority");
+        check(await db.ReadWalletSessionAsync(smsSession,emailBase.AddMinutes(14),default) is null&&!await db.HasLinkedWalletPhoneAsync(pendingPhone,default),"No session minted and no linked credential from pending-only challenge");
+        check(await db.FindPendingWalletPhoneOwnerAsync(pendingPhone,default)==pendingOwner.UserId,"Pending reservation retained without reassignment");
+        var activateChallenge=ConversationStore.NewWalletToken();
+        check(await db.CreateWalletChallengeAsync(activateChallenge,pendingPhone,pendingSession,"778899",emailBase.AddMinutes(14),default,limitPaidSms:true),"Authenticated email owner requests activation");
+        check(await db.MarkWalletSmsAcceptedAsync(activateChallenge,pendingSession,default),"Activation SMS acceptance recorded");
+        check(await db.VerifyWalletPhoneLinkAsync(pendingOwner,activateChallenge,pendingSession,"000000",emailBase.AddMinutes(14),default,requireSmsAcceptance:true)=="invalid_code","Wrong activation OTP does not link");
+        check(await db.VerifyWalletPhoneLinkAsync(pendingOwner,activateChallenge,pendingSession,"778899",emailBase.AddMinutes(14),default,requireSmsAcceptance:true)=="ok","Existing verified email session can independently activate pending phone");
         pendingProfile=await db.ReadWalletProfileAsync(pendingOwner,default);
         check(pendingProfile is {PhoneVerified:true,PendingPhone:null}&&pendingProfile.Phone==ConversationLifecycle.MaskPhone(pendingPhone),"Profile shows verified phone, pending cleared");
+        var activatedLogin=ConversationStore.NewWalletToken();
+        check(await db.CreateWalletChallengeAsync(activatedLogin,pendingPhone,smsBrowser,"445566",emailBase.AddMinutes(15),default,limitPaidSms:true),"Established newly linked phone now requests login");
+        check(await db.MarkWalletSmsAcceptedAsync(activatedLogin,smsBrowser,default),"Linked phone login SMS accepted");
+        check(await db.VerifyWalletChallengeAsync(activatedLogin,smsBrowser,"445566",smsSession,emailBase.AddMinutes(15),default,requireSmsAcceptance:true),"Established linked phone signs in");
+        check((await db.ReadWalletSessionAsync(smsSession,emailBase.AddMinutes(15),default))?.UserId==pendingOwner.UserId,"Linked phone login returns original email account");
         // Concurrent pending claim (add-phone path, non-Saudi number): two
         // accounts race for the same number, exactly one saves it pending.
         var addEmail="addphone-"+Guid.NewGuid().ToString("N")+"@example.com";

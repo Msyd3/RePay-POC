@@ -45,6 +45,8 @@ public static partial class WalletEndpoints
         "invalid_code"=>Reason("invalid_code",401),
         "already_registered"=>Reason("already_registered",field:"email"),
         "email_verified"=>Reason("email_verified",403,field:"email"),
+        "email_reverification_required"=>Reason("email_reverification_required",403,field:"email"),
+        "phone_verification_required"=>Reason("phone_verification_required",403,field:"phone"),
         "phone_verified"=>Reason("phone_verified",403,field:"phone"),
         _=>Reason("invalid_challenge",401)
     };
@@ -153,7 +155,7 @@ public static partial class WalletEndpoints
             // every state — verified-linked, legacy identity, or saved
             // pending/unactivated — so a number is never duplicated.
             var phoneTaken=phone is not null&&(await db.HasWalletIdentityAsync(phone,ct)||await db.FindPendingWalletPhoneOwnerAsync(phone,ct) is not null);
-            var emailTaken=email is not null&&await db.FindWalletAccountByEmailAsync(email,ct) is not null;
+            var emailTaken=email is not null&&await db.WalletEmailReservedAsync(email,null,ct);
             var registered=phoneTaken||emailTaken;
             return Results.Ok(new{registered,available=!registered,field=phoneTaken?"phone":emailTaken?"email":null});
         }).RequireRateLimiting("wallet-auth");
@@ -177,7 +179,8 @@ public static partial class WalletEndpoints
                     // explicit status is intentional (clarity over
                     // anti-enumeration, per product decision).
                     var account=await db.FindWalletAccountByEmailAsync(email,ct);
-                    if(account is null)return Reason("not_registered",field:"email");
+                    if(account is null)return await db.WalletEmailReservedAsync(email,null,ct)
+                        ?Reason("email_reverification_required",403,field:"email"):Reason("not_registered",field:"email");
                     return await EmailChallenge(ConversationStore.EmailChallengeKey(email),email,token!,db,mail,options.Value,ct,request.Language,registered:true);
                 }
                 // Signup: email is the identity being proven; the phone is
@@ -187,7 +190,7 @@ public static partial class WalletEndpoints
                 if(string.IsNullOrWhiteSpace(request.Phone))return Reason("phone_required",400,field:"phone");
                 var typedPhone=NormalizeE164(request.Phone);
                 if(typedPhone is null)return Reason("invalid_format",400,field:"phone");
-                if(await db.FindWalletAccountByEmailAsync(email,ct) is not null)return Reason("already_registered",field:"email");
+                if(await db.WalletEmailReservedAsync(email,null,ct))return Reason("already_registered",field:"email");
                 if(await db.HasWalletIdentityAsync(typedPhone,ct)||await db.FindPendingWalletPhoneOwnerAsync(typedPhone,ct) is not null)return Reason("already_registered",field:"phone");
                 var phoneVerificationRequired=true;
                 return await EmailChallenge(ConversationStore.EmailChallengeKey(email),email,token!,db,mail,options.Value,ct,request.Language,registered:false,phoneVerificationRequired:phoneVerificationRequired,signupPhone:typedPhone);
@@ -195,12 +198,14 @@ public static partial class WalletEndpoints
             if(request.Signup==true)return Reason("invalid_format",400,field:"email");
             var p=Normalize(request.Phone);
             if(p is null)return Reason("invalid_format",400,field:"phone");
-            // Phone-only request is LOGIN: verified-linked/legacy numbers,
-            // plus a pending Saudi number saved at signup — the SMS code
-            // proves possession, logs into that account and links the
-            // phone permanently. An unknown number gets NO code, NO
-            // challenge and NO account.
-            if(!await db.HasWalletIdentityAsync(p,ct)&&await db.FindPendingWalletPhoneOwnerAsync(p,ct) is null)return Reason("not_registered",field:"phone");
+            // Phone login is only for an established original/linked
+            // credential. A number typed at signup is a reservation, not
+            // authority over the associated email account: the verified
+            // email owner must activate that number inside Profile.
+            if(!await db.HasWalletIdentityAsync(p,ct))
+                return await db.FindPendingWalletPhoneOwnerAsync(p,ct) is not null
+                    ?Reason("phone_verification_required",403,field:"phone")
+                    :Reason("not_registered",field:"phone");
             return await Challenge(p,token!,db,channel,sms,options.Value,ct);
         }).RequireRateLimiting("wallet-otp-send");
         routes.MapPost("/auth/otp/resend",async (WalletChallenge request,HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db,MetaWhatsAppClient channel,BevatelOtpClient sms,ResendOtpClient mail,CancellationToken ct)=>{
@@ -221,6 +226,11 @@ public static partial class WalletEndpoints
                 var registered=sessionOwner is not null||await db.FindWalletAccountByEmailAsync(email,ct) is not null;
                 return await EmailChallenge(target.Value.Phone,email,token!,db,mail,options.Value,ct,request.Language,registered:registered);
             }
+            // A stale pending-phone login challenge must not be resent.
+            // Authenticated phone activation has its own Profile request.
+            if(!await db.HasWalletIdentityAsync(target.Value.Phone,ct))
+                return await db.FindPendingWalletPhoneOwnerAsync(target.Value.Phone,ct) is not null
+                    ?Reason("phone_verification_required",403,field:"phone"):Reason("not_registered",field:"phone");
             return await Challenge(target.Value.Phone,token!,db,channel,sms,options.Value,ct,forceSend:true,registeredOverride:sessionOwner is not null?true:null);
         }).RequireRateLimiting("wallet-otp-send");
         routes.MapPost("/auth/otp/verify",async (WalletVerification request,HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db,CancellationToken ct)=>{
@@ -269,11 +279,11 @@ public static partial class WalletEndpoints
             var owner=await db.ReadWalletSessionAsync(token!,DateTimeOffset.UtcNow,ct);if(owner is null)return Reason("session_expired",401);
             if(!WalletRegistrationName.TryValidateEmail(request.Email,out var email))return Reason("invalid_format",400,field:"email");
             if(!EmailAvailable(options.Value))return Reason("service_unavailable",503);
-            var existing=await db.FindWalletAccountByEmailAsync(email,ct);
-            if(existing is not null&&existing.Value.UserId!=owner.UserId)return Reason("already_registered",field:"email");
+            if(await db.WalletEmailReservedAsync(email,owner.UserId,ct))return Reason("already_registered",field:"email");
             // A code-verified email can never be changed; only an account
             // with no verified email yet may add/verify one (once).
             if(await db.GetVerifiedWalletEmailAsync(owner.UserId,ct) is not null)return Reason("email_verified",403,field:"email");
+            if(!await db.WalletEmailRecoverySessionAsync(owner.UserId,token!,DateTimeOffset.UtcNow,ct))return Reason("email_reverification_required",403,field:"email");
             return await EmailChallenge(ConversationStore.EmailChallengeKey(email),email,token!,db,mail,options.Value,ct,request.Language,registered:true);
         }).RequireRateLimiting("wallet-otp-send");
         routes.MapPost("/profile/email/verify",async (WalletVerification request,HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db,CancellationToken ct)=>{
