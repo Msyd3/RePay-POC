@@ -556,6 +556,8 @@ public sealed partial class ConversationStore(IOptions<RePayOptions> options, IH
                 ? phone : null;
             var verifiedMobile = linked ?? (Digits(id.Phone) ? id.Phone : null);
             var mobile = verifiedMobile ?? id.Pending;
+            var phoneDetails=AnalyticsPhone.Describe(mobile);
+            var phoneStatus=linked is not null?"verified":verifiedMobile is not null?"unknown":id.Pending is not null?"pending":"none";
             if (linked is not null) seenPhones.Add(linked);
             var state = conversations.TryGetValue(id.Phone,out var byId) ? byId
                 : linked is not null && conversations.TryGetValue(linked,out var byLink) ? byLink : null;
@@ -567,7 +569,7 @@ public sealed partial class ConversationStore(IOptions<RePayOptions> options, IH
             userList.Add(new { userId = id.UserId, publicId = id.PublicId, waitlistNumber = number, userNumber = number,
                 phoneAvatarKey = verifiedMobile is null ? null : AvatarKey(verifiedMobile), avatarId = id.Avatar,
                 name = state?.Name ?? "لم يحدد الاسم", email,
-                mobile = mobile is null ? null : ConversationLifecycle.MaskPhone(mobile),
+                mobile = phoneDetails.Masked, phoneStatus, phoneCountry = phoneDetails.Country, phoneDialCode = phoneDetails.DialCode,
                 operations = state?.RecordedTransferAmounts ?? 0,
                 averageOperations = state is null || state.ConversationCount == 0 ? 0 : (decimal)state.RecordedTransferAmounts / state.ConversationCount,
                 conversations = state?.ConversationCount ?? 0,
@@ -580,10 +582,11 @@ public sealed partial class ConversationStore(IOptions<RePayOptions> options, IH
             if (seenPhones.Contains(phone)) continue;
             state.RecordTransferAmount();
             var number = waitlistNumbers.TryGetValue(phone, out var assignedNumber) ? assignedNumber : nextNumber++;
+            var phoneDetails=AnalyticsPhone.Describe(phone);
             userList.Add(new { userId = (string?)null, publicId = (string?)null, waitlistNumber = number, userNumber = number,
                 phoneAvatarKey = AvatarKey(phone), avatarId = (string?)null,
                 name = state.Name ?? "لم يحدد الاسم", email = (string?)null,
-                mobile = ConversationLifecycle.MaskPhone(phone), operations = state.RecordedTransferAmounts,
+                mobile = phoneDetails.Masked, phoneStatus = "unknown", phoneCountry = phoneDetails.Country, phoneDialCode = phoneDetails.DialCode, operations = state.RecordedTransferAmounts,
                 averageOperations = state.ConversationCount == 0 ? 0 : (decimal)state.RecordedTransferAmounts / state.ConversationCount,
                 conversations = state.ConversationCount,
                 registeredAt = state.RegisteredAt?.ToString("O") ?? (string.IsNullOrWhiteSpace(state.Name) ? null : state.FirstMessageAt?.ToString("O")) });
