@@ -208,7 +208,7 @@ public sealed partial class ConversationStore
             """;
         // Subscriptions ship independently; explicit cleanup also covers
         // SQLite deployments where FK enforcement may not be configured.
-        foreach(var table in new[]{"repay_wallet_subscriptions","repay_wallet_subscription_search_budget"})
+        foreach(var table in new[]{"repay_wallet_subscriptions","repay_wallet_subscription_search_budget","repay_wallet_test_card_nicknames"})
         {
             cmd.Parameters.Clear();
             cmd.CommandText=db is Npgsql.NpgsqlConnection?"SELECT CASE WHEN to_regclass(@table) IS NULL THEN 0 ELSE 1 END":"SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=@table";
