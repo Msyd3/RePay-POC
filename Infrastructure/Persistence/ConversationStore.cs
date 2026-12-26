@@ -545,25 +545,27 @@ public sealed partial class ConversationStore(IOptions<RePayOptions> options, IH
         long conversationsCount = 0, transfers = 0, repeats = 0, recordedAmounts = 0;
         decimal totalAmounts = 0;
         var nextNumber = waitlistNumbers.Values.DefaultIfEmpty(0).Max() + 1;
-        var seenPhones = new HashSet<string>();
-        static string PhoneKey(string? v){var d=new string((v??"").Where(char.IsDigit).ToArray());return d.Length>9?d[^9..]:d;}
+        // Canonical identity keys always belong to their own account. Link
+        // only an exact verified phone not already owned by another identity;
+        // unverified pending values and shared last digits never merge rows.
+        var identityKeys = identities.Select(id => id.Phone).ToHashSet(StringComparer.Ordinal);
+        var seenPhones = new HashSet<string>(identityKeys, StringComparer.Ordinal);
         foreach (var id in identities)
         {
-            var mobile = id.Linked ?? id.Pending ?? (Digits(id.Phone) ? id.Phone : null);
-            // A wallet identity (often keyed email:...) and its WhatsApp
-            // conversation (keyed by mobile digits) are the same user: merge
-            // by linked/pending mobile so the row keeps its email instead of
-            // appearing again as a conversation-only row without one.
-            foreach (var key in new[]{id.Phone,id.Linked,id.Pending,mobile}) if(key is not null) seenPhones.Add(key);
+            var linked = id.Linked is { } phone && (!identityKeys.Contains(phone) || phone == id.Phone)
+                ? phone : null;
+            var verifiedMobile = linked ?? (Digits(id.Phone) ? id.Phone : null);
+            var mobile = verifiedMobile ?? id.Pending;
+            if (linked is not null) seenPhones.Add(linked);
             var state = conversations.TryGetValue(id.Phone,out var byId) ? byId
-                : conversations.FirstOrDefault(kv=>PhoneKey(kv.Key).Length==9&&PhoneKey(kv.Key)==PhoneKey(mobile)).Value;
+                : linked is not null && conversations.TryGetValue(linked,out var byLink) ? byLink : null;
             state?.RecordTransferAmount();
             var email = (id.Email ?? (id.Phone.StartsWith("email:",StringComparison.Ordinal) ? id.Phone[6..] : null))?.Trim().ToLowerInvariant();
             if (string.IsNullOrEmpty(email)) email = null;
-            var known = new[]{id.Phone,id.Linked,id.Pending,mobile}.Where(k=>k is not null&&waitlistNumbers.ContainsKey(k!)).Select(k=>waitlistNumbers[k!]).ToList();
+            var known = new[]{id.Phone,linked}.Where(k=>k is not null&&waitlistNumbers.ContainsKey(k!)).Select(k=>waitlistNumbers[k!]).ToList();
             var number = known.Count>0 ? known.Min() : nextNumber++;
             userList.Add(new { userId = id.UserId, publicId = id.PublicId, waitlistNumber = number, userNumber = number,
-                phoneAvatarKey = mobile is null ? null : AvatarKey(mobile), avatarId = id.Avatar,
+                phoneAvatarKey = verifiedMobile is null ? null : AvatarKey(verifiedMobile), avatarId = id.Avatar,
                 name = state?.Name ?? "لم يحدد الاسم", email,
                 mobile = mobile is null ? null : ConversationLifecycle.MaskPhone(mobile),
                 operations = state?.RecordedTransferAmounts ?? 0,
@@ -575,9 +577,9 @@ public sealed partial class ConversationStore(IOptions<RePayOptions> options, IH
         // Conversation-only rows (no identity yet) still appear.
         foreach (var (phone, state) in conversations)
         {
-            if (seenPhones.Contains(phone) || identities.Any(id=>PhoneKey(phone).Length==9&&PhoneKey(phone)==PhoneKey(id.Linked??id.Pending??(Digits(id.Phone)?id.Phone:null)))) continue;
+            if (seenPhones.Contains(phone)) continue;
             state.RecordTransferAmount();
-            var number = waitlistNumbers[phone];
+            var number = waitlistNumbers.TryGetValue(phone, out var assignedNumber) ? assignedNumber : nextNumber++;
             userList.Add(new { userId = (string?)null, publicId = (string?)null, waitlistNumber = number, userNumber = number,
                 phoneAvatarKey = AvatarKey(phone), avatarId = (string?)null,
                 name = state.Name ?? "لم يحدد الاسم", email = (string?)null,
