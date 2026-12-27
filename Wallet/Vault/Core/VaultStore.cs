@@ -108,6 +108,17 @@ public sealed class VaultStore(NpgsqlDataSource dataSource, VaultKeyRing keys)
             throw new InvalidOperationException("Vault runtime identity is not least privilege.");
     }
 
+    // Prevent a managed runtime from declaring readiness when an old key
+    // version remains referenced by stored records after rotation or rollback.
+    public async Task ValidateKeyCoverageAsync(CancellationToken ct = default)
+    {
+        await using var cmd = dataSource.CreateCommand("SELECT DISTINCT key_version FROM repay_vault.cards");
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+            if (!keys.HasVersion(reader.GetInt32(0)))
+                throw new InvalidOperationException("A persisted vault key version is unavailable.");
+    }
+
     // A successful claim is committed BEFORE request dispatch. An identical
     // signed request can never claim the same nonce on another instance or after
     // restart during the acceptance window. DB time independently enforces freshness.

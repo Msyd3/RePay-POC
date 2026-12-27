@@ -6,6 +6,7 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../Core/RePay.Vault.Core.csproj" />
+    <PackageReference Include="Google.Cloud.Kms.V1" Version="3.28.0" />
     <Compile Include="../Bridge/VaultBridgeProtocol.cs" Link="VaultBridgeProtocol.cs" />
   </ItemGroup>
 </Project>

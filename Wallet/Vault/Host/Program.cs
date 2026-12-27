@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using Npgsql;
 using RePay.Vault;
 using RePay.Vault.Bridge;
+using RePay.Vault.Host;
 using Microsoft.AspNetCore.RateLimiting;
 
 if (Environment.GetEnvironmentVariable("REPAY_VAULT_MODE") != "synthetic-only")
@@ -40,13 +41,25 @@ if (schemaMode == "migrate-only")
 VaultKeyRing keys;
 try
 {
-    var key = Convert.FromBase64String(Environment.GetEnvironmentVariable("REPAY_VAULT_KEY_V1") ?? "");
-    try { keys = new VaultKeyRing(1, new Dictionary<int, byte[]> { [1] = key }); }
-    finally { CryptographicOperations.ZeroMemory(key); }
+    // Existing synthetic deployments retain their old default. Wrapped keys
+    // are opt-in and require the dedicated least-privilege runtime identity.
+    var keyMode = Environment.GetEnvironmentVariable("REPAY_VAULT_KEY_MODE") ?? "sandbox-env";
+    if (keyMode == "gcp-kms-wrapped" && schemaMode == "managed-runtime")
+    {
+        using var keyTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        keys = await WrappedKeyLoader.LoadFromEnvironmentAsync(new GoogleWrappedKeyProvider(), keyTimeout.Token);
+    }
+    else if (keyMode == "sandbox-env")
+    {
+        var key = Convert.FromBase64String(Environment.GetEnvironmentVariable("REPAY_VAULT_KEY_V1") ?? "");
+        try { keys = new VaultKeyRing(1, new Dictionary<int, byte[]> { [1] = key }); }
+        finally { CryptographicOperations.ZeroMemory(key); }
+    }
+    else throw new InvalidOperationException("Invalid vault key mode.");
 }
 catch
 {
-    Console.Error.WriteLine("Vault sandbox key configuration is missing or invalid.");
+    Console.Error.WriteLine("Vault key configuration is missing or invalid.");
     return 1;
 }
 
@@ -77,6 +90,8 @@ using (keys)
             {
                 startupPhase = "runtime privilege validation";
                 await startupStore.ValidateRuntimePrivilegesAsync(startupTimeout.Token);
+                startupPhase = "key version coverage";
+                await startupStore.ValidateKeyCoverageAsync(startupTimeout.Token);
             }
             else
             {

@@ -8,6 +8,7 @@
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
     <ProjectReference Include="../Core/RePay.Vault.Core.csproj" />
+    <Compile Include="../Host/WrappedKeyLoader.cs" Link="WrappedKeyLoader.cs" />
     <Compile Include="../Host/VaultBridgeEndpoints.cs" Link="VaultBridgeEndpoints.cs" />
     <Compile Include="../Bridge/VaultBridgeProtocol.cs" Link="VaultBridgeProtocol.cs" />
   </ItemGroup>
