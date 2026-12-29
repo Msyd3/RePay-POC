@@ -50,7 +50,11 @@ internal static class WalletCardVaultChecks
         builder.Services.AddSingleton<ICheckoutFiller, CompositeCheckoutFiller>();
         builder.Services.AddSingleton<WalletVaultPaymentService>();
         builder.Services.AddSingleton<WalletPasskeyService>();
-        builder.Services.AddCors(o => o.AddPolicy("wallet-summary", p => p.WithOrigins(options.WalletOrigins).WithMethods("GET", "POST", "PATCH", "DELETE").WithHeaders("Accept", "Authorization", "Content-Type", "X-CSRF-Token")));
+        builder.Services.AddCors(o =>
+        {
+            o.AddPolicy("wallet-summary", p => p.WithOrigins(options.WalletOrigins).WithMethods("GET", "POST", "PATCH", "DELETE").WithHeaders("Accept", "Authorization", "Content-Type", "X-CSRF-Token"));
+            o.AddPolicy("oauth-public", p => p.AllowAnyOrigin().WithMethods("GET", "POST", "OPTIONS").WithHeaders("Accept", "Authorization", "Content-Type", "MCP-Protocol-Version"));
+        });
         builder.Services.AddSingleton(new MetaWhatsAppClient(new HttpClient(new HttpClientHandler()), Options.Create(options)));
         builder.Services.AddSingleton(new BevatelOtpClient(new HttpClient(), Options.Create(options), NullLogger<BevatelOtpClient>.Instance));
         builder.Services.AddSingleton(new ResendOtpClient(new HttpClient(), Options.Create(options), NullLogger<ResendOtpClient>.Instance));
@@ -603,12 +607,14 @@ internal static class WalletCardVaultChecks
         disabledBuilder.WebHost.UseUrls("http://127.0.0.1:0");
         disabledBuilder.Services.AddSingleton(db);
         disabledBuilder.Services.AddSingleton<IOptions<RePayOptions>>(Options.Create(disabled));
+        disabledBuilder.Services.AddCors(o => o.AddPolicy("oauth-public", p => p.AllowAnyOrigin().WithMethods("GET", "POST", "OPTIONS").WithHeaders("Accept", "Authorization", "Content-Type")));
         disabledBuilder.Services.AddRateLimiter(o =>
         {
             o.RejectionStatusCode = 429;
             o.AddPolicy("wallet-auth", ctx => WalletSecurity.IpLimit(ctx, 120));
         });
         await using var disabledApp = disabledBuilder.Build();
+        disabledApp.UseCors();
         disabledApp.UseRateLimiter();
         disabledApp.MapWalletCardVaultApi();
         disabledApp.MapWalletMcp();

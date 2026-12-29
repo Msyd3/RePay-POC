@@ -27,6 +27,8 @@ public sealed class RePayOptions
     public string WalletCardVaultKey { get; init; } = "";
     public bool WalletMcpEnabled { get; init; }
     public string WalletMcpSandboxToken { get; init; } = "";
+    // Public OAuth issuer for consumer MCP clients. MCP resource is {issuer}/mcp.
+    public string WalletOAuthIssuer { get; init; } = "https://repay-whatsapp-gateway-xtnyng.tarout.app";
     // Test-only: allow HTTP loopback checkout URLs for the local filler.
     public bool WalletCheckoutAllowLoopback { get; init; }
     // WebAuthn relying party for wallet passkeys. Origins are comma-separated.
