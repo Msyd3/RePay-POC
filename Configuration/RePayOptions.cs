@@ -29,6 +29,11 @@ public sealed class RePayOptions
     public string WalletMcpSandboxToken { get; init; } = "";
     // Test-only: allow HTTP loopback checkout URLs for the local filler.
     public bool WalletCheckoutAllowLoopback { get; init; }
+    // WebAuthn relying party for wallet passkeys. Origins are comma-separated.
+    public string WalletWebAuthnRpId { get; init; } = "wallet.repay.sa";
+    public string WalletWebAuthnOrigins { get; init; } = "https://wallet.repay.sa";
+    // When true, vault approve requires a verified passkey assertion. Deny never does.
+    public bool WalletApprovalWebAuthnRequired { get; init; } = true;
     // Wallet verification is independent of the WhatsApp conversation transport.
     public string WalletOtpProvider { get; init; } = "disabled";
     public string WalletBevatelApiKey { get; init; } = "";

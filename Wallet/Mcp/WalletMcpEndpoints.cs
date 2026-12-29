@@ -22,8 +22,9 @@ public static class WalletMcpEndpoints
             return Results.NotFound();
         if (!AuthorizedAgent(ctx, cfg)) return Results.Unauthorized();
         var grant = ctx.Request.Headers["X-RePay-Agent-Grant"].ToString();
-        var ownerId = await db.ReadWalletAgentGrantAsync(grant, DateTimeOffset.UtcNow, ct);
-        if (ownerId is null) return Results.Unauthorized();
+        var grantInfo = await db.ReadWalletAgentGrantInfoAsync(grant, DateTimeOffset.UtcNow, ct);
+        if (grantInfo is null) return Results.Unauthorized();
+        var ownerId = grantInfo.Value.UserId;
 
         JsonDocument doc;
         try { doc = await JsonDocument.ParseAsync(ctx.Request.Body, cancellationToken: ct); }
@@ -34,7 +35,11 @@ public static class WalletMcpEndpoints
             var id = root.TryGetProperty("id", out var idEl) ? idEl.Clone() : (JsonElement?)null;
             var method = root.TryGetProperty("method", out var methodEl) ? methodEl.GetString() : null;
             if (method is "initialize")
+            {
+                var clientName = ReadClientName(root);
+                if (clientName is not null) await db.SetWalletAgentGrantClientAsync(grant, clientName, ct);
                 return RpcOk(id, new { protocolVersion = "2024-11-05", capabilities = new { tools = new { } }, serverInfo = new { name = "repay-wallet", version = "1.0.0" } });
+            }
             if (method is "notifications/initialized" or "initialized")
                 return Results.NoContent();
             if (method is "tools/list")
@@ -50,7 +55,7 @@ public static class WalletMcpEndpoints
             return name switch
             {
                 "list_saved_cards" => await ListCards(id, db, ownerId, ct),
-                "repay_pay" => await Pay(id, db, cfg, ownerId, args, ct),
+                "repay_pay" => await Pay(id, db, cfg, ownerId, args, AgentName(grantInfo.Value.ClientName, grantInfo.Value.Label), ct),
                 "get_payment_status" => await Status(id, db, cfg, ownerId, args, ct),
                 _ => ToolError(id, "unknown_tool")
             };
@@ -60,7 +65,7 @@ public static class WalletMcpEndpoints
     private static object[] Tools() =>
     [
         new { name = "list_saved_cards", description = "List the customer's saved cards as brand and last4 only.", inputSchema = new { type = "object", properties = new { }, additionalProperties = false } },
-        new { name = "repay_pay", description = "Start a payment with a saved card. Returns approval URL and status. Never returns card data. Keep polling get_payment_status after approval, and if status becomes needs_customer_action send actionUrl to the customer in the chat so they can complete their bank's verification.", inputSchema = new { type = "object", required = new[] { "merchantHost", "checkoutUrl", "amountMinor", "currency" }, properties = new { merchantId = new { type = "string" }, merchantName = new { type = "string" }, merchantHost = new { type = "string" }, checkoutUrl = new { type = "string" }, amountMinor = new { type = "integer" }, currency = new { type = "string" }, cardId = new { type = "string" } }, additionalProperties = false } },
+        new { name = "repay_pay", description = "Start a payment with a saved card. Optional productName is shown on the approval page. Returns approval URL and status. Never returns card data. Keep polling get_payment_status after approval, and if status becomes needs_customer_action send actionUrl to the customer in the chat so they can complete their bank's verification.", inputSchema = new { type = "object", required = new[] { "merchantHost", "checkoutUrl", "amountMinor", "currency" }, properties = new { merchantId = new { type = "string" }, merchantName = new { type = "string" }, merchantHost = new { type = "string" }, checkoutUrl = new { type = "string" }, amountMinor = new { type = "integer" }, currency = new { type = "string" }, cardId = new { type = "string" }, productName = new { type = "string", maxLength = 200 } }, additionalProperties = false } },
         new { name = "get_payment_status", description = "Read payment status, masked card metadata, payment reference, actionUrl, and fallbackUrl. If status is needs_customer_action, send actionUrl to the customer in the chat so they can complete their bank's verification. Never returns card data or challenge codes.", inputSchema = new { type = "object", required = new[] { "requestId" }, properties = new { requestId = new { type = "string" } }, additionalProperties = false } }
     ];
 
@@ -73,7 +78,7 @@ public static class WalletMcpEndpoints
         });
     }
 
-    private static async Task<IResult> Pay(JsonElement? id, ConversationStore db, RePayOptions cfg, string ownerId, JsonElement args, CancellationToken ct)
+    private static async Task<IResult> Pay(JsonElement? id, ConversationStore db, RePayOptions cfg, string ownerId, JsonElement args, string? agentName, CancellationToken ct)
     {
         if (args.ValueKind != JsonValueKind.Object) return ToolError(id, "invalid_params");
         var merchantHost = args.TryGetProperty("merchantHost", out var hostEl) ? hostEl.GetString() : null;
@@ -82,6 +87,10 @@ public static class WalletMcpEndpoints
         var merchantName = args.TryGetProperty("merchantName", out var nameEl) ? nameEl.GetString() : null;
         var currency = args.TryGetProperty("currency", out var curEl) ? curEl.GetString() : null;
         var cardId = args.TryGetProperty("cardId", out var cardEl) ? cardEl.GetString() : null;
+        var productRaw = args.TryGetProperty("productName", out var productEl) && productEl.ValueKind == JsonValueKind.String ? productEl.GetString() : null;
+        if (args.TryGetProperty("productName", out productEl) && productEl.ValueKind is not (JsonValueKind.String or JsonValueKind.Null))
+            return ToolError(id, "invalid_product");
+        if (!TrySanitizeProduct(productRaw, out var productName)) return ToolError(id, "invalid_product");
         if (!args.TryGetProperty("amountMinor", out var amountEl) || !amountEl.TryGetInt64(out var amount))
             return ToolError(id, "invalid_amount");
         var host = WalletCardVaultRules.NormalizeHost(merchantHost);
@@ -90,7 +99,7 @@ public static class WalletMcpEndpoints
             return ToolError(id, "invalid_checkout");
         merchantId ??= host.Replace('.', '_');
         merchantName ??= host;
-        var payment = await db.CreateWalletVaultPaymentAsync(ownerId, cardId, merchantId, merchantName, host, checkout, amount, currency ?? "", DateTimeOffset.UtcNow, ct);
+        var payment = await db.CreateWalletVaultPaymentAsync(ownerId, cardId, merchantId, merchantName, host, checkout, amount, currency ?? "", DateTimeOffset.UtcNow, ct, agentName, productName);
         return payment is null ? ToolError(id, "payment_not_created") : ToolOk(id, View(cfg, payment));
     }
 
@@ -108,6 +117,34 @@ public static class WalletMcpEndpoints
         payment.Status == "needs_customer_action" ? payment.ActionUrl : null,
         payment.Status == "needs_customer_action" ? payment.FallbackUrl : null,
         payment.Status == "needs_customer_action" ? "send actionUrl to the customer in the chat so they can complete their bank's verification" : null);
+
+    private static string? ReadClientName(JsonElement root)
+    {
+        if (!root.TryGetProperty("params", out var parms) || parms.ValueKind != JsonValueKind.Object) return null;
+        if (!parms.TryGetProperty("clientInfo", out var info) || info.ValueKind != JsonValueKind.Object) return null;
+        return info.TryGetProperty("name", out var name) && name.ValueKind == JsonValueKind.String ? SanitizeLabel(name.GetString(), 80) : null;
+    }
+
+    private static string? AgentName(string? clientName, string? label) =>
+        SanitizeLabel(clientName, 80) ?? SanitizeLabel(label, 80);
+
+    private static bool TrySanitizeProduct(string? raw, out string? product)
+    {
+        product = null;
+        if (raw is null) return true;
+        var cleaned = SanitizeLabel(raw, 200);
+        if (raw.Trim().Length > 200) return false;
+        product = cleaned;
+        return cleaned is not null || string.IsNullOrWhiteSpace(raw);
+    }
+
+    private static string? SanitizeLabel(string? raw, int max)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        var cleaned = new string(raw.Where(c => !char.IsControl(c)).ToArray()).Trim();
+        if (cleaned.Length == 0 || cleaned.Length > max) return null;
+        return cleaned;
+    }
 
     private static bool ContainsCardArgument(JsonElement args)
     {
