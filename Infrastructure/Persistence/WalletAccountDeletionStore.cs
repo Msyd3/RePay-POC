@@ -241,6 +241,8 @@ public sealed partial class ConversationStore
             "repay_wallet_vault_cards WHERE user_id=@user",
             "repay_wallet_vault_payments WHERE owner_id=@user",
             "repay_wallet_agent_grants WHERE user_id=@user",
+            "repay_wallet_passkeys WHERE user_id=@user",
+            "repay_wallet_webauthn_challenges WHERE user_id=@user",
             "repay_wallet_payment_approvals WHERE owner_id=@user",
             "repay_wallet_audit_events WHERE user_id=@user",
             "repay_wallet_preferences WHERE user_id=@user",

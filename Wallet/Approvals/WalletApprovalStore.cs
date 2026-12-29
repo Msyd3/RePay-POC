@@ -6,7 +6,7 @@ namespace RePay.WhatsAppPoc.Services;
 // create one; no public create/execute payment endpoint is mapped.
 public sealed record WalletApproval(string Id, string OwnerId, string MerchantId, string MerchantName,
     long AmountMinor, string Currency, string QuoteVersion, string Status, DateTimeOffset ExpiresAt);
-public sealed record WalletApprovalDecision(string? MerchantId, long AmountMinor, string? Currency, string? QuoteVersion, string? Decision, string? Cvv = null);
+public sealed record WalletApprovalDecision(string? MerchantId, long AmountMinor, string? Currency, string? QuoteVersion, string? Decision, string? Cvv = null, System.Text.Json.JsonElement? Webauthn = null, string? CardId = null);
 
 public sealed partial class ConversationStore
 {

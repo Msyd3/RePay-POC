@@ -9,6 +9,9 @@ Keep these off in production until review:
 - `RePay__WalletCardVaultEnabled=false`
 - `RePay__WalletMcpEnabled=false`
 - `RePay__WalletCardVaultKey` = base64 of 32 random bytes, secret only
+- `RePay__WalletWebAuthnRpId` default `wallet.repay.sa`
+- `RePay__WalletWebAuthnOrigins` default `https://wallet.repay.sa`
+- `RePay__WalletApprovalWebAuthnRequired` default `true`
 - `RePay__WalletMcpSandboxToken` = agent bearer token, secret only
 
 Wallet auth and a durable database are required.
@@ -58,7 +61,7 @@ Headers:
 Tools:
 
 1. `list_saved_cards` → `{ cards: [{ id, brand, last4, expiry }] }`
-2. `repay_pay` `{ merchantHost, checkoutUrl, amountMinor, currency, cardId?, merchantId?, merchantName? }` → `{ requestId, status: "pending", approvalUrl, approvalId, brand, last4, amountMinor, currency, merchantName }`
+2. `repay_pay` `{ merchantHost, checkoutUrl, amountMinor, currency, cardId?, merchantId?, merchantName?, productName? }` → `{ requestId, status: "pending", approvalUrl, approvalId, brand, last4, amountMinor, currency, merchantName }`. `productName` is optional, at most 200 characters, and shown on the approval page. `agentName` comes from MCP `initialize` `clientInfo.name`, or from the agent grant `label` if the client name is absent.
 3. `get_payment_status` `{ requestId }` → same shape plus `paymentReference` after fill. If the bank asks for a challenge, `status` is `needs_customer_action`, `actionUrl` is the one-time bank launcher, `fallbackUrl` is `https://wallet.repay.sa/approval/{id}/verify/`, and `customerInstruction` says: send actionUrl to the customer in the chat so they can complete their bank's verification. After `repay_pay`, keep polling this status.
 
 The agent never receives PAN, CVV, or challenge codes. Card data in tool arguments is rejected.
@@ -67,8 +70,12 @@ The agent never receives PAN, CVV, or challenge codes. Card data in tool argumen
 
 Existing page: `/approval/{id}` (`/summary?id=` redirects there).
 
-- `GET /api/wallet/approvals/{id}` returns merchant, amount, currency, quoteVersion, status, brand, last4, optional `requiresCvv`, and when a challenge is waiting `actionUrl` plus `fallbackUrl`.
-- `POST /api/wallet/approvals/{id}/decision` with `{ merchantId, amountMinor, currency, quoteVersion, decision: "approve"|"deny", cvv? }`. `cvv` is optional, 3 or 4 digits, used only for that fill, and never returned.
+- `GET /api/wallet/approvals/{id}` returns merchant, amount, currency, quoteVersion, status, `cardId`, brand, last4, optional `requiresCvv`, `agentName` (string|null), `productName` (string|null), `passkeyRegistered` (bool), and when a challenge is waiting `actionUrl` plus `fallbackUrl`.
+- `POST /api/wallet/passkeys/register/options` returns PublicKeyCredentialCreationOptions. `authenticatorSelection.residentKey` is `preferred` and `userVerification` is `required`. Existing credentials are excluded. The challenge is single-use and expires in 5 minutes.
+- `POST /api/wallet/passkeys/register/verify` with `{ credential }` returns `{ ok: true }`.
+- `POST /api/wallet/approvals/{id}/assertion-options` with optional `{ "cardId": "…" }` returns PublicKeyCredentialRequestOptions. `allowCredentials` is the user's credentials and `userVerification` is `required`. The challenge is bound to the approval id, quoteVersion, and card id, single-use, and expires in 5 minutes. If `cardId` is omitted, the challenge is bound to the payment's current card. A card that is not the signed-in user's saved vault card returns `400 {"error":"card_not_allowed"}`.
+- `POST /api/wallet/approvals/{id}/decision` with `{ merchantId, amountMinor, currency, quoteVersion, decision: "approve"|"deny", cvv?, webauthn?, cardId? }`. `cvv` is optional, 3 or 4 digits, used only for that fill, and never returned. When `decision` is `approve` and `RePay__WalletApprovalWebAuthnRequired` is true (the default), `webauthn` must be the assertion response. Missing assertion returns `400 {"error":"webauthn_required"}`. A bad, expired, or reused assertion, or a `cardId` that does not match the bound assertion, returns `400 {"error":"webauthn_invalid"}`. Optional `cardId` must be the same card bound by assertion-options and must belong to the same wallet user; otherwise `400 {"error":"card_not_allowed"}`. If `cardId` is omitted, the payment keeps its current card. If it is present and valid, autofill uses that card and the stored payment brand and last4 update. Deny does not require `webauthn`.
+- WebAuthn RP ID defaults to `wallet.repay.sa` (`RePay__WalletWebAuthnRpId`). RP name is `RePay`. Allowed origins default to `https://wallet.repay.sa` (`RePay__WalletWebAuthnOrigins`, comma-separated).
 
 On approve the vault decrypts the card, fills the merchant checkout URL, submits, and returns only status and a payment reference. If the merchant page has a required CVV field and none was supplied, status becomes `needs_cvv` and the form is not submitted. The customer can approve again with `cvv`. The approval is bound to merchant + amount and expires in 5 minutes.
 
@@ -100,6 +107,6 @@ The separate frontend is not edited here. Its existing screens need:
 
 1. Add card: when vault status `enabled` is true, collect name, number, expiry on the existing add-card screen and `POST /api/wallet/vault/cards`. Do not send CVV. Show returned `brand`/`last4`.
 2. Cards list: `GET /api/wallet/vault/cards`. Delete control: `DELETE /api/wallet/vault/cards/{id}` with the same session, Origin, and CSRF as add-card. Success is `204`.
-3. Approval page `/approval/{id}`: `GET /api/wallet/approvals/{id}`, then Approve/Deny `POST /api/wallet/approvals/{id}/decision` with the quote fields above. Send optional `cvv` only on approve. If status is `needs_cvv`, ask for CVV and approve again. If status is `needs_customer_action`, the agent sends `actionUrl` to the customer in chat. The customer opens that link and finishes on the bank page. Use `fallbackUrl` only if the bank launcher cannot be used.
+3. Approval page `/approval/{id}`: `GET /api/wallet/approvals/{id}`, then Approve/Deny `POST /api/wallet/approvals/{id}/decision` with the quote fields above. Show `agentName`, `merchantName`, and `productName`. If `passkeyRegistered` is false, register a passkey first. Before Approve, call assertion-options and send the assertion as `webauthn`. Send optional `cvv` only on approve. If status is `needs_cvv`, ask for CVV and approve again with a fresh assertion. If status is `needs_customer_action`, the agent sends `actionUrl` to the customer in chat. The customer opens that link and finishes on the bank page. Use `fallbackUrl` only if the bank launcher cannot be used.
 4. Allow those routes in the frontend API client. Split frontend must send Bearer session, Origin, and CSRF.
 5. Agent grant, if the wallet UI starts an agent session: `POST /api/wallet/vault/agent-grant`.

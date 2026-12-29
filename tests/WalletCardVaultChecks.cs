@@ -49,6 +49,8 @@ internal static class WalletCardVaultChecks
         builder.Services.AddSingleton<IOptions<RePayOptions>>(Options.Create(options));
         builder.Services.AddSingleton<ICheckoutFiller, CompositeCheckoutFiller>();
         builder.Services.AddSingleton<WalletVaultPaymentService>();
+        builder.Services.AddSingleton<WalletPasskeyService>();
+        builder.Services.AddCors(o => o.AddPolicy("wallet-summary", p => p.WithOrigins(options.WalletOrigins).WithMethods("GET", "POST", "PATCH", "DELETE").WithHeaders("Accept", "Authorization", "Content-Type", "X-CSRF-Token")));
         builder.Services.AddSingleton(new MetaWhatsAppClient(new HttpClient(new HttpClientHandler()), Options.Create(options)));
         builder.Services.AddSingleton(new BevatelOtpClient(new HttpClient(), Options.Create(options), NullLogger<BevatelOtpClient>.Instance));
         builder.Services.AddSingleton(new ResendOtpClient(new HttpClient(), Options.Create(options), NullLogger<ResendOtpClient>.Instance));
@@ -64,10 +66,13 @@ internal static class WalletCardVaultChecks
         });
         builder.Environment.ContentRootPath = Directory.GetCurrentDirectory();
         await using var app = builder.Build();
+        app.UseRouting();
+        app.UseCors("wallet-summary");
         app.UseRateLimiter();
         app.MapWalletPages(options);
         app.MapWalletApi();
         app.MapWalletCardVaultApi();
+        app.MapWalletPasskeyApi();
         app.MapWalletMcp();
         await app.StartAsync();
         var address = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single();
@@ -83,6 +88,8 @@ internal static class WalletCardVaultChecks
         check(await db.CreateWalletChallengeAsync(challenge, phone, browser, "123456", now, default), "Vault test creates a wallet challenge");
         check(await db.VerifyWalletChallengeAsync(challenge, browser, "123456", session, now, default), "Vault test mints a wallet session");
         var csrf = ConversationStore.WalletMac(session, "wallet-csrf");
+        var authenticator = new SoftWebAuthn();
+        const string webOrigin = "https://wallet.repay.sa";
 
         using (var status = WalletGet("/api/wallet/vault/status", session))
         using (var response = await client.SendAsync(status))
@@ -165,6 +172,16 @@ internal static class WalletCardVaultChecks
         }
 
         string grant;
+        using (var preflight = new HttpRequestMessage(HttpMethod.Options, "/api/wallet/passkeys/register/options"))
+        {
+            preflight.Headers.Host = "repay-whatsapp-gateway-xtnyng.tarout.app";
+            preflight.Headers.TryAddWithoutValidation("Origin", webOrigin);
+            preflight.Headers.TryAddWithoutValidation("Access-Control-Request-Method", "POST");
+            preflight.Headers.TryAddWithoutValidation("Access-Control-Request-Headers", "authorization,content-type,x-csrf-token");
+            using var response = await client.SendAsync(preflight);
+            check(response.Headers.TryGetValues("Access-Control-Allow-Origin", out var allowed) && allowed.Single() == webOrigin, "CORS allows passkey registration from the wallet origin");
+        }
+
         using (var grantReq = WalletPost("/api/wallet/vault/agent-grant", session, csrf, new { }))
         using (var response = await client.SendAsync(grantReq))
         {
@@ -172,6 +189,9 @@ internal static class WalletCardVaultChecks
             check(response.IsSuccessStatusCode, "Wallet can mint an MCP agent grant");
             grant = JsonDocument.Parse(body).RootElement.GetProperty("grant").GetString()!;
         }
+
+        using (var initialized = await Mcp(client, grant, "initialize", new { protocolVersion = "2024-11-05", capabilities = new { }, clientInfo = new { name = "Grok", version = "1" } }))
+            check(initialized.IsSuccessStatusCode, "MCP initialize records the client name");
 
         using (var listed = await Mcp(client, grant, "tools/list", new { }))
         {
@@ -192,7 +212,7 @@ internal static class WalletCardVaultChecks
         }
 
         string requestId, quoteVersion, merchantId;
-        using (var pay = await McpCall(client, grant, "repay_pay", new { merchantHost = "127.0.0.1", checkoutUrl = merchantAddress + "/pay", amountMinor = 24900, currency = "SAR", cardId, merchantName = "Test Shop" }))
+        using (var pay = await McpCall(client, grant, "repay_pay", new { merchantHost = "127.0.0.1", checkoutUrl = merchantAddress + "/pay", amountMinor = 24900, currency = "SAR", cardId, merchantName = "Test Shop", productName = "Blue mug" }))
         {
             var body = await pay.Content.ReadAsStringAsync();
             check(pay.IsSuccessStatusCode && body.Contains("pending") && body.Contains("/approval/") && !body.Contains(Pan), "MCP repay_pay returns pending approval without card data");
@@ -209,9 +229,66 @@ internal static class WalletCardVaultChecks
             var parsed = JsonDocument.Parse(body).RootElement;
             quoteVersion = parsed.GetProperty("quoteVersion").GetString()!;
             merchantId = parsed.GetProperty("merchantId").GetString()!;
+            check(parsed.GetProperty("agentName").GetString() == "Grok" && parsed.GetProperty("productName").GetString() == "Blue mug" && parsed.GetProperty("passkeyRegistered").GetBoolean() == false && parsed.GetProperty("cardId").GetString() == cardId && parsed.GetProperty("last4").GetString() == "0002", "Approval details include agent name, product name, current card, and passkey registration state");
         }
 
-        using (var approve = WalletPost("/api/wallet/approvals/" + requestId + "/decision", session, csrf, new { merchantId, amountMinor = 24900, currency = "SAR", quoteVersion, decision = "approve" }))
+        using (var missing = WalletPost("/api/wallet/approvals/" + requestId + "/decision", session, csrf, new { merchantId, amountMinor = 24900, currency = "SAR", quoteVersion, decision = "approve" }))
+        using (var response = await client.SendAsync(missing))
+        {
+            var body = await response.Content.ReadAsStringAsync();
+            check(response.StatusCode == HttpStatusCode.BadRequest && body.Contains("webauthn_required"), "Approve without a passkey assertion is rejected");
+        }
+
+        await RegisterPasskey(client, session, csrf, authenticator, webOrigin, check);
+
+        using (var registered = WalletGet("/api/wallet/approvals/" + requestId, session))
+        using (var response = await client.SendAsync(registered))
+        {
+            var parsed = JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement;
+            check(parsed.GetProperty("passkeyRegistered").GetBoolean(), "Approval details report a registered passkey");
+        }
+
+        var wrong = await AssertionFor(client, session, csrf, requestId, authenticator, webOrigin, challengeOverride: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+        using (var badChallenge = WalletPost("/api/wallet/approvals/" + requestId + "/decision", session, csrf, new { merchantId, amountMinor = 24900, currency = "SAR", quoteVersion, decision = "approve", webauthn = wrong }))
+        using (var response = await client.SendAsync(badChallenge))
+        {
+            var body = await response.Content.ReadAsStringAsync();
+            check(response.StatusCode == HttpStatusCode.BadRequest && body.Contains("webauthn_invalid"), "Approve rejects an assertion for the wrong challenge");
+        }
+
+        using (var optionsReq = WalletPost("/api/wallet/approvals/" + requestId + "/assertion-options", session, csrf, new { }))
+        using (var response = await client.SendAsync(optionsReq))
+            check(response.IsSuccessStatusCode, "A fresh assertion challenge can be issued after a failed attempt");
+        await using (var expire = new Npgsql.NpgsqlConnection(pg))
+        {
+            await expire.OpenAsync();
+            await using var cmd = expire.CreateCommand();
+            cmd.CommandText = "UPDATE repay_wallet_webauthn_challenges SET expires_at=@past WHERE approval_id=@id AND consumed=0";
+            cmd.Parameters.AddWithValue("past", DateTimeOffset.UtcNow.AddMinutes(-1).ToString("O"));
+            cmd.Parameters.AddWithValue("id", requestId);
+            await cmd.ExecuteNonQueryAsync();
+        }
+        var expiredAssertion = authenticator.CreateAssertion("""{"challenge":"unused","rpId":"wallet.repay.sa"}""", webOrigin);
+        using (var expired = WalletPost("/api/wallet/approvals/" + requestId + "/decision", session, csrf, new { merchantId, amountMinor = 24900, currency = "SAR", quoteVersion, decision = "approve", webauthn = expiredAssertion }))
+        using (var response = await client.SendAsync(expired))
+        {
+            var body = await response.Content.ReadAsStringAsync();
+            check(response.StatusCode == HttpStatusCode.BadRequest && body.Contains("webauthn_invalid"), "Approve rejects an expired passkey challenge");
+        }
+
+        var reusable = await AssertionFor(client, session, csrf, requestId, authenticator, webOrigin);
+        using (var firstUse = WalletPost("/api/wallet/approvals/" + requestId + "/decision", session, csrf, new { merchantId, amountMinor = 1, currency = "SAR", quoteVersion, decision = "approve", webauthn = reusable }))
+        using (var response = await client.SendAsync(firstUse))
+            check(response.StatusCode == HttpStatusCode.Conflict, "A verified assertion still cannot approve a mismatched quote");
+        using (var reused = WalletPost("/api/wallet/approvals/" + requestId + "/decision", session, csrf, new { merchantId, amountMinor = 24900, currency = "SAR", quoteVersion, decision = "approve", webauthn = reusable }))
+        using (var response = await client.SendAsync(reused))
+        {
+            var body = await response.Content.ReadAsStringAsync();
+            check(response.StatusCode == HttpStatusCode.BadRequest && body.Contains("webauthn_invalid"), "Approve rejects a reused passkey assertion");
+        }
+
+        var assertion = await AssertionFor(client, session, csrf, requestId, authenticator, webOrigin);
+        using (var approve = WalletPost("/api/wallet/approvals/" + requestId + "/decision", session, csrf, new { merchantId, amountMinor = 24900, currency = "SAR", quoteVersion, decision = "approve", webauthn = assertion }))
         using (var response = await client.SendAsync(approve))
         {
             var body = await response.Content.ReadAsStringAsync();
@@ -230,6 +307,23 @@ internal static class WalletCardVaultChecks
             check(body.Contains("filled") && body.Contains("pay_") && !body.Contains(Pan), "MCP payment status returns reference without PAN");
         }
 
+        string denyPayId, denyVersion, denyMerchant;
+        using (var pay = await McpCall(client, grant, "repay_pay", new { merchantHost = "127.0.0.1", checkoutUrl = merchantAddress + "/pay", amountMinor = 1200, currency = "SAR", cardId, merchantName = "Deny Shop" }))
+            denyPayId = JsonDocument.Parse(await pay.Content.ReadAsStringAsync()).RootElement.GetProperty("result").GetProperty("structuredContent").GetProperty("requestId").GetString()!;
+        using (var quote = WalletGet("/api/wallet/approvals/" + denyPayId, session))
+        using (var response = await client.SendAsync(quote))
+        {
+            var parsed = JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement;
+            denyVersion = parsed.GetProperty("quoteVersion").GetString()!;
+            denyMerchant = parsed.GetProperty("merchantId").GetString()!;
+        }
+        using (var deny = WalletPost("/api/wallet/approvals/" + denyPayId + "/decision", session, csrf, new { merchantId = denyMerchant, amountMinor = 1200, currency = "SAR", quoteVersion = denyVersion, decision = "deny" }))
+        using (var response = await client.SendAsync(deny))
+        {
+            var body = await response.Content.ReadAsStringAsync();
+            check(response.IsSuccessStatusCode && body.Contains("denied"), "Deny does not require a passkey assertion");
+        }
+
         string deleteCardId;
         using (var save = WalletPost("/api/wallet/vault/cards", session, csrf, new { cardholderName = "Test User", number = PanDelete, expiry = "12/30" }))
         using (var response = await client.SendAsync(save))
@@ -237,6 +331,52 @@ internal static class WalletCardVaultChecks
             var body = await response.Content.ReadAsStringAsync();
             check(response.IsSuccessStatusCode, "A second card can be saved for deletion checks");
             deleteCardId = JsonDocument.Parse(body).RootElement.GetProperty("id").GetString()!;
+        }
+
+        string switchPayId, switchVersion, switchMerchant;
+        using (var pay = await McpCall(client, grant, "repay_pay", new { merchantHost = "127.0.0.1", checkoutUrl = merchantAddress + "/pay", amountMinor = 1600, currency = "SAR", cardId, merchantName = "Switch Shop" }))
+            switchPayId = JsonDocument.Parse(await pay.Content.ReadAsStringAsync()).RootElement.GetProperty("result").GetProperty("structuredContent").GetProperty("requestId").GetString()!;
+        using (var quote = WalletGet("/api/wallet/approvals/" + switchPayId, session))
+        using (var response = await client.SendAsync(quote))
+        {
+            var parsed = JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement;
+            switchVersion = parsed.GetProperty("quoteVersion").GetString()!;
+            switchMerchant = parsed.GetProperty("merchantId").GetString()!;
+            check(parsed.GetProperty("cardId").GetString() == cardId, "Approval starts on the card chosen by the agent");
+        }
+        using (var foreign = WalletPost("/api/wallet/approvals/" + switchPayId + "/assertion-options", session, csrf, new { cardId = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }))
+        using (var response = await client.SendAsync(foreign))
+        {
+            var body = await response.Content.ReadAsStringAsync();
+            check(response.StatusCode == HttpStatusCode.BadRequest && body.Contains("card_not_allowed"), "Assertion options reject a card that is not the customer's");
+        }
+        using (var foreignDecision = WalletPost("/api/wallet/approvals/" + switchPayId + "/decision", session, csrf, new { merchantId = switchMerchant, amountMinor = 1600, currency = "SAR", quoteVersion = switchVersion, decision = "approve", cardId = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }))
+        using (var response = await client.SendAsync(foreignDecision))
+        {
+            var body = await response.Content.ReadAsStringAsync();
+            check(response.StatusCode == HttpStatusCode.BadRequest && body.Contains("card_not_allowed"), "Approve rejects a card that does not belong to the wallet user");
+        }
+        var boundOptions = await LastAssertionOptions(client, session, csrf, switchPayId, deleteCardId);
+        var mismatched = authenticator.CreateAssertion(boundOptions, webOrigin);
+        using (var mismatch = WalletPost("/api/wallet/approvals/" + switchPayId + "/decision", session, csrf, new { merchantId = switchMerchant, amountMinor = 1600, currency = "SAR", quoteVersion = switchVersion, decision = "approve", cardId, webauthn = mismatched }))
+        using (var response = await client.SendAsync(mismatch))
+        {
+            var body = await response.Content.ReadAsStringAsync();
+            check(response.StatusCode == HttpStatusCode.BadRequest && body.Contains("webauthn_invalid"), "Approve rejects a card that does not match the bound assertion");
+        }
+        merchant.Completed = false;
+        var switched = await AssertionFor(client, session, csrf, switchPayId, authenticator, webOrigin, cardId: deleteCardId);
+        using (var approveSwitch = WalletPost("/api/wallet/approvals/" + switchPayId + "/decision", session, csrf, new { merchantId = switchMerchant, amountMinor = 1600, currency = "SAR", quoteVersion = switchVersion, decision = "approve", cardId = deleteCardId, webauthn = switched }))
+        using (var response = await client.SendAsync(approveSwitch))
+        {
+            var body = await response.Content.ReadAsStringAsync();
+            check(response.IsSuccessStatusCode && body.Contains("filled") && body.Contains(deleteCardId) && body.Contains("4242") && merchant.ReceivedPan == PanDelete, "Approve uses the card chosen on the approval page");
+        }
+        using (var switchedQuote = WalletGet("/api/wallet/approvals/" + switchPayId, session))
+        using (var response = await client.SendAsync(switchedQuote))
+        {
+            var parsed = JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement;
+            check(parsed.GetProperty("cardId").GetString() == deleteCardId && parsed.GetProperty("last4").GetString() == "4242", "Approval status reflects the card chosen at approval");
         }
 
         string pendingId, pendingVersion, pendingMerchant;
@@ -332,13 +472,13 @@ internal static class WalletCardVaultChecks
             cvvMerchant = parsed.GetProperty("merchantId").GetString()!;
         }
         merchant.Completed = false; merchant.ReceivedCvv = "";
-        using (var approve = WalletPost("/api/wallet/approvals/" + cvvPayId + "/decision", session, csrf, new { merchantId = cvvMerchant, amountMinor = 1800, currency = "SAR", quoteVersion = cvvVersion, decision = "approve" }))
+        using (var approve = WalletPost("/api/wallet/approvals/" + cvvPayId + "/decision", session, csrf, new { merchantId = cvvMerchant, amountMinor = 1800, currency = "SAR", quoteVersion = cvvVersion, decision = "approve", webauthn = await AssertionFor(client, session, csrf, cvvPayId, authenticator, webOrigin) }))
         using (var response = await client.SendAsync(approve))
         {
             var body = await response.Content.ReadAsStringAsync();
             check(response.IsSuccessStatusCode && body.Contains("needs_cvv") && !body.Contains("739") && !merchant.Completed, "Approve without CVV stops before submit when the merchant requires CVV");
         }
-        using (var approve = WalletPost("/api/wallet/approvals/" + cvvPayId + "/decision", session, csrf, new { merchantId = cvvMerchant, amountMinor = 1800, currency = "SAR", quoteVersion = cvvVersion, decision = "approve", cvv = "739" }))
+        using (var approve = WalletPost("/api/wallet/approvals/" + cvvPayId + "/decision", session, csrf, new { merchantId = cvvMerchant, amountMinor = 1800, currency = "SAR", quoteVersion = cvvVersion, decision = "approve", cvv = "739", webauthn = await AssertionFor(client, session, csrf, cvvPayId, authenticator, webOrigin) }))
         using (var response = await client.SendAsync(approve))
         {
             var body = await response.Content.ReadAsStringAsync();
@@ -359,7 +499,7 @@ internal static class WalletCardVaultChecks
             otpVersion = parsed.GetProperty("quoteVersion").GetString()!;
             otpMerchant = parsed.GetProperty("merchantId").GetString()!;
         }
-        using (var approve = WalletPost("/api/wallet/approvals/" + otpPayId + "/decision", session, csrf, new { merchantId = otpMerchant, amountMinor = 1900, currency = "SAR", quoteVersion = otpVersion, decision = "approve" }))
+        using (var approve = WalletPost("/api/wallet/approvals/" + otpPayId + "/decision", session, csrf, new { merchantId = otpMerchant, amountMinor = 1900, currency = "SAR", quoteVersion = otpVersion, decision = "approve", webauthn = await AssertionFor(client, session, csrf, otpPayId, authenticator, webOrigin) }))
         using (var response = await client.SendAsync(approve))
         {
             var body = await response.Content.ReadAsStringAsync();
@@ -424,7 +564,7 @@ internal static class WalletCardVaultChecks
             threeVersion = parsed.GetProperty("quoteVersion").GetString()!;
             threeMerchant = parsed.GetProperty("merchantId").GetString()!;
         }
-        using (var approve = WalletPost("/api/wallet/approvals/" + threePayId + "/decision", session, csrf, new { merchantId = threeMerchant, amountMinor = 2100, currency = "SAR", quoteVersion = threeVersion, decision = "approve" }))
+        using (var approve = WalletPost("/api/wallet/approvals/" + threePayId + "/decision", session, csrf, new { merchantId = threeMerchant, amountMinor = 2100, currency = "SAR", quoteVersion = threeVersion, decision = "approve", webauthn = await AssertionFor(client, session, csrf, threePayId, authenticator, webOrigin) }))
         using (var response = await client.SendAsync(approve))
         {
             var body = await response.Content.ReadAsStringAsync();
@@ -518,6 +658,40 @@ internal static class WalletCardVaultChecks
         return request;
     }
 
+    private static async Task RegisterPasskey(HttpClient client, string session, string csrf, SoftWebAuthn authenticator, string origin, Action<bool, string> check)
+    {
+        string optionsJson;
+        using (var optionsReq = WalletPost("/api/wallet/passkeys/register/options", session, csrf, new { }))
+        using (var response = await client.SendAsync(optionsReq))
+        {
+            optionsJson = await response.Content.ReadAsStringAsync();
+            check(response.IsSuccessStatusCode && optionsJson.Contains("challenge") && optionsJson.Contains("wallet.repay.sa"), "Passkey registration options are returned");
+        }
+        using (var verify = WalletPost("/api/wallet/passkeys/register/verify", session, csrf, new { credential = authenticator.CreateCredential(optionsJson, origin) }))
+        using (var response = await client.SendAsync(verify))
+        {
+            var body = await response.Content.ReadAsStringAsync();
+            check(response.IsSuccessStatusCode && body.Contains("\"ok\":true"), "Passkey registration verifies and stores the credential");
+        }
+    }
+
+    private static async Task<object> AssertionFor(HttpClient client, string session, string csrf, string approvalId, SoftWebAuthn authenticator, string origin, string? challengeOverride = null, string? cardId = null)
+    {
+        var optionsJson = await LastAssertionOptions(client, session, csrf, approvalId, cardId);
+        return authenticator.CreateAssertion(optionsJson, origin, challengeOverride);
+    }
+
+    private static async Task<string> LastAssertionOptions(HttpClient client, string session, string csrf, string approvalId, string? cardId = null)
+    {
+        using var optionsReq = cardId is null
+            ? WalletPost("/api/wallet/approvals/" + approvalId + "/assertion-options", session, csrf, new { })
+            : WalletPost("/api/wallet/approvals/" + approvalId + "/assertion-options", session, csrf, new { cardId });
+        using var response = await client.SendAsync(optionsReq);
+        var optionsJson = await response.Content.ReadAsStringAsync();
+        if (!response.IsSuccessStatusCode) throw new Exception("assertion options failed: " + optionsJson);
+        return optionsJson;
+    }
+
     private static HttpRequestMessage WalletPost(string path, string session, string csrf, object data)
     {
         var request = new HttpRequestMessage(HttpMethod.Post, path);
@@ -562,7 +736,7 @@ internal static class WalletCardVaultChecks
             var form = await ctx.Request.ReadFormAsync();
             merchant.ReceivedPan = form["cardnumber"].ToString();
             merchant.ReceivedCvv = form["cvv"].ToString();
-            merchant.Completed = merchant.ReceivedPan == Pan;
+            merchant.Completed = merchant.ReceivedPan == Pan || merchant.ReceivedPan == PanDelete;
             return Results.Content(merchant.Completed ? "paid" : "declined", "text/plain");
         });
         merchant.App.MapGet("/pay-cvv", () => Results.Content("""

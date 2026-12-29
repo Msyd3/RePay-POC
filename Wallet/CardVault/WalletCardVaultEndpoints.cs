@@ -72,7 +72,23 @@ public static class WalletCardVaultEndpoints
             var owner = await OwnerAsync(ctx, options.Value, db, ct, csrf: true);
             if (owner.Result is not null) return owner.Result;
             if (!options.Value.WalletMcpEnabled) return Results.NotFound();
-            var grant = await db.CreateWalletAgentGrantAsync(owner.UserId!, DateTimeOffset.UtcNow, ct);
+            string? label = null;
+            if (ctx.Request.ContentLength is > 0)
+            {
+                try
+                {
+                    var body = await ctx.Request.ReadFromJsonAsync<JsonElement>(ct);
+                    if (body.ValueKind == JsonValueKind.Object && body.TryGetProperty("label", out var labelEl) && labelEl.ValueKind == JsonValueKind.String)
+                        label = labelEl.GetString();
+                }
+                catch (JsonException) { return Results.BadRequest(new { status = "invalid_grant" }); }
+            }
+            if (label is not null)
+            {
+                label = new string(label.Where(c => !char.IsControl(c)).ToArray()).Trim();
+                if (label.Length is 0 or > 80) return Results.BadRequest(new { status = "invalid_grant" });
+            }
+            var grant = await db.CreateWalletAgentGrantAsync(owner.UserId!, DateTimeOffset.UtcNow, ct, label);
             return Results.Ok(new { grant, expiresInSeconds = (int)WalletCardVaultRules.AgentGrantLifetime.TotalSeconds });
         }).RequireRateLimiting("wallet-auth");
     }
