@@ -24,6 +24,12 @@ public sealed class WalletVaultPaymentService(ConversationStore db, ICheckoutFil
         return await FillAsync(ownerId, payment, cvv, ct);
     }
 
+    public async Task<BankChallengeLaunch?> TakeBankLaunchAsync(string id, string? token, CancellationToken ct)
+    {
+        if (!WalletSecurity.IsOpaqueReviewId(id) || !filler.LaunchTokenMatches(id, token)) return null;
+        return await filler.TakeBankLaunchAsync(id);
+    }
+
     public async Task<CheckoutChallengeView?> ReadChallengeAsync(string ownerId, string id, CancellationToken ct)
     {
         var payment = await ExpireIfNeeded(ownerId, id, ct);
@@ -76,8 +82,10 @@ public sealed class WalletVaultPaymentService(ConversationStore db, ICheckoutFil
         }
         else if (fill.Status == "needs_customer_action")
         {
-            var action = options.Value.WalletBaseUrl.TrimEnd('/') + "/approval/" + id + "/verify/";
+            var api = options.Value.WalletSplitFrontendEnabled ? options.Value.WalletSplitApiBaseUrl : options.Value.WalletBaseUrl;
+            var action = api.TrimEnd('/') + "/api/wallet/approvals/" + id + "/bank-challenge?token=" + Uri.EscapeDataString(fill.LaunchToken ?? "");
             await db.MarkWalletVaultPaymentAsync(ownerId, id, "needs_customer_action", null, now, ct, action, challengeExpiresAt: now + WalletCardVaultRules.ChallengeLifetime);
+            _ = WatchChallengeAsync(ownerId, id);
         }
         else
         {
@@ -86,6 +94,41 @@ public sealed class WalletVaultPaymentService(ConversationStore db, ICheckoutFil
             await filler.CloseChallengeAsync(id);
         }
         return await db.ReadWalletVaultPaymentAsync(ownerId, id, DateTimeOffset.UtcNow, ct);
+    }
+
+    private async Task WatchChallengeAsync(string ownerId, string id)
+    {
+        try
+        {
+            while (true)
+            {
+                await Task.Delay(1000);
+                var payment = await db.ReadWalletVaultPaymentAsync(ownerId, id, DateTimeOffset.UtcNow, default);
+                if (payment is null || payment.Status != "needs_customer_action") return;
+                try
+                {
+                    var polled = await filler.PollChallengeAsync(id, default);
+                    if (polled is null)
+                    {
+                        await db.MarkWalletVaultPaymentAsync(ownerId, id, "failed", null, DateTimeOffset.UtcNow, default);
+                        return;
+                    }
+                    if (polled.Status is "filled" or "failed" || polled.Completed)
+                    {
+                        await ApplyFillAsync(ownerId, id, polled.Completed ? polled with { Status = "filled" } : polled, default);
+                        return;
+                    }
+                }
+                catch
+                {
+                    // Keep watching until the challenge expires or the merchant page settles.
+                }
+            }
+        }
+        catch
+        {
+            // The challenge session is closed by expiry or a later status read.
+        }
     }
 
     private async Task<WalletVaultPayment?> ExpireIfNeeded(string ownerId, string id, CancellationToken ct)

@@ -301,13 +301,27 @@ internal static class WalletCardVaultChecks
         using (var response = await client.SendAsync(approve))
         {
             var body = await response.Content.ReadAsStringAsync();
-            check(response.IsSuccessStatusCode && body.Contains("needs_customer_action") && body.Contains("/approval/" + otpPayId + "/verify/") && !body.Contains(Pan), "Bank challenge sets needs_customer_action and a wallet verify URL");
+            check(response.IsSuccessStatusCode && body.Contains("needs_customer_action") && body.Contains("/bank-challenge?token=") && body.Contains("/approval/" + otpPayId + "/verify/") && !body.Contains(Pan), "Bank challenge sets needs_customer_action, a tokenized launcher, and the wallet fallback URL");
         }
         using (var statusPay = await McpCall(client, grant, "get_payment_status", new { requestId = otpPayId }))
         {
             var body = await statusPay.Content.ReadAsStringAsync();
-            check(body.Contains("needs_customer_action") && body.Contains("/verify/") && !body.Contains(Pan) && !body.Contains("482913"), "MCP status returns needs_customer_action and actionUrl without card data or codes");
+            check(body.Contains("needs_customer_action") && body.Contains("send actionUrl to the customer in the chat so they can complete their bank's verification") && body.Contains("/verify/") && !body.Contains(Pan) && !body.Contains("482913"), "MCP status tells the agent to send actionUrl to the customer");
         }
+        string launcher;
+        using (var statusPay = await McpCall(client, grant, "get_payment_status", new { requestId = otpPayId }))
+            launcher = JsonDocument.Parse(await statusPay.Content.ReadAsStringAsync()).RootElement.GetProperty("result").GetProperty("structuredContent").GetProperty("actionUrl").GetString()!;
+        var launcherPath = new Uri(launcher).PathAndQuery;
+        using (var open = new HttpRequestMessage(HttpMethod.Get, launcherPath))
+        using (var response = await client.SendAsync(open))
+        {
+            var body = await response.Content.ReadAsStringAsync();
+            check(response.StatusCode is HttpStatusCode.OK or HttpStatusCode.Redirect && !body.Contains(Pan) && !body.Contains("739"), "Bank launcher opens from the chat link without a wallet cookie");
+        }
+        using (var replayLaunch = new HttpRequestMessage(HttpMethod.Get, launcherPath))
+        using (var response = await client.SendAsync(replayLaunch))
+            check(response.StatusCode == HttpStatusCode.Conflict, "Bank launcher link is single-use");
+
         using (var challengeRead = WalletGet("/api/wallet/approvals/" + otpPayId + "/challenge", session))
         using (var response = await client.SendAsync(challengeRead))
         {
@@ -332,6 +346,50 @@ internal static class WalletCardVaultChecks
         using (var replay = WalletPost("/api/wallet/approvals/" + otpPayId + "/challenge", session, csrf, new { code = "482913" }))
         using (var response = await client.SendAsync(replay))
             check(response.StatusCode == HttpStatusCode.Conflict, "Challenge submit is single-use");
+
+        merchant.Completed = false;
+        string threeCardId;
+        using (var save = WalletPost("/api/wallet/vault/cards", session, csrf, new { cardholderName = "Test User", number = Pan, expiry = "12/30" }))
+        using (var response = await client.SendAsync(save))
+            threeCardId = JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement.GetProperty("id").GetString()!;
+        string threePayId, threeVersion, threeMerchant;
+        using (var pay = await McpCall(client, grant, "repay_pay", new { merchantHost = "127.0.0.1", checkoutUrl = merchantAddress + "/pay-3ds", amountMinor = 2100, currency = "SAR", cardId = threeCardId, merchantName = "ACS Shop" }))
+            threePayId = JsonDocument.Parse(await pay.Content.ReadAsStringAsync()).RootElement.GetProperty("result").GetProperty("structuredContent").GetProperty("requestId").GetString()!;
+        using (var quote = WalletGet("/api/wallet/approvals/" + threePayId, session))
+        using (var response = await client.SendAsync(quote))
+        {
+            var parsed = JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement;
+            threeVersion = parsed.GetProperty("quoteVersion").GetString()!;
+            threeMerchant = parsed.GetProperty("merchantId").GetString()!;
+        }
+        using (var approve = WalletPost("/api/wallet/approvals/" + threePayId + "/decision", session, csrf, new { merchantId = threeMerchant, amountMinor = 2100, currency = "SAR", quoteVersion = threeVersion, decision = "approve" }))
+        using (var response = await client.SendAsync(approve))
+        {
+            var body = await response.Content.ReadAsStringAsync();
+            check(body.Contains("needs_customer_action") && body.Contains("bank-challenge?token="), "3DS challenge returns a shareable launcher URL");
+        }
+        string threeLaunch;
+        using (var statusPay = await McpCall(client, grant, "get_payment_status", new { requestId = threePayId }))
+            threeLaunch = JsonDocument.Parse(await statusPay.Content.ReadAsStringAsync()).RootElement.GetProperty("result").GetProperty("structuredContent").GetProperty("actionUrl").GetString()!;
+        using (var open = new HttpRequestMessage(HttpMethod.Get, new Uri(threeLaunch).PathAndQuery))
+        using (var response = await client.SendAsync(open))
+        {
+            var body = await response.Content.ReadAsStringAsync();
+            check(response.IsSuccessStatusCode && body.Contains("creq") && body.Contains("test-creq") && !body.Contains(Pan), "3DS launcher returns the ACS form without card data");
+        }
+        using (var acs = new HttpRequestMessage(HttpMethod.Post, merchantAddress + "/acs"))
+        using (var response = await client.SendAsync(acs))
+            check(response.IsSuccessStatusCode, "Test bank marks the challenge complete");
+        var filled = false;
+        var lastStatus = "";
+        for (var i = 0; i < 20 && !filled; i++)
+        {
+            await Task.Delay(500);
+            using var statusPay = await McpCall(client, grant, "get_payment_status", new { requestId = threePayId });
+            lastStatus = await statusPay.Content.ReadAsStringAsync();
+            filled = lastStatus.Contains("\"status\":\"filled\"");
+        }
+        check(filled, "Headless session detects bank challenge completion and marks the payment filled");
 
         var joined = string.Join('\n', logs.Lines);
         check(!joined.Contains(Pan) && !joined.Contains("739") && !joined.Contains("482913") && !joined.Contains("\"cvv\""), "Server logs never contain PAN, CVV, or challenge codes");
@@ -488,6 +546,29 @@ internal static class WalletCardVaultChecks
                 </body></html>
                 """, "text/html");
         });
+        merchant.App.MapGet("/pay-3ds", () => Results.Content("""
+            <html><body>
+            <form method="post" action="/pay-3ds">
+              <input name="cardholder" autocomplete="cc-name" />
+              <input name="cardnumber" autocomplete="cc-number" />
+              <input name="expiry" autocomplete="cc-exp" />
+              <button type="submit">Pay</button>
+            </form>
+            </body></html>
+            """, "text/html"));
+        merchant.App.MapPost("/pay-3ds", () => Results.Redirect("/pay-3ds/wait"));
+        merchant.App.MapGet("/pay-3ds/wait", () => merchant.Completed
+            ? Results.Content("paid", "text/plain")
+            : Results.Content("""
+            <html><body>
+            <form method="post" action="/acs">
+              <input type="hidden" name="creq" value="test-creq" />
+              <input type="hidden" name="threeDSSessionData" value="test-session" />
+            </form>
+            </body></html>
+            """, "text/html"));
+        merchant.App.MapGet("/pay-3ds/done", () => Results.Content(merchant.Completed ? "paid" : "pending", "text/plain"));
+        merchant.App.MapPost("/acs", () => { merchant.Completed = true; return Results.Content("challenge accepted", "text/plain"); });
         merchant.App.MapPost("/otp", async (HttpContext ctx) =>
         {
             var form = await ctx.Request.ReadFormAsync();

@@ -8,7 +8,7 @@ public sealed record WalletVaultPayment(
     string Id, string OwnerId, string CardId, string MerchantId, string MerchantName, string MerchantHost,
     string CheckoutUrl, long AmountMinor, string Currency, string QuoteVersion, string Status, DateTimeOffset ExpiresAt,
     string Brand, string Last4, string? PaymentReference, string? ActionUrl = null, bool? RequiresCvv = null,
-    DateTimeOffset? ChallengeExpiresAt = null);
+    DateTimeOffset? ChallengeExpiresAt = null, string? FallbackUrl = null);
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record WalletVaultCardInput(string? CardholderName, string? Number, int? ExpiryMonth, int? ExpiryYear, string? Expiry);
@@ -17,7 +17,7 @@ public sealed record AgentCardView(string Id, string Brand, string Last4, string
 
 public sealed record AgentPaymentView(
     string RequestId, string Status, string ApprovalUrl, string ApprovalId, string MerchantName,
-    long AmountMinor, string Currency, string? Brand, string? Last4, string? PaymentReference, string? ActionUrl);
+    long AmountMinor, string Currency, string? Brand, string? Last4, string? PaymentReference, string? ActionUrl, string? FallbackUrl, string? CustomerInstruction);
 
 public sealed record CheckoutFillRequest(string PaymentId, string CheckoutUrl, string MerchantHost, long AmountMinor, string Currency,
     string Pan, int ExpiryMonth, int ExpiryYear, string CardholderName, string? Cvv);
@@ -26,7 +26,9 @@ public sealed record CheckoutChallengeField(string Name, string Label, string Ty
 
 public sealed record CheckoutChallengeView(string Type, string Prompt, IReadOnlyList<CheckoutChallengeField> Fields, string? ScreenshotDataUrl);
 
-public sealed record CheckoutFillResult(bool Completed, string Status, CheckoutChallengeView? Challenge = null);
+public sealed record CheckoutFillResult(bool Completed, string Status, CheckoutChallengeView? Challenge = null, string? LaunchToken = null);
+
+public sealed record BankChallengeLaunch(string Method, string Url, IReadOnlyDictionary<string, string> Fields);
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record WalletChallengeInput(string? Code, Dictionary<string, string>? Fields);
@@ -37,6 +39,9 @@ public interface ICheckoutFiller
     Task<CheckoutChallengeView?> ReadChallengeAsync(string paymentId, CancellationToken ct);
     Task<CheckoutFillResult> ContinueChallengeAsync(string paymentId, string? code, IReadOnlyDictionary<string, string>? fields, CancellationToken ct);
     Task CloseChallengeAsync(string paymentId);
+    Task<BankChallengeLaunch?> TakeBankLaunchAsync(string paymentId);
+    Task<CheckoutFillResult?> PollChallengeAsync(string paymentId, CancellationToken ct);
+    bool LaunchTokenMatches(string paymentId, string? token);
 }
 
 public static class WalletCardVaultRules

@@ -55,7 +55,7 @@ Tools:
 
 1. `list_saved_cards` → `{ cards: [{ id, brand, last4, expiry }] }`
 2. `repay_pay` `{ merchantHost, checkoutUrl, amountMinor, currency, cardId?, merchantId?, merchantName? }` → `{ requestId, status: "pending", approvalUrl, approvalId, brand, last4, amountMinor, currency, merchantName }`
-3. `get_payment_status` `{ requestId }` → same shape plus `paymentReference` after fill. If the bank asks for a challenge, `status` is `needs_customer_action` and `actionUrl` is `https://wallet.repay.sa/approval/{id}/verify/`.
+3. `get_payment_status` `{ requestId }` → same shape plus `paymentReference` after fill. If the bank asks for a challenge, `status` is `needs_customer_action`, `actionUrl` is the one-time bank launcher, `fallbackUrl` is `https://wallet.repay.sa/approval/{id}/verify/`, and `customerInstruction` says: send actionUrl to the customer in the chat so they can complete their bank's verification. After `repay_pay`, keep polling this status.
 
 The agent never receives PAN, CVV, or challenge codes. Card data in tool arguments is rejected.
 
@@ -63,7 +63,7 @@ The agent never receives PAN, CVV, or challenge codes. Card data in tool argumen
 
 Existing page: `/approval/{id}` (`/summary?id=` redirects there).
 
-- `GET /api/wallet/approvals/{id}` returns merchant, amount, currency, quoteVersion, status, brand, last4, optional `requiresCvv`, and `actionUrl` when a challenge is waiting.
+- `GET /api/wallet/approvals/{id}` returns merchant, amount, currency, quoteVersion, status, brand, last4, optional `requiresCvv`, and when a challenge is waiting `actionUrl` plus `fallbackUrl`.
 - `POST /api/wallet/approvals/{id}/decision` with `{ merchantId, amountMinor, currency, quoteVersion, decision: "approve"|"deny", cvv? }`. `cvv` is optional, 3 or 4 digits, used only for that fill, and never returned.
 
 On approve the vault decrypts the card, fills the merchant checkout URL, submits, and returns only status and a payment reference. If the merchant page has a required CVV field and none was supplied, status becomes `needs_cvv` and the form is not submitted. The customer can approve again with `cvv`. The approval is bound to merchant + amount and expires in 5 minutes.
@@ -72,6 +72,9 @@ On approve the vault decrypts the card, fills the merchant checkout URL, submits
 
 If checkout submit lands on 3DS, ACS, OTP, or another verification step, the filler keeps that browser session for 5 minutes and sets status `needs_customer_action`.
 
+- `actionUrl` is `GET /api/wallet/approvals/{id}/bank-challenge?token=…`. The token is unguessable, single-use, bound to that approval, and expires in about 5 minutes. The customer can open it from chat without a wallet cookie. A GET challenge redirects to the bank. A POST challenge returns an auto-submitting form with the ACS fields. The launcher never includes PAN or CVV.
+- While waiting, RePay watches the headless session. If the merchant page moves past the challenge, or a success or failure appears, the payment becomes `filled` or `failed`.
+- `fallbackUrl` is `/approval/{id}/verify/`. Use it when the challenge cannot be launched externally, or when the bank page rejects a challenge bound to the headless session.
 - `GET /api/wallet/approvals/{id}/challenge` returns `{ type, prompt, fields, screenshotDataUrl? }` with no card data.
 - `POST /api/wallet/approvals/{id}/challenge` with `{ code }` or `{ fields }` types the value into the live challenge and continues. Same session, ownership, and CSRF rules as the decision endpoint. The submit is single-use. Success returns payment status only.
 - If the session expires, the payment becomes `failed` and the browser is closed.
@@ -93,6 +96,6 @@ The separate frontend is not edited here. Its existing screens need:
 
 1. Add card: when vault status `enabled` is true, collect name, number, expiry on the existing add-card screen and `POST /api/wallet/vault/cards`. Do not send CVV. Show returned `brand`/`last4`.
 2. Cards list: `GET /api/wallet/vault/cards`. Delete control: `DELETE /api/wallet/vault/cards/{id}` with the same session, Origin, and CSRF as add-card. Success is `204`.
-3. Approval page `/approval/{id}`: `GET /api/wallet/approvals/{id}`, then Approve/Deny `POST /api/wallet/approvals/{id}/decision` with the quote fields above. Send optional `cvv` only on approve. If status is `needs_cvv`, ask for CVV and approve again. If status is `needs_customer_action`, open `/approval/{id}/verify/`, `GET /api/wallet/approvals/{id}/challenge`, then `POST /api/wallet/approvals/{id}/challenge` with `{ "code": "..." }`.
+3. Approval page `/approval/{id}`: `GET /api/wallet/approvals/{id}`, then Approve/Deny `POST /api/wallet/approvals/{id}/decision` with the quote fields above. Send optional `cvv` only on approve. If status is `needs_cvv`, ask for CVV and approve again. If status is `needs_customer_action`, the agent sends `actionUrl` to the customer in chat. The customer opens that link and finishes on the bank page. Use `fallbackUrl` only if the bank launcher cannot be used.
 4. Allow those routes in the frontend API client. Split frontend must send Bearer session, Origin, and CSRF.
 5. Agent grant, if the wallet UI starts an agent session: `POST /api/wallet/vault/agent-grant`.

@@ -211,7 +211,8 @@ public sealed partial class ConversationStore
                 r.IsDBNull(12) ? "Card" : r.GetString(12), r.IsDBNull(13) ? "" : r.GetString(13), r.IsDBNull(14) ? null : r.GetString(14),
                 r.FieldCount > 15 && !r.IsDBNull(15) ? r.GetString(15) : null,
                 r.FieldCount > 16 && !r.IsDBNull(16) ? Convert.ToInt32(r.GetValue(16)) != 0 : null,
-                challengeExpires);
+                challengeExpires,
+                status == "needs_customer_action" ? options.Value.WalletBaseUrl.TrimEnd('/') + "/approval/" + id + "/verify/" : null);
         }
         if (payment.Status == "failed" && payment.ChallengeExpiresAt is { } expired && expired <= now)
             await MarkWalletVaultPaymentAsync(ownerId, id, "failed", null, now, ct);
