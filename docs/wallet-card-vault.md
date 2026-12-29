@@ -25,6 +25,8 @@ Auth: wallet session cookie on the wallet host, or split-frontend `Authorization
 
 `expiryMonth` + `expiryYear` are also accepted. Do not send `cvv`.
 
+If that card number is already saved, by this account or any other, the response is `409 {"error":"card_already_registered"}`. The response does not say which account holds it. Deleting the card frees the number.
+
 Response:
 
 ```json

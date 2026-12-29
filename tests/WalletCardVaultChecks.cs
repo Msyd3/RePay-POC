@@ -17,6 +17,11 @@ using RePay.WhatsAppPoc.Services;
 internal static class WalletCardVaultChecks
 {
     private const string Pan = "4000000000000002";
+    private const string PanDelete = "4242424242424242";
+    private const string PanCvv = "4012888888881881";
+    private const string PanOtp = "5555555555554444";
+    private const string PanThree = "5105105105105100";
+    private const string PanRace = "4532015112830366";
     private const string McpToken = "mcp-sandbox-token-32chars!!";
 
     public static async Task RunAsync(ConversationStore db, string pg, Action<bool, string> check)
@@ -104,6 +109,54 @@ internal static class WalletCardVaultChecks
             cardId = JsonDocument.Parse(body).RootElement.GetProperty("id").GetString()!;
         }
 
+        using (var duplicate = WalletPost("/api/wallet/vault/cards", session, csrf, new { cardholderName = "Test User", number = Pan, expiry = "12/30" }))
+        using (var response = await client.SendAsync(duplicate))
+        {
+            var body = await response.Content.ReadAsStringAsync();
+            check(response.StatusCode == HttpStatusCode.Conflict && body.Contains("card_already_registered") && !body.Contains(Pan), "Same user cannot save a card number that is already registered");
+        }
+
+        using (var spaced = WalletPost("/api/wallet/vault/cards", session, csrf, new { cardholderName = "Test User", number = "4000 0000 0000 0002", expiry = "12/30" }))
+        using (var response = await client.SendAsync(spaced))
+            check(response.StatusCode == HttpStatusCode.Conflict, "Normalized card numbers share one fingerprint");
+
+        string savedFingerprint;
+        await using (var verify = new Npgsql.NpgsqlConnection(pg))
+        {
+            await verify.OpenAsync();
+            await using var clear = verify.CreateCommand();
+            clear.CommandText = "UPDATE repay_wallet_vault_cards SET fingerprint=NULL WHERE id=@id";
+            clear.Parameters.AddWithValue("id", cardId);
+            check(await clear.ExecuteNonQueryAsync() == 1, "Existing card fingerprint can be cleared for backfill");
+        }
+        var backfillEnv = new TestEnvironment { ContentRootPath = Path.GetTempPath() };
+        var backfillStore = new ConversationStore(Options.Create(new RePayOptions { DatabaseConnectionString = pg, WalletCardVaultKey = key }), backfillEnv);
+        await backfillStore.InitializeWalletAsync();
+        await using (var verify = new Npgsql.NpgsqlConnection(pg))
+        {
+            await verify.OpenAsync();
+            await using var read = verify.CreateCommand();
+            read.CommandText = "SELECT fingerprint FROM repay_wallet_vault_cards WHERE id=@id";
+            read.Parameters.AddWithValue("id", cardId);
+            savedFingerprint = (string)(await read.ExecuteScalarAsync())!;
+            check(savedFingerprint is { Length: 64 }, "Startup backfill writes a fingerprint for an existing card");
+        }
+        using (var afterBackfill = WalletPost("/api/wallet/vault/cards", session, csrf, new { cardholderName = "Test User", number = Pan, expiry = "12/30" }))
+        using (var response = await client.SendAsync(afterBackfill))
+            check(response.StatusCode == HttpStatusCode.Conflict, "Backfilled fingerprint still blocks the same card number");
+
+        var raceA = client.SendAsync(WalletPost("/api/wallet/vault/cards", session, csrf, new { cardholderName = "Test User", number = PanRace, expiry = "12/30" }));
+        var raceB = client.SendAsync(WalletPost("/api/wallet/vault/cards", session, csrf, new { cardholderName = "Test User", number = PanRace, expiry = "12/30" }));
+        using var raceFirst = await raceA;
+        using var raceSecond = await raceB;
+        var raceCodes = new[] { raceFirst.StatusCode, raceSecond.StatusCode };
+        check(raceCodes.Count(code => code == HttpStatusCode.OK) == 1 && raceCodes.Count(code => code == HttpStatusCode.Conflict) == 1, "Concurrent saves of one card number keep a single winner");
+        var raceWinner = raceFirst.StatusCode == HttpStatusCode.OK ? raceFirst : raceSecond;
+        var raceCardId = JsonDocument.Parse(await raceWinner.Content.ReadAsStringAsync()).RootElement.GetProperty("id").GetString()!;
+        using (var dropRace = WalletDelete("/api/wallet/vault/cards/" + raceCardId, session, csrf))
+        using (var response = await client.SendAsync(dropRace))
+            check(response.StatusCode == HttpStatusCode.NoContent, "Race winner card can be deleted");
+
         using (var list = WalletGet("/api/wallet/vault/cards", session))
         using (var response = await client.SendAsync(list))
         {
@@ -178,7 +231,7 @@ internal static class WalletCardVaultChecks
         }
 
         string deleteCardId;
-        using (var save = WalletPost("/api/wallet/vault/cards", session, csrf, new { cardholderName = "Test User", number = Pan, expiry = "12/30" }))
+        using (var save = WalletPost("/api/wallet/vault/cards", session, csrf, new { cardholderName = "Test User", number = PanDelete, expiry = "12/30" }))
         using (var response = await client.SendAsync(save))
         {
             var body = await response.Content.ReadAsStringAsync();
@@ -214,6 +267,12 @@ internal static class WalletCardVaultChecks
         check(await db.CreateWalletChallengeAsync(otherChallenge, otherPhone, otherBrowser, "123456", DateTimeOffset.UtcNow, default), "Other account challenge created");
         check(await db.VerifyWalletChallengeAsync(otherChallenge, otherBrowser, "123456", otherSession, DateTimeOffset.UtcNow, default), "Other account session minted");
         var otherCsrf = ConversationStore.WalletMac(otherSession, "wallet-csrf");
+        using (var otherDup = WalletPost("/api/wallet/vault/cards", otherSession, otherCsrf, new { cardholderName = "Other User", number = Pan, expiry = "12/30" }))
+        using (var response = await client.SendAsync(otherDup))
+        {
+            var body = await response.Content.ReadAsStringAsync();
+            check(response.StatusCode == HttpStatusCode.Conflict && body.Contains("card_already_registered") && !body.Contains(Pan) && !body.Contains("user"), "Another account cannot register a card number that is already saved");
+        }
         using (var foreign = WalletDelete("/api/wallet/vault/cards/" + deleteCardId, otherSession, otherCsrf))
         using (var response = await client.SendAsync(foreign))
             check(response.StatusCode == HttpStatusCode.NotFound, "Delete returns 404 when the card is not the signed-in user's");
@@ -254,9 +313,12 @@ internal static class WalletCardVaultChecks
         using (var missing = WalletDelete("/api/wallet/vault/cards/" + deleteCardId, session, csrf))
         using (var response = await client.SendAsync(missing))
             check(response.StatusCode == HttpStatusCode.NotFound, "Deleting an already removed card returns 404");
+        using (var reuse = WalletPost("/api/wallet/vault/cards", session, csrf, new { cardholderName = "Test User", number = PanDelete, expiry = "12/30" }))
+        using (var response = await client.SendAsync(reuse))
+            check(response.IsSuccessStatusCode, "Deleting a card frees its fingerprint so the number can be saved again");
 
         string cvvCardId;
-        using (var save = WalletPost("/api/wallet/vault/cards", session, csrf, new { cardholderName = "Test User", number = Pan, expiry = "12/30" }))
+        using (var save = WalletPost("/api/wallet/vault/cards", session, csrf, new { cardholderName = "Test User", number = PanCvv, expiry = "12/30" }))
         using (var response = await client.SendAsync(save))
             cvvCardId = JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement.GetProperty("id").GetString()!;
         string cvvPayId, cvvVersion, cvvMerchant;
@@ -284,7 +346,7 @@ internal static class WalletCardVaultChecks
         }
 
         string otpCardId;
-        using (var save = WalletPost("/api/wallet/vault/cards", session, csrf, new { cardholderName = "Test User", number = Pan, expiry = "12/30" }))
+        using (var save = WalletPost("/api/wallet/vault/cards", session, csrf, new { cardholderName = "Test User", number = PanOtp, expiry = "12/30" }))
         using (var response = await client.SendAsync(save))
             otpCardId = JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement.GetProperty("id").GetString()!;
         string otpPayId, otpVersion, otpMerchant;
@@ -349,7 +411,7 @@ internal static class WalletCardVaultChecks
 
         merchant.Completed = false;
         string threeCardId;
-        using (var save = WalletPost("/api/wallet/vault/cards", session, csrf, new { cardholderName = "Test User", number = Pan, expiry = "12/30" }))
+        using (var save = WalletPost("/api/wallet/vault/cards", session, csrf, new { cardholderName = "Test User", number = PanThree, expiry = "12/30" }))
         using (var response = await client.SendAsync(save))
             threeCardId = JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement.GetProperty("id").GetString()!;
         string threePayId, threeVersion, threeMerchant;
@@ -392,7 +454,7 @@ internal static class WalletCardVaultChecks
         check(filled, "Headless session detects bank challenge completion and marks the payment filled");
 
         var joined = string.Join('\n', logs.Lines);
-        check(!joined.Contains(Pan) && !joined.Contains("739") && !joined.Contains("482913") && !joined.Contains("\"cvv\""), "Server logs never contain PAN, CVV, or challenge codes");
+        check(!joined.Contains(Pan) && !joined.Contains(PanDelete) && !joined.Contains(PanCvv) && !joined.Contains(PanOtp) && !joined.Contains(PanThree) && !joined.Contains(PanRace) && !joined.Contains(savedFingerprint) && !joined.Contains("739") && !joined.Contains("482913") && !joined.Contains("\"cvv\""), "Server logs never contain PAN, card fingerprint, CVV, or challenge codes");
         await app.StopAsync();
         await merchant.App.StopAsync();
 
@@ -519,7 +581,7 @@ internal static class WalletCardVaultChecks
             var form = await ctx.Request.ReadFormAsync();
             merchant.ReceivedPan = form["cardnumber"].ToString();
             merchant.ReceivedCvv = form["cvv"].ToString();
-            merchant.Completed = merchant.ReceivedPan == Pan && merchant.ReceivedCvv == "739";
+            merchant.Completed = merchant.ReceivedPan == PanCvv && merchant.ReceivedCvv == "739";
             return Results.Content(merchant.Completed ? "paid" : "declined", "text/plain");
         });
         merchant.App.MapGet("/pay-otp", () => Results.Content("""
