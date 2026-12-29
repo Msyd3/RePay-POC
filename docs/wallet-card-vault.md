@@ -33,6 +33,8 @@ Response:
 { "id": "…32 hex…", "brand": "Visa", "last4": "0002", "expiryMonth": 12, "expiryYear": 2030 }
 ```
 
+`brand` is one of `mada`, `Visa`, `Mastercard`, `Amex`, or `Card`. mada is detected from the published BIN list before Visa or Mastercard, because mada cards are co-badged.
+
 `GET /api/wallet/vault/cards` returns `{ "cards": [ masked cards ] }`.
 `GET /api/wallet/vault/status` returns `{ "enabled", "storesCvv": false, "mcp" }`.
 

@@ -7,6 +7,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using RePay.WhatsAppPoc.Services;
 
 void Check(bool ok, string label) { if (!ok) throw new Exception(label); Console.WriteLine("PASS " + label); }
+CardBrandChecks.Run(Check);
 await AnalyticsUserListChecks.RunAsync(Check);
 // Exercise registration through real orchestrator/store code, with only Meta
 // delivery and the model mocked. Use a disposable database and synthetic users.
