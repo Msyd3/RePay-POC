@@ -99,10 +99,14 @@ public static class VaultCardCrypto
 
     public static string Brand(string pan)
     {
-        if (pan.StartsWith("529741") || pan.StartsWith("9682") || pan.StartsWith("440647") || pan.StartsWith("457865") || pan.StartsWith("539931"))
-            return "mada";
+        // mada cards are co-badged with Visa or Mastercard, so mada is checked first.
+        if (MadaBins.Matches(pan)) return "mada";
+        if (pan.StartsWith("34") || pan.StartsWith("37")) return "Amex";
         if (pan.StartsWith('4')) return "Visa";
-        if (pan.StartsWith('5') || pan.StartsWith('2')) return "Mastercard";
+        if (pan.Length >= 2 && int.TryParse(pan[..2], out var firstTwo) && firstTwo is >= 51 and <= 55)
+            return "Mastercard";
+        if (pan.Length >= 4 && int.TryParse(pan[..4], out var firstFour) && firstFour is >= 2221 and <= 2720)
+            return "Mastercard";
         return "Card";
     }
 
