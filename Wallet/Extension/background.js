@@ -7,6 +7,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     const tab = tabs[0];
     if (!tab?.id) { sendResponse({ ok: false }); return; }
     chrome.tabs.sendMessage(tab.id, { type: "repay-vault-fill", material: message.material, cvv: message.cvv || "", approved: true }, (response) => {
+      if (chrome.runtime.lastError) { sendResponse({ ok: false }); return; }
       sendResponse(response || { ok: false });
     });
   });

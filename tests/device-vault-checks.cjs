@@ -1,10 +1,14 @@
 const assert = require("assert");
+const fs = require("fs");
+const path = require("path");
+const vm = require("vm");
 const { webcrypto } = require("crypto");
 if (!globalThis.crypto) globalThis.crypto = webcrypto;
 if (!globalThis.btoa) globalThis.btoa = (s) => Buffer.from(s, "binary").toString("base64");
 if (!globalThis.atob) globalThis.atob = (s) => Buffer.from(s, "base64").toString("binary");
 
 const vaultApi = require("../Wallet/public/js/device-vault.js");
+const extensionVaultApi = require("../Wallet/Extension/device-vault.js");
 const fillApi = require("../Wallet/public/js/vault-fill.js");
 
 const REAL_PAN = "4000000000000002";
@@ -76,5 +80,53 @@ function memoryNetwork() {
 
   await vault.removeCard(saved.id);
   assert.equal((await vault.listMasked()).length, 0);
+
+  for (const api of [vaultApi, extensionVaultApi]) {
+    assert.equal(api.brand("4406470000000000"), "mada");
+    assert.equal(api.brand("4578650000000000"), "mada");
+    assert.equal(api.brand("5297410000000002"), "mada");
+    assert.equal(api.brand("5399310000000000"), "mada");
+    assert.equal(api.brand("4000000000000002"), "Visa");
+    assert.equal(api.brand("5555555555554444"), "Mastercard");
+  }
+
+  const manifest = JSON.parse(fs.readFileSync(path.join(__dirname, "../Wallet/Extension/manifest.json"), "utf8"));
+  const scripts = manifest.content_scripts[0].js;
+  assert.deepEqual(scripts, ["fill.js", "content.js"], "content script must load fill.js before content.js");
+
+  const listeners = [];
+  const isolated = {
+    console,
+    Event,
+    document: doc,
+    chrome: { runtime: { onMessage: { addListener(fn) { listeners.push(fn); } } } }
+  };
+  isolated.globalThis = isolated;
+  vm.createContext(isolated);
+  for (const file of scripts) {
+    vm.runInContext(fs.readFileSync(path.join(__dirname, "../Wallet/Extension", file), "utf8"), isolated);
+  }
+  assert.equal(typeof isolated.RePayVault.fillDocument, "function");
+  assert.equal(listeners.length, 1);
+  doc.fields = {};
+  const response = await new Promise((resolve) => {
+    listeners[0]({
+      type: "repay-vault-fill",
+      approved: true,
+      material: { number: REAL_PAN, cardholderName: NAME, expiry: "12/30", expiryMonth: 12, expiryYear: 2030 },
+      cvv: "321"
+    }, {}, resolve);
+  });
+  assert.equal(response.ok, true);
+  assert.equal(doc.fields.number.value, REAL_PAN);
+
+  const walletUi = fs.readFileSync(path.join(__dirname, "../Wallet/public/js/pages/wallet-v2.js"), "utf8");
+  assert.ok(!walletUi.includes("ACCT-000003"));
+  assert.ok(walletUi.includes('["visa","mastercard","mada"].includes(key)'));
+  assert.ok(walletUi.includes("vaultCheckoutPin=pin.i.value"));
+  assert.ok(walletUi.includes("vaultApproved=false"));
+
   console.log("PASS device vault stores real cards encrypted, never stores CVV, fill stays local");
+  console.log("PASS mada BINs are classified before Visa/Mastercard");
+  console.log("PASS extension manifest loads fill.js before content.js and merchant fill works");
 })().catch((error) => { console.error(error); process.exitCode = 1; });
