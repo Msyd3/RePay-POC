@@ -47,6 +47,16 @@ public sealed class RePayOptionsValidator : IValidateOptions<RePayOptions>
         }
         if (options.WalletApprovalReadEnabled && !options.WalletAuthEnabled)
             errors.Add("Wallet approval reads require wallet authentication.");
+        if (options.WalletCardVaultEnabled && !options.WalletAuthEnabled)
+            errors.Add("The card vault requires wallet authentication.");
+        if (options.WalletCardVaultEnabled && VaultCardCrypto.ParseKey(options.WalletCardVaultKey) is null)
+            errors.Add("The card vault requires a 32-byte base64 wrapping key from secret storage.");
+        if (options.WalletMcpEnabled && !options.WalletCardVaultEnabled)
+            errors.Add("Wallet MCP payments require the card vault.");
+        if (options.WalletMcpEnabled && (string.IsNullOrWhiteSpace(options.WalletMcpSandboxToken) || options.WalletMcpSandboxToken.Length < 16))
+            errors.Add("Wallet MCP requires a sandbox token of at least 16 characters.");
+        if (options.WalletCheckoutAllowLoopback && options.RequireDurableDatabase)
+            errors.Add("Loopback checkout URLs are not allowed when a durable database is required.");
         CheckHttps(options.MetaGraphBaseUrl, nameof(options.MetaGraphBaseUrl), errors);
         CheckHttps(options.GroqBaseUrl, nameof(options.GroqBaseUrl), errors);
         CheckHttps(options.GeminiBaseUrl, nameof(options.GeminiBaseUrl), errors);

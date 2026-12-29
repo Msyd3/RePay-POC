@@ -1,4 +1,8 @@
-# MCP boundary — planned, not exposed
+# Wallet MCP
+
+When `RePay__WalletMcpEnabled` and `RePay__WalletCardVaultEnabled` are on, `POST /mcp` exposes `list_saved_cards`, `repay_pay`, and `get_payment_status`. Responses contain masked card metadata, approval status, and a payment reference only. See [docs/wallet-card-vault.md](../../docs/wallet-card-vault.md).
+
+The notes below remain the long-term authorization target.
 The wallet owns identity, authorization, approval and vault isolation. An MCP connection does not grant access to user data, a browsing session or payment authority.
 - Proposed host: mcp.repay.sa (not yet configured).
 - Use the supported remote MCP transport with OAuth, per-client consent, resource/audience-bound short-lived access tokens and revocation; no token passthrough or shared wallet session cookie.

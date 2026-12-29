@@ -128,6 +128,7 @@ public static partial class WalletEndpoints
     {
         var routes=app.MapGroup("/api");
         MapSubscriptions(routes);
+        // Device-vault status is mapped from WalletCardVaultEndpoints. No PAN route.
         routes.MapGet("/session",(HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db)=>{
             ctx.Response.Headers.CacheControl="no-store";
             if(!Enabled(ctx,options.Value,db))return Results.StatusCode(503);
@@ -450,18 +451,32 @@ public static partial class WalletEndpoints
             if(review is null||!(review.Sender.UserId is not null?review.Sender.UserId==owner.UserId:review.Sender.Phone==owner.Phone||await db.FindWalletPhoneOwnerAsync(review.Sender.Phone,ct)==owner.UserId))return Results.NotFound();
             return await DemoEndpoints.NotifyTransferReviewOpenedAsync(id,db,channel,ctx,ct);
         }).RequireRateLimiting("wallet-auth");
-        // Read/decide only; OFF by default. The internal ledger cannot execute a charge.
+        // Existing approval page contract. Vault payments reuse these routes:
+        // GET loads the quote; POST approve consumes it and fills checkout.
         routes.MapGet("/wallet/approvals/{id}",async (string id,HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db,CancellationToken ct)=>{
-            if(!Enabled(ctx,options.Value,db)||WalletSecurity.IsSplitFrontend(ctx,options.Value)||!options.Value.WalletApprovalReadEnabled)return Results.NotFound();
+            if(!Enabled(ctx,options.Value,db)||(!options.Value.WalletApprovalReadEnabled&&!options.Value.WalletCardVaultEnabled))return Results.NotFound();
+            if(WalletSecurity.IsSplitFrontend(ctx,options.Value)&&!options.Value.WalletCardVaultEnabled)return Results.NotFound();
             var token=Token(ctx,options.Value);if(token is null)return Results.Unauthorized();
             var owner=await db.ReadWalletSessionAsync(token,DateTimeOffset.UtcNow,ct);if(owner is null)return Results.Unauthorized();
+            var payment=options.Value.WalletCardVaultEnabled?await db.ReadWalletVaultPaymentAsync(owner.UserId,id,DateTimeOffset.UtcNow,ct):null;
+            if(payment is not null)return Results.Ok(new{payment.Id,payment.MerchantId,payment.MerchantName,payment.MerchantHost,payment.AmountMinor,payment.Currency,payment.QuoteVersion,payment.Status,payment.ExpiresAt,payment.Brand,payment.Last4,payment.PaymentReference});
+            if(!options.Value.WalletApprovalReadEnabled||WalletSecurity.IsSplitFrontend(ctx,options.Value))return Results.NotFound();
             var quote=await db.ReadWalletApprovalAsync(owner.UserId,id,DateTimeOffset.UtcNow,ct);
             return quote is null?Results.NotFound():Results.Ok(new{quote.Id,quote.MerchantId,quote.MerchantName,quote.AmountMinor,quote.Currency,quote.QuoteVersion,quote.Status,quote.ExpiresAt});
         }).RequireRateLimiting("wallet-auth");
         routes.MapPost("/wallet/approvals/{id}/decision",async (string id,WalletApprovalDecision request,HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db,CancellationToken ct)=>{
-            if(!Enabled(ctx,options.Value,db)||WalletSecurity.IsSplitFrontend(ctx,options.Value)||!options.Value.WalletApprovalReadEnabled)return Results.NotFound();
+            if(!Enabled(ctx,options.Value,db)||(!options.Value.WalletApprovalReadEnabled&&!options.Value.WalletCardVaultEnabled))return Results.NotFound();
+            if(WalletSecurity.IsSplitFrontend(ctx,options.Value)&&!options.Value.WalletCardVaultEnabled)return Results.NotFound();
             var token=Token(ctx,options.Value);if(!Csrf(ctx,options.Value,token))return Results.StatusCode(403);
             var owner=await db.ReadWalletSessionAsync(token!,DateTimeOffset.UtcNow,ct);if(owner is null)return Results.Unauthorized();
+            if(options.Value.WalletCardVaultEnabled && await db.ReadWalletVaultPaymentAsync(owner.UserId,id,DateTimeOffset.UtcNow,ct) is not null)
+            {
+                var vault=ctx.RequestServices.GetService<WalletVaultPaymentService>();
+                if(vault is null)return Results.StatusCode(503);
+                var filled=await vault.AcceptAsync(owner.UserId,id,request,ct);
+                return filled is null?Results.Conflict():Results.Ok(new{filled.Id,filled.Status,filled.PaymentReference,filled.Brand,filled.Last4});
+            }
+            if(!options.Value.WalletApprovalReadEnabled||WalletSecurity.IsSplitFrontend(ctx,options.Value))return Results.NotFound();
             var quote=await db.ReadWalletApprovalAsync(owner.UserId,id,DateTimeOffset.UtcNow,ct);if(quote is null)return Results.NotFound();
             return await db.DecideWalletApprovalAsync(owner.UserId,id,request,DateTimeOffset.UtcNow,ct)
                 ? Results.NoContent():Results.Conflict();
