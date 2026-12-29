@@ -4,7 +4,7 @@ namespace RePay.WhatsAppPoc.Services;
 
 public sealed record WalletPasskey(string UserId, string CredentialId, byte[] PublicKey, uint SignCount, string? Transports);
 
-public sealed record WalletWebAuthnChallenge(string Id, string UserId, string Kind, string? ApprovalId, string? QuoteVersion, string OptionsJson, DateTimeOffset ExpiresAt);
+public sealed record WalletWebAuthnChallenge(string Id, string UserId, string Kind, string? ApprovalId, string? QuoteVersion, string OptionsJson, DateTimeOffset ExpiresAt, string? CardId = null);
 
 public sealed partial class ConversationStore
 {
@@ -23,7 +23,7 @@ public sealed partial class ConversationStore
         cmd.CommandText = $"""
             CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_wallet_webauthn_challenges (
                 id TEXT PRIMARY KEY, user_id TEXT NOT NULL, kind TEXT NOT NULL, approval_id TEXT, quote_version TEXT,
-                options_json TEXT NOT NULL, expires_at TEXT NOT NULL, consumed INTEGER NOT NULL
+                options_json TEXT NOT NULL, expires_at TEXT NOT NULL, consumed INTEGER NOT NULL, card_id TEXT
             )
             """;
         await cmd.ExecuteNonQueryAsync();
@@ -32,7 +32,8 @@ public sealed partial class ConversationStore
             $"ALTER TABLE {SchemaPrefix}repay_wallet_agent_grants ADD COLUMN IF NOT EXISTS label TEXT",
             $"ALTER TABLE {SchemaPrefix}repay_wallet_agent_grants ADD COLUMN IF NOT EXISTS client_name TEXT",
             $"ALTER TABLE {SchemaPrefix}repay_wallet_vault_payments ADD COLUMN IF NOT EXISTS agent_name TEXT",
-            $"ALTER TABLE {SchemaPrefix}repay_wallet_vault_payments ADD COLUMN IF NOT EXISTS product_name TEXT"
+            $"ALTER TABLE {SchemaPrefix}repay_wallet_vault_payments ADD COLUMN IF NOT EXISTS product_name TEXT",
+            $"ALTER TABLE {SchemaPrefix}repay_wallet_webauthn_challenges ADD COLUMN IF NOT EXISTS card_id TEXT"
         })
         {
             try
@@ -99,12 +100,13 @@ public sealed partial class ConversationStore
     {
         await using var db = CreateConnection(); await db.OpenAsync(ct); await using var cmd = db.CreateCommand();
         cmd.CommandText = $"""
-            INSERT INTO {SchemaPrefix}repay_wallet_webauthn_challenges(id,user_id,kind,approval_id,quote_version,options_json,expires_at,consumed)
-            VALUES (@id,@user,@kind,@approval,@quote,@options,@expires,0)
+            INSERT INTO {SchemaPrefix}repay_wallet_webauthn_challenges(id,user_id,kind,approval_id,quote_version,options_json,expires_at,consumed,card_id)
+            VALUES (@id,@user,@kind,@approval,@quote,@options,@expires,0,@card)
             """;
         Add(cmd, "id", challenge.Id); Add(cmd, "user", challenge.UserId); Add(cmd, "kind", challenge.Kind);
         AddNullable(cmd, "approval", challenge.ApprovalId); AddNullable(cmd, "quote", challenge.QuoteVersion);
         Add(cmd, "options", challenge.OptionsJson); Add(cmd, "expires", WalletTime(challenge.ExpiresAt));
+        AddNullable(cmd, "card", challenge.CardId);
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
@@ -114,13 +116,13 @@ public sealed partial class ConversationStore
         await using var cmd = db.CreateCommand(); cmd.Transaction = tx;
         cmd.CommandText = approvalId is null
             ? $"""
-                SELECT id,user_id,kind,approval_id,quote_version,options_json,expires_at
+                SELECT id,user_id,kind,approval_id,quote_version,options_json,expires_at,card_id
                 FROM {SchemaPrefix}repay_wallet_webauthn_challenges
                 WHERE user_id=@user AND kind=@kind AND consumed=0 AND expires_at>@now AND approval_id IS NULL
                 ORDER BY expires_at DESC
                 """
             : $"""
-                SELECT id,user_id,kind,approval_id,quote_version,options_json,expires_at
+                SELECT id,user_id,kind,approval_id,quote_version,options_json,expires_at,card_id
                 FROM {SchemaPrefix}repay_wallet_webauthn_challenges
                 WHERE user_id=@user AND kind=@kind AND consumed=0 AND expires_at>@now AND approval_id=@approval
                 ORDER BY expires_at DESC
@@ -132,7 +134,8 @@ public sealed partial class ConversationStore
         {
             if (await r.ReadAsync(ct))
                 challenge = new WalletWebAuthnChallenge(r.GetString(0), r.GetString(1), r.GetString(2),
-                    r.IsDBNull(3) ? null : r.GetString(3), r.IsDBNull(4) ? null : r.GetString(4), r.GetString(5), DateTimeOffset.Parse(r.GetString(6)));
+                    r.IsDBNull(3) ? null : r.GetString(3), r.IsDBNull(4) ? null : r.GetString(4), r.GetString(5), DateTimeOffset.Parse(r.GetString(6)),
+                    r.FieldCount > 7 && !r.IsDBNull(7) ? r.GetString(7) : null);
         }
         if (challenge is null) return null;
         cmd.Parameters.Clear();

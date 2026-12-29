@@ -59,7 +59,7 @@ public sealed class WalletPasskeyService(ConversationStore db, IOptions<RePayOpt
         }
     }
 
-    public async Task<string?> CreateAssertionOptionsAsync(string userId, string approvalId, string quoteVersion, CancellationToken ct)
+    public async Task<string?> CreateAssertionOptionsAsync(string userId, string approvalId, string quoteVersion, string cardId, CancellationToken ct)
     {
         var fido = CreateFido();
         if (fido is null) return null;
@@ -72,16 +72,17 @@ public sealed class WalletPasskeyService(ConversationStore db, IOptions<RePayOpt
         });
         var json = assertion.ToJson();
         await db.SaveWalletWebAuthnChallengeAsync(new WalletWebAuthnChallenge(
-            Guid.NewGuid().ToString("N"), userId, "assertion", approvalId, quoteVersion, json, DateTimeOffset.UtcNow + ChallengeLifetime), ct);
+            Guid.NewGuid().ToString("N"), userId, "assertion", approvalId, quoteVersion, json, DateTimeOffset.UtcNow + ChallengeLifetime, cardId), ct);
         return json;
     }
 
-    public async Task<bool> VerifyApprovalAssertionAsync(string userId, string approvalId, string quoteVersion, JsonElement assertion, CancellationToken ct)
+    public async Task<bool> VerifyApprovalAssertionAsync(string userId, string approvalId, string quoteVersion, string cardId, JsonElement assertion, CancellationToken ct)
     {
         var fido = CreateFido();
         if (fido is null) return false;
         var challenge = await db.ConsumeWalletWebAuthnChallengeAsync(userId, "assertion", approvalId, DateTimeOffset.UtcNow, ct);
-        if (challenge is null || !string.Equals(challenge.QuoteVersion, quoteVersion, StringComparison.Ordinal)) return false;
+        if (challenge is null || !string.Equals(challenge.QuoteVersion, quoteVersion, StringComparison.Ordinal)
+            || !string.Equals(challenge.CardId, cardId, StringComparison.Ordinal)) return false;
         try
         {
             var response = JsonSerializer.Deserialize<AuthenticatorAssertionRawResponse>(assertion.GetRawText());

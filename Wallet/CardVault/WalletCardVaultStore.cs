@@ -285,6 +285,28 @@ public sealed partial class ConversationStore
         return true;
     }
 
+    public async Task<bool> OwnsWalletVaultCardAsync(string ownerId, string cardId, CancellationToken ct)
+    {
+        if (!WalletSecurity.IsOpaqueReviewId(cardId)) return false;
+        await using var db = CreateConnection(); await db.OpenAsync(ct); await using var cmd = db.CreateCommand();
+        cmd.CommandText = $"SELECT 1 FROM {SchemaPrefix}repay_wallet_vault_cards WHERE id=@id AND user_id=@owner";
+        Add(cmd, "id", cardId); Add(cmd, "owner", ownerId);
+        return await cmd.ExecuteScalarAsync(ct) is not null;
+    }
+
+    public async Task<bool> SetWalletVaultPaymentCardAsync(string ownerId, string paymentId, string cardId, CancellationToken ct)
+    {
+        if (!await OwnsWalletVaultCardAsync(ownerId, cardId, ct)) return false;
+        await using var db = CreateConnection(); await db.OpenAsync(ct); await using var cmd = db.CreateCommand();
+        cmd.CommandText = $"""
+            UPDATE {SchemaPrefix}repay_wallet_vault_payments
+            SET card_id=@card
+            WHERE id=@id AND owner_id=@owner AND status IN ('pending','needs_cvv')
+            """;
+        Add(cmd, "card", cardId); Add(cmd, "id", paymentId); Add(cmd, "owner", ownerId);
+        return await cmd.ExecuteNonQueryAsync(ct) == 1;
+    }
+
     public async Task<bool> ConsumeWalletVaultPaymentAsync(string ownerId, string id, WalletApprovalDecision decision, DateTimeOffset now, CancellationToken ct)
     {
         if (!await DecideWalletApprovalAsync(ownerId, id, decision, now, ct)) return false;

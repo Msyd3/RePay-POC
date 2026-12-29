@@ -42,9 +42,25 @@ public static class WalletPasskeyEndpoints
             if (owner.Result is not null) return owner.Result;
             var payment = await db.ReadWalletVaultPaymentAsync(owner.UserId!, id, DateTimeOffset.UtcNow, ct);
             if (payment is null || payment.Status is not ("pending" or "needs_cvv")) return Results.NotFound();
+            string? requestedCard = null;
+            if (ctx.Request.ContentLength is null or > 0)
+            {
+                try
+                {
+                    var body = await ctx.Request.ReadFromJsonAsync<JsonElement>(ct);
+                    if (body.ValueKind == JsonValueKind.Object && body.TryGetProperty("cardId", out var cardEl) && cardEl.ValueKind == JsonValueKind.String)
+                        requestedCard = cardEl.GetString();
+                    else if (body.ValueKind == JsonValueKind.Object && body.TryGetProperty("cardId", out cardEl) && cardEl.ValueKind is not JsonValueKind.Null)
+                        return Results.Json(new { error = "card_not_allowed" }, statusCode: 400);
+                }
+                catch (JsonException) { return Results.BadRequest(new { error = "webauthn_invalid" }); }
+            }
+            var cardId = string.IsNullOrWhiteSpace(requestedCard) ? payment.CardId : requestedCard;
+            if (!await db.OwnsWalletVaultCardAsync(owner.UserId!, cardId, ct))
+                return Results.Json(new { error = "card_not_allowed" }, statusCode: 400);
             var passkeys = ctx.RequestServices.GetService<WalletPasskeyService>();
             if (passkeys is null) return Results.StatusCode(503);
-            var json = await passkeys.CreateAssertionOptionsAsync(owner.UserId!, payment.Id, payment.QuoteVersion, ct);
+            var json = await passkeys.CreateAssertionOptionsAsync(owner.UserId!, payment.Id, payment.QuoteVersion, cardId, ct);
             return json is null ? Results.BadRequest(new { error = "webauthn_required" }) : Results.Content(json, "application/json");
         }).RequireRateLimiting("wallet-auth");
     }
