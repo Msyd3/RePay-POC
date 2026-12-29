@@ -138,21 +138,26 @@
     }
 
     async function saveCard({ number, expiryMonth, expiryYear, cardholderName, pin, cvv }) {
-      if (cvv != null && String(cvv).length) throw new Error("cvv_not_stored");
-      if (pin) await unlock(pin);
-      requireUnlocked();
-      const pan = digits(number);
-      if (!luhn(pan)) throw new Error("invalid_card");
-      const month = Number(expiryMonth), year = Number(expiryYear);
-      const name = String(cardholderName || "").trim();
-      if (month < 1 || month > 12 || year < 2024 || name.length < 2 || name.length > 80) throw new Error("invalid_card");
-      const meta = await loadMeta();
-      const id = randomId();
-      const sealed = await encryptJson(dek, { pan, expiryMonth: month, expiryYear: year, cardholderName: name });
-      meta.cards = meta.cards || [];
-      meta.cards.push({ id, brand: brand(pan), last4: pan.slice(-4), expiryMonth: month, expiryYear: year, sealed });
-      await store.set("meta", meta);
-      return { id, brand: brand(pan), last4: pan.slice(-4), expiryMonth: month, expiryYear: year, cardholderName: name };
+      let unlockedHere = false;
+      try {
+        if (cvv != null && String(cvv).length) throw new Error("cvv_not_stored");
+        if (pin) { await unlock(pin); unlockedHere = true; }
+        requireUnlocked();
+        const pan = digits(number);
+        if (!luhn(pan)) throw new Error("invalid_card");
+        const month = Number(expiryMonth), year = Number(expiryYear);
+        const name = String(cardholderName || "").trim();
+        if (month < 1 || month > 12 || year < 2024 || name.length < 2 || name.length > 80) throw new Error("invalid_card");
+        const meta = await loadMeta();
+        const id = randomId();
+        const sealed = await encryptJson(dek, { pan, expiryMonth: month, expiryYear: year, cardholderName: name });
+        meta.cards = meta.cards || [];
+        meta.cards.push({ id, brand: brand(pan), last4: pan.slice(-4), expiryMonth: month, expiryYear: year, sealed });
+        await store.set("meta", meta);
+        return { id, brand: brand(pan), last4: pan.slice(-4), expiryMonth: month, expiryYear: year, cardholderName: name };
+      } finally {
+        if (unlockedHere) lock();
+      }
     }
 
     async function listMasked() {

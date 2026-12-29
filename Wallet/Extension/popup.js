@@ -21,9 +21,10 @@ async function refreshCards() {
 
 document.getElementById("save").addEventListener("click", async () => {
   const status = document.getElementById("status");
+  const pin = document.getElementById("pin");
   try {
     await vault.saveCard({
-      pin: document.getElementById("pin").value,
+      pin: pin.value,
       cardholderName: document.getElementById("name").value,
       number: document.getElementById("number").value,
       expiryMonth: document.getElementById("month").value,
@@ -34,6 +35,9 @@ document.getElementById("save").addEventListener("click", async () => {
     await refreshCards();
   } catch {
     status.textContent = "تعذر حفظ البطاقة.";
+  } finally {
+    pin.value = "";
+    vault.lock();
   }
 });
 
@@ -45,19 +49,22 @@ document.getElementById("approve").addEventListener("click", () => {
 
 document.getElementById("fill").addEventListener("click", async () => {
   const status = document.getElementById("status");
+  const pin = document.getElementById("pin");
   if (!approved) { status.textContent = "الموافقة مطلوبة قبل التعبئة."; return; }
   try {
-    await vault.unlock(document.getElementById("pin").value);
+    await vault.unlock(pin.value);
     const material = await vault.revealForFill(document.getElementById("card").value);
     const cvv = document.getElementById("cvv").value;
     document.getElementById("cvv").value = "";
     const response = await chrome.runtime.sendMessage({ type: "repay-vault-fill-active-tab", material, cvv, approved: true });
-    vault.lock();
     approved = false;
     document.getElementById("fill").disabled = true;
     status.textContent = response?.ok ? "تمت تعبئة حقول التاجر." : "تعذر تعبئة صفحة التاجر.";
   } catch {
     status.textContent = "تعذر فتح الخزنة أو تعبئة الدفع.";
+  } finally {
+    pin.value = "";
+    vault.lock();
   }
 });
 

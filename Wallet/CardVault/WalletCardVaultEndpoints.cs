@@ -11,7 +11,7 @@ public static class WalletCardVaultEndpoints
         app.MapGet("/api/wallet/vault/status", (HttpContext ctx, IOptions<RePayOptions> options, ConversationStore db) =>
         {
             ctx.Response.Headers.CacheControl = "no-store";
-            var ready = (WalletSecurity.IsWalletHost(ctx, options.Value) || WalletSecurity.IsSplitFrontend(ctx, options.Value))
+            var ready = WalletSecurity.IsWalletHost(ctx, options.Value)
                 && options.Value.WalletAuthEnabled && db.HasDurableWebhookInbox;
             if (!ready) return Results.NotFound();
             return Results.Ok(new

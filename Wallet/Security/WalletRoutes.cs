@@ -25,7 +25,8 @@ public static class WalletRoutes
 
         foreach (var route in new[] { "/wallet", "/profile", "/login", "/otp", "/cards", "/cards/add", "/transactions", "/approval" })
             app.MapGet(route, (HttpContext ctx) => Page(ctx));
-        app.MapGet("/vault-checkout", (HttpContext ctx) => Page(ctx));
+        app.MapGet("/vault-checkout", (HttpContext ctx) =>
+            options.WalletCardVaultEnabled && WalletSecurity.IsWalletHost(ctx, options) ? Page(ctx) : Results.NotFound());
         app.MapGet("/add-card", (HttpContext ctx) =>
             Results.Redirect(ctx.Request.Query["preview"] == "1" ? "/cards/add/?preview=1" : "/cards/add/"));
         app.MapGet("/approval/{id}", (string id, HttpContext ctx) =>

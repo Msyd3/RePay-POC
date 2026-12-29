@@ -55,7 +55,19 @@
     }
   }
 
-  const api = { approveAndFill, fillDocument, SELECTORS };
+  function finishApprovedFill({ pinInput, cvvInput, fillButton, approveLabel, onApprove }) {
+    if (pinInput) pinInput.value = "";
+    if (cvvInput) cvvInput.value = "";
+    if (!fillButton) return;
+    const approve = fillButton.ownerDocument.createElement("button");
+    approve.type = "button";
+    approve.className = fillButton.className;
+    approve.textContent = approveLabel || "Approve";
+    approve.addEventListener("click", onApprove);
+    fillButton.replaceWith(approve);
+  }
+
+  const api = { approveAndFill, fillDocument, finishApprovedFill, SELECTORS };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   root.RePayVault = api;
 })(typeof globalThis !== "undefined" ? globalThis : this);

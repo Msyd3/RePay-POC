@@ -34,8 +34,10 @@ internal static class WalletCardVaultChecks
             o.RejectionStatusCode = 429;
             o.AddPolicy("wallet-auth", ctx => WalletSecurity.IpLimit(ctx, 120));
         });
+        builder.Environment.ContentRootPath = Directory.GetCurrentDirectory();
         await using var app = builder.Build();
         app.UseRateLimiter();
+        app.MapWalletPages(options);
         app.MapWalletCardVaultApi();
         await app.StartAsync();
         var address = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single();
@@ -48,6 +50,23 @@ internal static class WalletCardVaultChecks
             var body = await response.Content.ReadAsStringAsync();
             check(response.IsSuccessStatusCode && body.Contains("\"deviceVault\":true") && body.Contains("\"storesCvv\":false"), "Vault status advertises on-device storage and no CVV");
             check(!body.Contains("4000000000000002") && !body.Contains("cvv\":\""), "Vault status contains no card data");
+        }
+
+        using (var checkout = new HttpRequestMessage(HttpMethod.Get, "/vault-checkout"))
+        {
+            checkout.Headers.Host = "wallet.repay.sa";
+            using var response = await client.SendAsync(checkout);
+            check(response.IsSuccessStatusCode, "Wallet host serves vault checkout when the flag is on");
+        }
+
+        using (var split = new HttpRequestMessage(HttpMethod.Get, "/api/wallet/vault/status"))
+        {
+            split.Headers.Host = "repay-whatsapp-gateway-xtnyng.tarout.app";
+            split.Headers.TryAddWithoutValidation("Origin", "https://wallet.repay.sa");
+            using var response = await client.SendAsync(split);
+            var body = await response.Content.ReadAsStringAsync();
+            check(response.StatusCode == HttpStatusCode.NotFound, "Split frontend cannot read vault status");
+            check(!body.Contains("\"enabled\":true") && !body.Contains("\"realCards\":true"), "Split frontend never receives vault enablement");
         }
 
         using (var pan = new HttpRequestMessage(HttpMethod.Post, "/api/wallet/vault/cards"))
@@ -78,6 +97,45 @@ internal static class WalletCardVaultChecks
         var joined = string.Join('\n', logs.Lines);
         check(!joined.Contains("4000000000000002") && !joined.Contains("\"cvv\""), "Server logs never contain PAN or CVV");
         await app.StopAsync();
+
+        var disabled = new RePayOptions
+        {
+            WalletAuthEnabled = true,
+            WalletCardVaultEnabled = false,
+            WalletSplitFrontendEnabled = true,
+            DatabaseConnectionString = pg
+        };
+        var disabledBuilder = WebApplication.CreateBuilder();
+        disabledBuilder.WebHost.UseUrls("http://127.0.0.1:0");
+        disabledBuilder.Environment.ContentRootPath = Directory.GetCurrentDirectory();
+        disabledBuilder.Services.AddSingleton(db);
+        disabledBuilder.Services.AddSingleton<IOptions<RePayOptions>>(Options.Create(disabled));
+        disabledBuilder.Services.AddRateLimiter(o =>
+        {
+            o.RejectionStatusCode = 429;
+            o.AddPolicy("wallet-auth", ctx => WalletSecurity.IpLimit(ctx, 120));
+        });
+        await using var disabledApp = disabledBuilder.Build();
+        disabledApp.UseRateLimiter();
+        disabledApp.MapWalletPages(disabled);
+        disabledApp.MapWalletCardVaultApi();
+        await disabledApp.StartAsync();
+        var disabledAddress = disabledApp.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single();
+        using var disabledClient = new HttpClient { BaseAddress = new Uri(disabledAddress) };
+        using (var checkoutOff = new HttpRequestMessage(HttpMethod.Get, "/vault-checkout"))
+        {
+            checkoutOff.Headers.Host = "wallet.repay.sa";
+            using var response = await disabledClient.SendAsync(checkoutOff);
+            check(response.StatusCode == HttpStatusCode.NotFound, "Vault checkout is hidden when the flag is off");
+        }
+        using (var statusOff = new HttpRequestMessage(HttpMethod.Get, "/api/wallet/vault/status"))
+        {
+            statusOff.Headers.Host = "wallet.repay.sa";
+            using var response = await disabledClient.SendAsync(statusOff);
+            var body = await response.Content.ReadAsStringAsync();
+            check(response.IsSuccessStatusCode && body.Contains("\"enabled\":false"), "Wallet host reports vault disabled when the flag is off");
+        }
+        await disabledApp.StopAsync();
     }
 
     private sealed class ListLoggerProvider : ILoggerProvider

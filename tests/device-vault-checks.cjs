@@ -33,6 +33,7 @@ function memoryNetwork() {
   assert.equal(saved.last4, "0002");
   assert.equal(saved.brand, "Visa");
   assert.ok(!JSON.stringify(saved).includes(REAL_PAN));
+  await assert.rejects(() => vault.revealForFill(saved.id), /vault_locked/);
 
   const listed = await vault.listMasked();
   assert.equal(listed.length, 1);
@@ -44,7 +45,6 @@ function memoryNetwork() {
   assert.ok(!stored.includes(NAME), "ciphertext dump must not contain cardholder name");
   assert.ok(!/cvv/i.test(stored));
 
-  vault.lock();
   await assert.rejects(() => vault.revealForFill(saved.id), /vault_locked/);
 
   const doc = {
@@ -125,8 +125,56 @@ function memoryNetwork() {
   assert.ok(walletUi.includes('["visa","mastercard","mada"].includes(key)'));
   assert.ok(walletUi.includes("vaultCheckoutPin=pin.i.value"));
   assert.ok(walletUi.includes("vaultApproved=false"));
+  assert.ok(walletUi.includes("if(!vaultEnabled||preview)"));
+  assert.ok(walletUi.includes("RePayVault.finishApprovedFill"));
+  assert.ok(!walletUi.includes('Card filled on this device."));render()'));
+
+  const checkoutVault = vaultApi.createVault({ store: vaultApi.memoryStore() });
+  const checkoutSaved = await checkoutVault.saveCard({ number: REAL_PAN, expiryMonth: 12, expiryYear: 2030, cardholderName: NAME, pin: "123456" });
+  await assert.rejects(() => checkoutVault.revealForFill(checkoutSaved.id), /vault_locked/);
+  const checkoutFields = {
+    number: { value: "", dispatchEvent() {} },
+    name: { value: "", dispatchEvent() {} },
+    expiry: { value: "", dispatchEvent() {} },
+    cvv: { value: "", dispatchEvent() {} }
+  };
+  const checkoutDoc = {
+    querySelector(selector) {
+      const map = {
+        "#repay-checkout-number": "number",
+        'input[autocomplete="cc-number"]': "number",
+        "#repay-checkout-name": "name",
+        'input[autocomplete="cc-name"]': "name",
+        "#repay-checkout-expiry": "expiry",
+        'input[autocomplete="cc-exp"]': "expiry",
+        "#repay-checkout-cvv": "cvv",
+        'input[autocomplete="cc-csc"]': "cvv"
+      };
+      return checkoutFields[map[selector]] || null;
+    },
+    createElement() {
+      return { type: "", className: "", textContent: "", addEventListener() {} };
+    }
+  };
+  await fillApi.approveAndFill({ vault: checkoutVault, pin: "123456", cardId: checkoutSaved.id, cvv: "321", document: checkoutDoc, approved: true });
+  const pinInput = { value: "123456" };
+  const cvvInput = { value: "321" };
+  let replaced = null;
+  const fillButton = { className: "pill primary", ownerDocument: checkoutDoc, replaceWith(node) { replaced = node; } };
+  fillApi.finishApprovedFill({ pinInput, cvvInput, fillButton, approveLabel: "موافقة", onApprove() {} });
+  assert.equal(checkoutFields.number.value, REAL_PAN, "filled card number must survive approval reset");
+  assert.equal(checkoutFields.name.value, NAME);
+  assert.equal(pinInput.value, "");
+  assert.equal(cvvInput.value, "");
+  assert.equal(replaced.textContent, "موافقة");
+  await assert.rejects(() => checkoutVault.revealForFill(checkoutSaved.id), /vault_locked/);
+
+  const extensionVault = extensionVaultApi.createVault({ store: extensionVaultApi.memoryStore() });
+  const extensionSaved = await extensionVault.saveCard({ number: REAL_PAN, expiryMonth: 12, expiryYear: 2030, cardholderName: NAME, pin: "123456" });
+  await assert.rejects(() => extensionVault.revealForFill(extensionSaved.id), /vault_locked/);
 
   console.log("PASS device vault stores real cards encrypted, never stores CVV, fill stays local");
   console.log("PASS mada BINs are classified before Visa/Mastercard");
   console.log("PASS extension manifest loads fill.js before content.js and merchant fill works");
+  console.log("PASS checkout fill keeps field values and locks the vault after save");
 })().catch((error) => { console.error(error); process.exitCode = 1; });
