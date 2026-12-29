@@ -52,6 +52,52 @@ public sealed class CompositeCheckoutFiller(IOptions<RePayOptions> options, ILog
         if (sessions.TryRemove(paymentId, out var session)) await session.DisposeAsync();
     }
 
+    public async Task<BankChallengeLaunch?> TakeBankLaunchAsync(string paymentId)
+    {
+        await ExpireAsync(paymentId);
+        if (!sessions.TryGetValue(paymentId, out var session) || session.Launch is null || session.LaunchConsumed)
+            return null;
+        session.LaunchConsumed = true;
+        return session.Launch;
+    }
+
+    public bool LaunchTokenMatches(string paymentId, string? token) =>
+        sessions.TryGetValue(paymentId, out var session)
+        && !string.IsNullOrWhiteSpace(token)
+        && session.ExpiresAt > DateTimeOffset.UtcNow
+        && ConversationStore.WalletEqual(session.LaunchTokenHash, ConversationStore.WalletHash(token));
+
+    public async Task<CheckoutFillResult?> PollChallengeAsync(string paymentId, CancellationToken ct)
+    {
+        await ExpireAsync(paymentId);
+        if (!sessions.TryGetValue(paymentId, out var session)) return null;
+        if (session.Page is not null)
+        {
+            var classified = await ChromeCheckoutFiller.ClassifyAsync(session.Page, paymentId, null);
+            if (classified.Status == "needs_customer_action" && !string.IsNullOrWhiteSpace(session.Page.Url))
+            {
+                try
+                {
+                    var fresh = session.Page.Url.Split('#')[0];
+                    fresh = Regex.Replace(fresh, @"([?&])repayPoll=\d+", "$1").TrimEnd('?', '&');
+                    fresh += (fresh.Contains('?') ? "&" : "?") + "repayPoll=" + DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                    await session.Page.GotoAsync(fresh, new PageGotoOptions { WaitUntil = WaitUntilState.DOMContentLoaded });
+                    classified = await ChromeCheckoutFiller.ClassifyAsync(session.Page, paymentId, null);
+                }
+                catch (Exception) { }
+            }
+            return classified;
+        }
+        if (session.Http is not null && session.HtmlAction is not null)
+        {
+            using var response = await session.Http.GetAsync(session.HtmlAction, ct);
+            var body = await response.Content.ReadAsStringAsync(ct);
+            session.Html = body;
+            return HtmlFormCheckoutFiller.Classify(body, paymentId);
+        }
+        return null;
+    }
+
     public async ValueTask DisposeAsync()
     {
         foreach (var id in sessions.Keys) await CloseChallengeAsync(id);
@@ -74,6 +120,9 @@ internal sealed class LiveChallenge : IAsyncDisposable
     public HttpClient? Http { get; init; }
     public string? HtmlAction { get; init; }
     public string? Html { get; set; }
+    public BankChallengeLaunch? Launch { get; init; }
+    public string LaunchTokenHash { get; init; } = "";
+    public bool LaunchConsumed { get; set; }
 
     public async Task<CheckoutChallengeView> DescribeAsync(CancellationToken ct)
     {
@@ -201,6 +250,57 @@ internal static class ChallengeDetector
     }
 }
 
+internal static class BankChallengeCapture
+{
+    private static readonly HashSet<string> CardFields = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "cardnumber", "cardNumber", "card_number", "pan", "cvv", "cvc", "csc", "cardholder", "expiry"
+    };
+
+    public static async Task<BankChallengeLaunch?> FromPageAsync(IPage page)
+    {
+        var html = await page.ContentAsync();
+        var captured = FromHtml(html, page.Url);
+        if (captured is not null) return captured;
+        foreach (var frame in page.Frames)
+        {
+            if (string.IsNullOrWhiteSpace(frame.Url) || frame.Url == "about:blank") continue;
+            if (ChallengeDetector.LooksLikeChallenge(frame.Url, ""))
+                return new BankChallengeLaunch("GET", frame.Url, new Dictionary<string, string>());
+        }
+        return string.IsNullOrWhiteSpace(page.Url) ? null : new BankChallengeLaunch("GET", page.Url, new Dictionary<string, string>());
+    }
+
+    public static BankChallengeLaunch? FromHtml(string html, string baseUrl)
+    {
+        var form = Regex.Match(html, "<form\\b[^>]*>.*?</form>", RegexOptions.IgnoreCase | RegexOptions.Singleline);
+        if (form.Success && Regex.IsMatch(form.Value, "creq|pareq|threeDSSessionData|name=['\"]md['\"]|termurl", RegexOptions.IgnoreCase))
+        {
+            var action = Attr(form.Value, "action") ?? baseUrl;
+            if (Uri.TryCreate(new Uri(baseUrl), action, out var absolute)) action = absolute.ToString();
+            var method = (Attr(form.Value, "method") ?? "post").Equals("get", StringComparison.OrdinalIgnoreCase) ? "GET" : "POST";
+            var fields = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            foreach (Match input in Regex.Matches(form.Value, "<input\\b[^>]*>", RegexOptions.IgnoreCase))
+            {
+                var name = Attr(input.Value, "name");
+                if (string.IsNullOrWhiteSpace(name) || CardFields.Contains(name)) continue;
+                fields[name] = Attr(input.Value, "value") ?? "";
+            }
+            return new BankChallengeLaunch(method, action, fields);
+        }
+        var iframe = Regex.Match(html, "<iframe\\b[^>]*src=['\"]([^'\"]+)['\"]", RegexOptions.IgnoreCase);
+        if (iframe.Success && Uri.TryCreate(new Uri(baseUrl), iframe.Groups[1].Value, out var frameUrl))
+            return new BankChallengeLaunch("GET", frameUrl.ToString(), new Dictionary<string, string>());
+        return null;
+    }
+
+    private static string? Attr(string tag, string name)
+    {
+        var match = Regex.Match(tag, name + "\\s*=\\s*['\"]([^'\"]*)['\"]", RegexOptions.IgnoreCase);
+        return match.Success ? WebUtility.HtmlDecode(match.Groups[1].Value) : null;
+    }
+}
+
 internal static class ChromeCheckoutFiller
 {
     public static async Task<CheckoutFillResult> FillAsync(CheckoutFillRequest request, ConcurrentDictionary<string, LiveChallenge> sessions, CancellationToken ct)
@@ -249,16 +349,19 @@ internal static class ChromeCheckoutFiller
             var classified = await ClassifyAsync(page, request.PaymentId, request.Pan);
             if (classified.Status == "needs_customer_action")
             {
+                var token = ConversationStore.NewWalletToken();
                 var session = new LiveChallenge
                 {
                     PaymentId = request.PaymentId,
                     ExpiresAt = DateTimeOffset.UtcNow + WalletCardVaultRules.ChallengeLifetime,
                     Playwright = playwright,
                     Browser = browser,
-                    Page = page
+                    Page = page,
+                    Launch = await BankChallengeCapture.FromPageAsync(page),
+                    LaunchTokenHash = ConversationStore.WalletHash(token)
                 };
                 sessions[request.PaymentId] = session;
-                return classified with { Challenge = await session.DescribeAsync(ct) };
+                return classified with { Challenge = await session.DescribeAsync(ct), LaunchToken = token };
             }
             await browser.CloseAsync(); playwright.Dispose();
             return classified;
@@ -275,14 +378,17 @@ internal static class ChromeCheckoutFiller
         var body = await page.ContentAsync();
         if (pan is not null && body.Contains(pan, StringComparison.Ordinal))
             return new CheckoutFillResult(false, "checkout_echoed_card");
-        if (ChallengeDetector.LooksLikeChallenge(page.Url, body) || await HasChallengeFrameAsync(page))
-            return new CheckoutFillResult(false, "needs_customer_action");
         var completed = body.Contains("paid", StringComparison.OrdinalIgnoreCase)
             || body.Contains("success", StringComparison.OrdinalIgnoreCase)
             || body.Contains("تم الدفع", StringComparison.Ordinal)
             || page.Url.Contains("success", StringComparison.OrdinalIgnoreCase)
             || page.Url.Contains("receipt", StringComparison.OrdinalIgnoreCase);
-        return new CheckoutFillResult(completed, completed ? "filled" : "checkout_not_confirmed");
+        if (completed) return new CheckoutFillResult(true, "filled");
+        if (body.Contains("declined", StringComparison.OrdinalIgnoreCase) || body.Contains("failed", StringComparison.OrdinalIgnoreCase))
+            return new CheckoutFillResult(false, "failed");
+        if (ChallengeDetector.LooksLikeChallenge(page.Url, body) || await HasChallengeFrameAsync(page))
+            return new CheckoutFillResult(false, "needs_customer_action");
+        return new CheckoutFillResult(false, "checkout_not_confirmed");
     }
 
     public static async Task FillIfPresent(IPage page, string[] selectors, string value)
@@ -448,16 +554,19 @@ internal static class HtmlFormCheckoutFiller
         if (classified.Status == "needs_customer_action")
         {
             var next = FormAction(body, postUrl);
+            var token = ConversationStore.NewWalletToken();
             var session = new LiveChallenge
             {
                 PaymentId = request.PaymentId,
                 ExpiresAt = DateTimeOffset.UtcNow + WalletCardVaultRules.ChallengeLifetime,
                 Http = http,
                 HtmlAction = next,
-                Html = body
+                Html = body,
+                Launch = BankChallengeCapture.FromHtml(body, next),
+                LaunchTokenHash = ConversationStore.WalletHash(token)
             };
             sessions[request.PaymentId] = session;
-            return classified with { Challenge = await session.DescribeAsync(ct) };
+            return classified with { Challenge = await session.DescribeAsync(ct), LaunchToken = token };
         }
         http.Dispose();
         return classified;

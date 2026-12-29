@@ -19,6 +19,16 @@ public static class VaultCardCrypto
         catch (FormatException) { return null; }
     }
 
+    public static string Fingerprint(byte[] kek, string pan)
+    {
+        var key = HKDF.DeriveKey(HashAlgorithmName.SHA256, kek, 32, info: "repay-wallet-card-fingerprint-v1"u8.ToArray());
+        try
+        {
+            return Convert.ToHexStringLower(HMACSHA256.HashData(key, Encoding.UTF8.GetBytes(pan)));
+        }
+        finally { CryptographicOperations.ZeroMemory(key); }
+    }
+
     public static (byte[] WrappedDek, byte[] DekNonce, byte[] DekTag, byte[] Nonce, byte[] Ciphertext, byte[] Tag)
         Seal(byte[] kek, string ownerId, string cardId, string pan, int month, int year, string name)
     {

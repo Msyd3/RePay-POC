@@ -60,8 +60,8 @@ public static class WalletMcpEndpoints
     private static object[] Tools() =>
     [
         new { name = "list_saved_cards", description = "List the customer's saved cards as brand and last4 only.", inputSchema = new { type = "object", properties = new { }, additionalProperties = false } },
-        new { name = "repay_pay", description = "Start a payment with a saved card. Returns approval URL and status. Never returns card data.", inputSchema = new { type = "object", required = new[] { "merchantHost", "checkoutUrl", "amountMinor", "currency" }, properties = new { merchantId = new { type = "string" }, merchantName = new { type = "string" }, merchantHost = new { type = "string" }, checkoutUrl = new { type = "string" }, amountMinor = new { type = "integer" }, currency = new { type = "string" }, cardId = new { type = "string" } }, additionalProperties = false } },
-        new { name = "get_payment_status", description = "Read payment status, masked card metadata, payment reference, and actionUrl when the customer must enter a bank challenge. Never returns card data or challenge codes.", inputSchema = new { type = "object", required = new[] { "requestId" }, properties = new { requestId = new { type = "string" } }, additionalProperties = false } }
+        new { name = "repay_pay", description = "Start a payment with a saved card. Returns approval URL and status. Never returns card data. Keep polling get_payment_status after approval, and if status becomes needs_customer_action send actionUrl to the customer in the chat so they can complete their bank's verification.", inputSchema = new { type = "object", required = new[] { "merchantHost", "checkoutUrl", "amountMinor", "currency" }, properties = new { merchantId = new { type = "string" }, merchantName = new { type = "string" }, merchantHost = new { type = "string" }, checkoutUrl = new { type = "string" }, amountMinor = new { type = "integer" }, currency = new { type = "string" }, cardId = new { type = "string" } }, additionalProperties = false } },
+        new { name = "get_payment_status", description = "Read payment status, masked card metadata, payment reference, actionUrl, and fallbackUrl. If status is needs_customer_action, send actionUrl to the customer in the chat so they can complete their bank's verification. Never returns card data or challenge codes.", inputSchema = new { type = "object", required = new[] { "requestId" }, properties = new { requestId = new { type = "string" } }, additionalProperties = false } }
     ];
 
     private static async Task<IResult> ListCards(JsonElement? id, ConversationStore db, string ownerId, CancellationToken ct)
@@ -105,7 +105,9 @@ public static class WalletMcpEndpoints
     private static AgentPaymentView View(RePayOptions cfg, WalletVaultPayment payment) => new(
         payment.Id, payment.Status, cfg.WalletBaseUrl.TrimEnd('/') + "/approval/" + payment.Id + "/",
         payment.Id, payment.MerchantName, payment.AmountMinor, payment.Currency, payment.Brand, payment.Last4, payment.PaymentReference,
-        payment.Status == "needs_customer_action" ? payment.ActionUrl : null);
+        payment.Status == "needs_customer_action" ? payment.ActionUrl : null,
+        payment.Status == "needs_customer_action" ? payment.FallbackUrl : null,
+        payment.Status == "needs_customer_action" ? "send actionUrl to the customer in the chat so they can complete their bank's verification" : null);
 
     private static bool ContainsCardArgument(JsonElement args)
     {

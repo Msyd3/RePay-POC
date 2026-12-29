@@ -53,7 +53,8 @@ public static class WalletCardVaultEndpoints
             }
             if (year is > 0 and < 100) year += 2000;
             var saved = await db.SaveWalletVaultCardAsync(owner.UserId!, key, pan, month, year, (input.CardholderName ?? "").Trim(), DateTimeOffset.UtcNow, ct);
-            return saved is null ? Results.BadRequest(new { status = "invalid_card" }) : Results.Ok(Masked(saved));
+            if (saved.Status == "card_already_registered") return Results.Json(new { error = "card_already_registered" }, statusCode: 409);
+            return saved.Card is null ? Results.BadRequest(new { status = "invalid_card" }) : Results.Ok(Masked(saved.Card));
         }).RequireRateLimiting("wallet-auth");
 
         app.MapDelete("/api/wallet/vault/cards/{id}", async (string id, HttpContext ctx, IOptions<RePayOptions> options, ConversationStore db, CancellationToken ct) =>

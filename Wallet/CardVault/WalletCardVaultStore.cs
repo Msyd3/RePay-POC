@@ -13,12 +13,13 @@ public sealed partial class ConversationStore
                 id TEXT PRIMARY KEY, user_id TEXT NOT NULL, brand TEXT NOT NULL, last4 TEXT NOT NULL,
                 expiry_month INTEGER NOT NULL, expiry_year INTEGER NOT NULL,
                 wrapped_dek TEXT NOT NULL, dek_nonce TEXT NOT NULL, dek_tag TEXT NOT NULL,
-                nonce TEXT NOT NULL, ciphertext TEXT NOT NULL, tag TEXT NOT NULL, created_at TEXT NOT NULL
+                nonce TEXT NOT NULL, ciphertext TEXT NOT NULL, tag TEXT NOT NULL, fingerprint TEXT, created_at TEXT NOT NULL
             )
             """;
         await cmd.ExecuteNonQueryAsync();
         cmd.CommandText = $"CREATE INDEX IF NOT EXISTS repay_wallet_vault_cards_owner ON {SchemaPrefix}repay_wallet_vault_cards(user_id)";
         await cmd.ExecuteNonQueryAsync();
+        await EnsureCardFingerprintAsync(db);
         cmd.CommandText = $"""
             CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_wallet_vault_payments (
                 id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, card_id TEXT NOT NULL, merchant_host TEXT NOT NULL,
@@ -37,27 +38,33 @@ public sealed partial class ConversationStore
         await cmd.ExecuteNonQueryAsync();
     }
 
-    public async Task<WalletVaultCard?> SaveWalletVaultCardAsync(string ownerId, byte[] kek, string pan, int month, int year, string name, DateTimeOffset now, CancellationToken ct)
+    public async Task<(WalletVaultCard? Card, string Status)> SaveWalletVaultCardAsync(string ownerId, byte[] kek, string pan, int month, int year, string name, DateTimeOffset now, CancellationToken ct)
     {
+        pan = VaultCardCrypto.Digits(pan);
         if (!Guid.TryParse(ownerId, out _) || !VaultCardCrypto.Luhn(pan) || month is < 1 or > 12
             || year < now.Year || year > now.Year + 20 || !WalletCardVaultRules.ValidCardholder(name))
-            return null;
+            return (null, "invalid_card");
         var id = Guid.NewGuid().ToString("N");
         var brand = VaultCardCrypto.Brand(pan);
         var last4 = pan[^4..];
         var sealedCard = VaultCardCrypto.Seal(kek, ownerId, id, pan, month, year, name);
         await using var db = CreateConnection(); await db.OpenAsync(ct); await using var tx = await db.BeginTransactionAsync(ct);
         if (!await LockWalletAccountAsync(db, tx, ownerId, ct) || await PendingDeletionAsync(db, tx, ownerId, ct) is not null)
-            return null;
+            return (null, "invalid_card");
+        var fingerprint = VaultCardCrypto.Fingerprint(kek, pan);
         await using var cmd = db.CreateCommand(); cmd.Transaction = tx;
+        cmd.CommandText = $"SELECT 1 FROM {SchemaPrefix}repay_wallet_vault_cards WHERE fingerprint=@fingerprint";
+        Add(cmd, "fingerprint", fingerprint);
+        if (await cmd.ExecuteScalarAsync(ct) is not null) return (null, "card_already_registered");
+        cmd.Parameters.Clear();
         cmd.CommandText = $"SELECT COUNT(*) FROM {SchemaPrefix}repay_wallet_vault_cards WHERE user_id=@owner";
         Add(cmd, "owner", ownerId);
-        if (Convert.ToInt32(await cmd.ExecuteScalarAsync(ct)) >= WalletCardVaultRules.MaxCards) return null;
+        if (Convert.ToInt32(await cmd.ExecuteScalarAsync(ct)) >= WalletCardVaultRules.MaxCards) return (null, "invalid_card");
         cmd.Parameters.Clear();
         cmd.CommandText = $"""
             INSERT INTO {SchemaPrefix}repay_wallet_vault_cards
-              (id,user_id,brand,last4,expiry_month,expiry_year,wrapped_dek,dek_nonce,dek_tag,nonce,ciphertext,tag,created_at)
-            VALUES (@id,@owner,@brand,@last4,@month,@year,@wrapped,@dnonce,@dtag,@nonce,@cipher,@tag,@now)
+              (id,user_id,brand,last4,expiry_month,expiry_year,wrapped_dek,dek_nonce,dek_tag,nonce,ciphertext,tag,fingerprint,created_at)
+            VALUES (@id,@owner,@brand,@last4,@month,@year,@wrapped,@dnonce,@dtag,@nonce,@cipher,@tag,@fingerprint,@now)
             """;
         Add(cmd, "id", id); Add(cmd, "owner", ownerId); Add(cmd, "brand", brand); Add(cmd, "last4", last4);
         Add(cmd, "month", month); Add(cmd, "year", year);
@@ -67,12 +74,58 @@ public sealed partial class ConversationStore
         Add(cmd, "nonce", Convert.ToBase64String(sealedCard.Nonce));
         Add(cmd, "cipher", Convert.ToBase64String(sealedCard.Ciphertext));
         Add(cmd, "tag", Convert.ToBase64String(sealedCard.Tag));
+        Add(cmd, "fingerprint", fingerprint);
         Add(cmd, "now", WalletTime(now));
-        await cmd.ExecuteNonQueryAsync(ct);
+        try { await cmd.ExecuteNonQueryAsync(ct); }
+        catch (DbException ex) when (IsUniqueViolation(ex))
+        {
+            await tx.RollbackAsync(ct);
+            return (null, "card_already_registered");
+        }
         await AppendWalletAuditAsync(db, tx, ownerId, "vault.card.saved", now, ct);
         await tx.CommitAsync(ct);
-        return new WalletVaultCard(id, brand, last4, month, year);
+        return (new WalletVaultCard(id, brand, last4, month, year), "saved");
     }
+
+    private async Task EnsureCardFingerprintAsync(DbConnection db)
+    {
+        try
+        {
+            await using var alter = db.CreateCommand();
+            alter.CommandText = $"ALTER TABLE {SchemaPrefix}repay_wallet_vault_cards ADD COLUMN IF NOT EXISTS fingerprint TEXT";
+            await alter.ExecuteNonQueryAsync();
+        }
+        catch (DbException) { }
+        var kek = VaultCardCrypto.ParseKey(options.Value.WalletCardVaultKey);
+        if (kek is not null)
+        {
+            var pending = new List<(string Id, string Owner, string Wrapped, string DekNonce, string DekTag, string Nonce, string Cipher, string Tag)>();
+            await using (var read = db.CreateCommand())
+            {
+                read.CommandText = $"SELECT id,user_id,wrapped_dek,dek_nonce,dek_tag,nonce,ciphertext,tag FROM {SchemaPrefix}repay_wallet_vault_cards WHERE fingerprint IS NULL OR fingerprint=''";
+                await using var r = await read.ExecuteReaderAsync();
+                while (await r.ReadAsync())
+                    pending.Add((r.GetString(0), r.GetString(1), r.GetString(2), r.GetString(3), r.GetString(4), r.GetString(5), r.GetString(6), r.GetString(7)));
+            }
+            foreach (var row in pending)
+            {
+                try
+                {
+                    var opened = VaultCardCrypto.Open(kek, row.Owner, row.Id, Convert.FromBase64String(row.Wrapped), Convert.FromBase64String(row.DekNonce), Convert.FromBase64String(row.DekTag), Convert.FromBase64String(row.Nonce), Convert.FromBase64String(row.Cipher), Convert.FromBase64String(row.Tag));
+                    await using var update = db.CreateCommand();
+                    update.CommandText = $"UPDATE {SchemaPrefix}repay_wallet_vault_cards SET fingerprint=@fingerprint WHERE id=@id AND (fingerprint IS NULL OR fingerprint='')";
+                    Add(update, "fingerprint", VaultCardCrypto.Fingerprint(kek, opened.Pan));
+                    Add(update, "id", row.Id);
+                    await update.ExecuteNonQueryAsync();
+                }
+                catch (CryptographicException) { }
+            }
+        }
+        await using var index = db.CreateCommand();
+        index.CommandText = $"CREATE UNIQUE INDEX IF NOT EXISTS repay_wallet_vault_cards_fingerprint ON {SchemaPrefix}repay_wallet_vault_cards(fingerprint)";
+        await index.ExecuteNonQueryAsync();
+    }
+
 
     public async Task<IReadOnlyList<WalletVaultCard>> ListWalletVaultCardsAsync(string ownerId, CancellationToken ct)
     {
@@ -211,7 +264,8 @@ public sealed partial class ConversationStore
                 r.IsDBNull(12) ? "Card" : r.GetString(12), r.IsDBNull(13) ? "" : r.GetString(13), r.IsDBNull(14) ? null : r.GetString(14),
                 r.FieldCount > 15 && !r.IsDBNull(15) ? r.GetString(15) : null,
                 r.FieldCount > 16 && !r.IsDBNull(16) ? Convert.ToInt32(r.GetValue(16)) != 0 : null,
-                challengeExpires);
+                challengeExpires,
+                status == "needs_customer_action" ? options.Value.WalletBaseUrl.TrimEnd('/') + "/approval/" + id + "/verify/" : null);
         }
         if (payment.Status == "failed" && payment.ChallengeExpiresAt is { } expired && expired <= now)
             await MarkWalletVaultPaymentAsync(ownerId, id, "failed", null, now, ct);
