@@ -177,6 +177,84 @@ internal static class WalletCardVaultChecks
             check(body.Contains("filled") && body.Contains("pay_") && !body.Contains(Pan), "MCP payment status returns reference without PAN");
         }
 
+        string deleteCardId;
+        using (var save = WalletPost("/api/wallet/vault/cards", session, csrf, new { cardholderName = "Test User", number = Pan, expiry = "12/30" }))
+        using (var response = await client.SendAsync(save))
+        {
+            var body = await response.Content.ReadAsStringAsync();
+            check(response.IsSuccessStatusCode, "A second card can be saved for deletion checks");
+            deleteCardId = JsonDocument.Parse(body).RootElement.GetProperty("id").GetString()!;
+        }
+
+        string pendingId, pendingVersion, pendingMerchant;
+        using (var pay = await McpCall(client, grant, "repay_pay", new { merchantHost = "127.0.0.1", checkoutUrl = merchantAddress + "/pay", amountMinor = 1500, currency = "SAR", cardId = deleteCardId, merchantName = "Delete Shop" }))
+        {
+            var body = await pay.Content.ReadAsStringAsync();
+            check(body.Contains("pending"), "MCP can start a payment against the card that will be deleted");
+            pendingId = JsonDocument.Parse(body).RootElement.GetProperty("result").GetProperty("structuredContent").GetProperty("requestId").GetString()!;
+        }
+        using (var quote = WalletGet("/api/wallet/approvals/" + pendingId, session))
+        using (var response = await client.SendAsync(quote))
+        {
+            var parsed = JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement;
+            pendingVersion = parsed.GetProperty("quoteVersion").GetString()!;
+            pendingMerchant = parsed.GetProperty("merchantId").GetString()!;
+        }
+
+        using (var noCsrf = WalletDelete("/api/wallet/vault/cards/" + deleteCardId, session, csrf: null))
+        using (var response = await client.SendAsync(noCsrf))
+            check(response.StatusCode == HttpStatusCode.Forbidden, "Delete card requires CSRF");
+
+        var otherPhone = "966500000189";
+        await using (var account = await db.OpenSessionAsync(otherPhone, default))
+        { account.State.Name = "سارة العتيبي"; await account.SaveAsync(default); }
+        var otherBrowser = ConversationStore.NewWalletToken();
+        var otherChallenge = ConversationStore.NewWalletToken();
+        var otherSession = ConversationStore.NewWalletToken();
+        check(await db.CreateWalletChallengeAsync(otherChallenge, otherPhone, otherBrowser, "123456", DateTimeOffset.UtcNow, default), "Other account challenge created");
+        check(await db.VerifyWalletChallengeAsync(otherChallenge, otherBrowser, "123456", otherSession, DateTimeOffset.UtcNow, default), "Other account session minted");
+        var otherCsrf = ConversationStore.WalletMac(otherSession, "wallet-csrf");
+        using (var foreign = WalletDelete("/api/wallet/vault/cards/" + deleteCardId, otherSession, otherCsrf))
+        using (var response = await client.SendAsync(foreign))
+            check(response.StatusCode == HttpStatusCode.NotFound, "Delete returns 404 when the card is not the signed-in user's");
+
+        using (var split = SplitDelete("/api/wallet/vault/cards/" + deleteCardId, session, csrf))
+        using (var response = await client.SendAsync(split))
+            check(response.StatusCode == HttpStatusCode.NoContent, "Split frontend can delete its own card with Bearer, Origin, and CSRF");
+
+        await using (var verify = new Npgsql.NpgsqlConnection(pg))
+        {
+            await verify.OpenAsync();
+            await using var cmd = verify.CreateCommand();
+            cmd.CommandText = "SELECT COUNT(*) FROM repay_wallet_vault_cards WHERE id=@id";
+            cmd.Parameters.AddWithValue("id", deleteCardId);
+            check(Convert.ToInt32(await cmd.ExecuteScalarAsync()) == 0, "Delete removes the encrypted card row and wrapped data key");
+        }
+
+        using (var list = WalletGet("/api/wallet/vault/cards", session))
+        using (var response = await client.SendAsync(list))
+        {
+            var body = await response.Content.ReadAsStringAsync();
+            check(!body.Contains(deleteCardId), "Deleted card is gone from the wallet card list");
+        }
+        using (var cards = await McpCall(client, grant, "list_saved_cards", new { }))
+        {
+            var body = await cards.Content.ReadAsStringAsync();
+            check(!body.Contains(deleteCardId), "Deleted card is gone from MCP list_saved_cards");
+        }
+        using (var statusPay = await McpCall(client, grant, "get_payment_status", new { requestId = pendingId }))
+        {
+            var body = await statusPay.Content.ReadAsStringAsync();
+            check(body.Contains("denied") && !body.Contains("\"status\":\"pending\""), "Deleting a card invalidates its pending MCP payment");
+        }
+        using (var approve = WalletPost("/api/wallet/approvals/" + pendingId + "/decision", session, csrf, new { merchantId = pendingMerchant, amountMinor = 1500, currency = "SAR", quoteVersion = pendingVersion, decision = "approve" }))
+        using (var response = await client.SendAsync(approve))
+            check(response.StatusCode == HttpStatusCode.Conflict, "Pending approval cannot be accepted after its card is deleted");
+
+        using (var missing = WalletDelete("/api/wallet/vault/cards/" + deleteCardId, session, csrf))
+        using (var response = await client.SendAsync(missing))
+            check(response.StatusCode == HttpStatusCode.NotFound, "Deleting an already removed card returns 404");
+
         var joined = string.Join('\n', logs.Lines);
         check(!joined.Contains(Pan) && !joined.Contains("\"cvv\""), "Server logs never contain PAN or CVV");
         await app.StopAsync();
@@ -219,6 +297,26 @@ internal static class WalletCardVaultChecks
         var request = new HttpRequestMessage(HttpMethod.Get, path);
         request.Headers.Host = "wallet.repay.sa";
         request.Headers.TryAddWithoutValidation("Cookie", WalletSecurity.Cookie + "=" + session);
+        return request;
+    }
+
+    private static HttpRequestMessage WalletDelete(string path, string session, string? csrf)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Delete, path);
+        request.Headers.Host = "wallet.repay.sa";
+        request.Headers.TryAddWithoutValidation("Origin", "https://wallet.repay.sa");
+        request.Headers.TryAddWithoutValidation("Cookie", WalletSecurity.Cookie + "=" + session);
+        if (csrf is not null) request.Headers.TryAddWithoutValidation("X-CSRF-Token", csrf);
+        return request;
+    }
+
+    private static HttpRequestMessage SplitDelete(string path, string session, string csrf)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Delete, path);
+        request.Headers.Host = "repay-whatsapp-gateway-xtnyng.tarout.app";
+        request.Headers.TryAddWithoutValidation("Origin", "https://wallet.repay.sa");
+        request.Headers.Authorization = new("Bearer", session);
+        request.Headers.TryAddWithoutValidation("X-CSRF-Token", csrf);
         return request;
     }
 

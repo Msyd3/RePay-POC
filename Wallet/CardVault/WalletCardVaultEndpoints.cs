@@ -56,6 +56,15 @@ public static class WalletCardVaultEndpoints
             return saved is null ? Results.BadRequest(new { status = "invalid_card" }) : Results.Ok(Masked(saved));
         }).RequireRateLimiting("wallet-auth");
 
+        app.MapDelete("/api/wallet/vault/cards/{id}", async (string id, HttpContext ctx, IOptions<RePayOptions> options, ConversationStore db, CancellationToken ct) =>
+        {
+            ctx.Response.Headers.CacheControl = "no-store";
+            var owner = await OwnerAsync(ctx, options.Value, db, ct, csrf: true);
+            if (owner.Result is not null) return owner.Result;
+            return await db.DeleteWalletVaultCardAsync(owner.UserId!, id, DateTimeOffset.UtcNow, ct)
+                ? Results.NoContent() : Results.NotFound();
+        }).RequireRateLimiting("wallet-auth");
+
         app.MapPost("/api/wallet/vault/agent-grant", async (HttpContext ctx, IOptions<RePayOptions> options, ConversationStore db, CancellationToken ct) =>
         {
             ctx.Response.Headers.CacheControl = "no-store";

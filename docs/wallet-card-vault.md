@@ -34,6 +34,14 @@ Response:
 `GET /api/wallet/vault/cards` returns `{ "cards": [ masked cards ] }`.
 `GET /api/wallet/vault/status` returns `{ "enabled", "storesCvv": false, "mcp" }`.
 
+## Delete card
+
+`DELETE /api/wallet/vault/cards/{id}`
+
+Same auth as add-card. Success is `204`. A missing card, or a card that belongs to another account, is `404`. Missing CSRF is `403`.
+
+Delete removes the encrypted card row and its wrapped data key. Pending payments and approvals that reference that card are marked denied, so they cannot be approved or filled. `list_saved_cards` no longer returns the card.
+
 ## MCP
 
 `POST /mcp` JSON-RPC 2.0.
@@ -74,7 +82,7 @@ Works today for checkout pages with standard card inputs. Per-merchant work is s
 The separate frontend is not edited here. Its existing screens need:
 
 1. Add card: when vault status `enabled` is true, collect name, number, expiry on the existing add-card screen and `POST /api/wallet/vault/cards`. Do not send CVV. Show returned `brand`/`last4`.
-2. Cards list: `GET /api/wallet/vault/cards`.
+2. Cards list: `GET /api/wallet/vault/cards`. Delete control: `DELETE /api/wallet/vault/cards/{id}` with the same session, Origin, and CSRF as add-card. Success is `204`.
 3. Approval page `/approval/{id}`: `GET /api/wallet/approvals/{id}`, then Approve/Deny `POST /api/wallet/approvals/{id}/decision` with the quote fields above.
 4. Allow those routes in the frontend API client. Split frontend must send Bearer session, Origin, and CSRF.
 5. Agent grant, if the wallet UI starts an agent session: `POST /api/wallet/vault/agent-grant`.

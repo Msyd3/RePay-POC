@@ -87,6 +87,45 @@ public sealed partial class ConversationStore
         return cards;
     }
 
+    public async Task<bool> DeleteWalletVaultCardAsync(string ownerId, string cardId, DateTimeOffset now, CancellationToken ct)
+    {
+        if (!WalletSecurity.IsOpaqueReviewId(cardId)) return false;
+        await using var db = CreateConnection(); await db.OpenAsync(ct); await using var tx = await db.BeginTransactionAsync(ct);
+        if (!await LockWalletAccountAsync(db, tx, ownerId, ct) || await PendingDeletionAsync(db, tx, ownerId, ct) is not null)
+            return false;
+        await using var cmd = db.CreateCommand(); cmd.Transaction = tx;
+        cmd.CommandText = $"SELECT 1 FROM {SchemaPrefix}repay_wallet_vault_cards WHERE id=@id AND user_id=@owner";
+        Add(cmd, "id", cardId); Add(cmd, "owner", ownerId);
+        if (await cmd.ExecuteScalarAsync(ct) is null) return false;
+
+        cmd.Parameters.Clear();
+        cmd.CommandText = $"""
+            UPDATE {SchemaPrefix}repay_wallet_payment_approvals
+            SET status='denied', decided_at=@now
+            WHERE owner_id=@owner AND status IN ('pending','approved')
+              AND id IN (SELECT id FROM {SchemaPrefix}repay_wallet_vault_payments WHERE owner_id=@owner AND card_id=@id AND status='pending')
+            """;
+        Add(cmd, "now", WalletTime(now)); Add(cmd, "owner", ownerId); Add(cmd, "id", cardId);
+        await cmd.ExecuteNonQueryAsync(ct);
+
+        cmd.Parameters.Clear();
+        cmd.CommandText = $"""
+            UPDATE {SchemaPrefix}repay_wallet_vault_payments
+            SET status='denied', filled_at=@now
+            WHERE owner_id=@owner AND card_id=@id AND status='pending'
+            """;
+        Add(cmd, "now", WalletTime(now)); Add(cmd, "owner", ownerId); Add(cmd, "id", cardId);
+        await cmd.ExecuteNonQueryAsync(ct);
+
+        cmd.Parameters.Clear();
+        cmd.CommandText = $"DELETE FROM {SchemaPrefix}repay_wallet_vault_cards WHERE id=@id AND user_id=@owner";
+        Add(cmd, "id", cardId); Add(cmd, "owner", ownerId);
+        if (await cmd.ExecuteNonQueryAsync(ct) != 1) { await tx.RollbackAsync(ct); return false; }
+        await AppendWalletAuditAsync(db, tx, ownerId, "vault.card.deleted", now, ct);
+        await tx.CommitAsync(ct);
+        return true;
+    }
+
     public async Task<string> CreateWalletAgentGrantAsync(string ownerId, DateTimeOffset now, CancellationToken ct)
     {
         var grant = NewWalletToken();
@@ -151,7 +190,7 @@ public sealed partial class ConversationStore
                    a.quote_version,p.status,a.expires_at,c.brand,c.last4,p.payment_reference
             FROM {SchemaPrefix}repay_wallet_vault_payments p
             JOIN {SchemaPrefix}repay_wallet_payment_approvals a ON a.id=p.id AND a.owner_id=p.owner_id
-            JOIN {SchemaPrefix}repay_wallet_vault_cards c ON c.id=p.card_id AND c.user_id=p.owner_id
+            LEFT JOIN {SchemaPrefix}repay_wallet_vault_cards c ON c.id=p.card_id AND c.user_id=p.owner_id
             WHERE p.id=@id AND p.owner_id=@owner
               AND NOT EXISTS (SELECT 1 FROM {SchemaPrefix}repay_wallet_deletion_requests WHERE user_id=@owner)
             """;
@@ -163,7 +202,7 @@ public sealed partial class ConversationStore
         if (status == "pending" && expires <= now) status = "expired";
         return new WalletVaultPayment(r.GetString(0), r.GetString(1), r.GetString(2), r.GetString(3), r.GetString(4),
             r.GetString(5), r.GetString(6), r.GetInt64(7), r.GetString(8), r.GetString(9), status, expires,
-            r.GetString(12), r.GetString(13), r.IsDBNull(14) ? null : r.GetString(14));
+            r.IsDBNull(12) ? "Card" : r.GetString(12), r.IsDBNull(13) ? "" : r.GetString(13), r.IsDBNull(14) ? null : r.GetString(14));
     }
 
     public async Task<bool> DenyWalletVaultPaymentAsync(string ownerId, string id, WalletApprovalDecision decision, DateTimeOffset now, CancellationToken ct)
