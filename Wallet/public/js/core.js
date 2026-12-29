@@ -20,7 +20,7 @@ window.RePay = (() => {
   const split = location.origin === "https://wallet.repay.sa";
   const splitOrigin = "https://repay-whatsapp-gateway-xtnyng.tarout.app";
   const tokenPattern = /^[0-9a-f]{64}$/;
-  const splitRoutes = /^\/api\/(?:session|profile|auth\/(?:logout|register|otp\/(?:request|resend|verify))|wallet\/(?:test-cards(?:\/remove)?|transfer-reviews\/[0-9a-f]{32}(?:\/acknowledge)?|vault\/(?:status|cards(?:\/[a-f0-9]{32})?|agent-grant)|approvals\/[a-f0-9]{32}(?:\/decision)?))$/;
+  const splitRoutes = /^\/api\/(?:session|profile|auth\/(?:logout|register|otp\/(?:request|resend|verify))|wallet\/(?:test-cards(?:\/remove)?|transfer-reviews\/[0-9a-f]{32}(?:\/acknowledge)?|vault\/(?:status|cards(?:\/[a-f0-9]{32})?|agent-grant)|approvals\/[a-f0-9]{32}(?:\/decision|\/challenge)?))$/;
   let access = null, csrf = null, bootstrap = null, verified = false, deadline = 0, sessionTimer = null;
   const reset = () => { if(sessionTimer!==null)window.clearTimeout?.(sessionTimer);sessionTimer=null;access=null;csrf=null;bootstrap=null;verified=false;deadline=0; };
   const expire = () => { reset();window.dispatchEvent?.(new Event("repay-session-expired")); };

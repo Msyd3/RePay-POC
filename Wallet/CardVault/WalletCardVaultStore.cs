@@ -22,11 +22,13 @@ public sealed partial class ConversationStore
         cmd.CommandText = $"""
             CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_wallet_vault_payments (
                 id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, card_id TEXT NOT NULL, merchant_host TEXT NOT NULL,
-                checkout_url TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('pending','filled','failed','denied')),
-                payment_reference TEXT, created_at TEXT NOT NULL, filled_at TEXT
+                checkout_url TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('pending','filled','failed','denied','needs_cvv','needs_customer_action')),
+                payment_reference TEXT, created_at TEXT NOT NULL, filled_at TEXT,
+                action_url TEXT, requires_cvv INTEGER, challenge_expires_at TEXT
             )
             """;
         await cmd.ExecuteNonQueryAsync();
+        await EnsureVaultPaymentColumnsAsync(db);
         cmd.CommandText = $"""
             CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_wallet_agent_grants (
                 token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires_at TEXT NOT NULL
@@ -187,7 +189,7 @@ public sealed partial class ConversationStore
         await using var db = CreateConnection(); await db.OpenAsync(ct); await using var cmd = db.CreateCommand();
         cmd.CommandText = $"""
             SELECT p.id,p.owner_id,p.card_id,a.merchant_id,a.merchant_name,p.merchant_host,p.checkout_url,a.amount_minor,a.currency,
-                   a.quote_version,p.status,a.expires_at,c.brand,c.last4,p.payment_reference
+                   a.quote_version,p.status,a.expires_at,c.brand,c.last4,p.payment_reference,p.action_url,p.requires_cvv,p.challenge_expires_at
             FROM {SchemaPrefix}repay_wallet_vault_payments p
             JOIN {SchemaPrefix}repay_wallet_payment_approvals a ON a.id=p.id AND a.owner_id=p.owner_id
             LEFT JOIN {SchemaPrefix}repay_wallet_vault_cards c ON c.id=p.card_id AND c.user_id=p.owner_id
@@ -195,14 +197,25 @@ public sealed partial class ConversationStore
               AND NOT EXISTS (SELECT 1 FROM {SchemaPrefix}repay_wallet_deletion_requests WHERE user_id=@owner)
             """;
         Add(cmd, "id", id); Add(cmd, "owner", ownerId);
-        await using var r = await cmd.ExecuteReaderAsync(ct);
-        if (!await r.ReadAsync(ct)) return null;
-        var expires = DateTimeOffset.Parse(r.GetString(11));
-        var status = r.GetString(10);
-        if (status == "pending" && expires <= now) status = "expired";
-        return new WalletVaultPayment(r.GetString(0), r.GetString(1), r.GetString(2), r.GetString(3), r.GetString(4),
-            r.GetString(5), r.GetString(6), r.GetInt64(7), r.GetString(8), r.GetString(9), status, expires,
-            r.IsDBNull(12) ? "Card" : r.GetString(12), r.IsDBNull(13) ? "" : r.GetString(13), r.IsDBNull(14) ? null : r.GetString(14));
+        WalletVaultPayment? payment;
+        await using (var r = await cmd.ExecuteReaderAsync(ct))
+        {
+            if (!await r.ReadAsync(ct)) return null;
+            var expires = DateTimeOffset.Parse(r.GetString(11));
+            var status = r.GetString(10);
+            if (status == "pending" && expires <= now) status = "expired";
+            DateTimeOffset? challengeExpires = r.FieldCount > 17 && !r.IsDBNull(17) ? DateTimeOffset.Parse(r.GetString(17)) : null;
+            if (status == "needs_customer_action" && challengeExpires is { } until && until <= now) status = "failed";
+            payment = new WalletVaultPayment(r.GetString(0), r.GetString(1), r.GetString(2), r.GetString(3), r.GetString(4),
+                r.GetString(5), r.GetString(6), r.GetInt64(7), r.GetString(8), r.GetString(9), status, expires,
+                r.IsDBNull(12) ? "Card" : r.GetString(12), r.IsDBNull(13) ? "" : r.GetString(13), r.IsDBNull(14) ? null : r.GetString(14),
+                r.FieldCount > 15 && !r.IsDBNull(15) ? r.GetString(15) : null,
+                r.FieldCount > 16 && !r.IsDBNull(16) ? Convert.ToInt32(r.GetValue(16)) != 0 : null,
+                challengeExpires);
+        }
+        if (payment.Status == "failed" && payment.ChallengeExpiresAt is { } expired && expired <= now)
+            await MarkWalletVaultPaymentAsync(ownerId, id, "failed", null, now, ct);
+        return payment;
     }
 
     public async Task<bool> DenyWalletVaultPaymentAsync(string ownerId, string id, WalletApprovalDecision decision, DateTimeOffset now, CancellationToken ct)
@@ -237,23 +250,83 @@ public sealed partial class ConversationStore
         catch (CryptographicException) { return null; }
     }
 
-    public Task MarkWalletVaultPaymentAsync(string ownerId, string id, string status, string? reference, DateTimeOffset now, CancellationToken ct) =>
-        SetVaultPaymentStatusAsync(ownerId, id, status, reference, now, ct);
+    public Task MarkWalletVaultPaymentAsync(string ownerId, string id, string status, string? reference, DateTimeOffset now, CancellationToken ct,
+        string? actionUrl = null, bool? requiresCvv = null, DateTimeOffset? challengeExpiresAt = null) =>
+        SetVaultPaymentStatusAsync(ownerId, id, status, reference, now, ct, actionUrl, requiresCvv, challengeExpiresAt);
 
-    private async Task SetVaultPaymentStatusAsync(string ownerId, string id, string status, string? reference, DateTimeOffset now, CancellationToken ct)
+    public async Task<bool> ConsumeChallengeAsync(string ownerId, string id, DateTimeOffset now, CancellationToken ct)
     {
         await using var db = CreateConnection(); await db.OpenAsync(ct); await using var cmd = db.CreateCommand();
         cmd.CommandText = $"""
             UPDATE {SchemaPrefix}repay_wallet_vault_payments
-            SET status=@status, payment_reference=@ref, filled_at=@now
-            WHERE id=@id AND owner_id=@owner AND status='pending'
+            SET challenge_expires_at=@now
+            WHERE id=@id AND owner_id=@owner AND status='needs_customer_action'
+              AND (challenge_expires_at IS NULL OR challenge_expires_at>@now)
+            """;
+        Add(cmd, "now", WalletTime(now)); Add(cmd, "id", id); Add(cmd, "owner", ownerId);
+        return await cmd.ExecuteNonQueryAsync(ct) == 1;
+    }
+
+    private async Task SetVaultPaymentStatusAsync(string ownerId, string id, string status, string? reference, DateTimeOffset now, CancellationToken ct,
+        string? actionUrl = null, bool? requiresCvv = null, DateTimeOffset? challengeExpiresAt = null)
+    {
+        await using var db = CreateConnection(); await db.OpenAsync(ct); await using var cmd = db.CreateCommand();
+        cmd.CommandText = $"""
+            UPDATE {SchemaPrefix}repay_wallet_vault_payments
+            SET status=@status, payment_reference=@ref, filled_at=@now, action_url=@action, requires_cvv=@cvv, challenge_expires_at=@challenge
+            WHERE id=@id AND owner_id=@owner AND status IN ('pending','needs_cvv','needs_customer_action')
             """;
         Add(cmd, "status", status);
-        var referenceParameter = cmd.CreateParameter();
-        referenceParameter.ParameterName = "ref";
-        referenceParameter.Value = (object?)reference ?? DBNull.Value;
-        cmd.Parameters.Add(referenceParameter);
-        Add(cmd, "now", WalletTime(now)); Add(cmd, "id", id); Add(cmd, "owner", ownerId);
+        AddNullable(cmd, "ref", reference);
+        Add(cmd, "now", WalletTime(now));
+        AddNullable(cmd, "action", actionUrl);
+        var cvvParameter = cmd.CreateParameter();
+        cvvParameter.ParameterName = "cvv";
+        cvvParameter.Value = requiresCvv is null ? DBNull.Value : requiresCvv.Value ? 1 : 0;
+        cmd.Parameters.Add(cvvParameter);
+        AddNullable(cmd, "challenge", challengeExpiresAt is null ? null : WalletTime(challengeExpiresAt.Value));
+        Add(cmd, "id", id); Add(cmd, "owner", ownerId);
         await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    private async Task EnsureVaultPaymentColumnsAsync(DbConnection db)
+    {
+        foreach (var sql in new[]
+        {
+            $"ALTER TABLE {SchemaPrefix}repay_wallet_vault_payments ADD COLUMN IF NOT EXISTS action_url TEXT",
+            $"ALTER TABLE {SchemaPrefix}repay_wallet_vault_payments ADD COLUMN IF NOT EXISTS requires_cvv INTEGER",
+            $"ALTER TABLE {SchemaPrefix}repay_wallet_vault_payments ADD COLUMN IF NOT EXISTS challenge_expires_at TEXT"
+        })
+        {
+            try
+            {
+                await using var cmd = db.CreateCommand();
+                cmd.CommandText = sql;
+                await cmd.ExecuteNonQueryAsync();
+            }
+            catch (DbException) { }
+        }
+        if (!string.IsNullOrWhiteSpace(options.Value.DatabaseConnectionString))
+        {
+            try
+            {
+                await using var cmd = db.CreateCommand();
+                cmd.CommandText = $"""
+                    ALTER TABLE {SchemaPrefix}repay_wallet_vault_payments DROP CONSTRAINT IF EXISTS repay_wallet_vault_payments_status_check;
+                    ALTER TABLE {SchemaPrefix}repay_wallet_vault_payments ADD CONSTRAINT repay_wallet_vault_payments_status_check
+                      CHECK (status IN ('pending','filled','failed','denied','needs_cvv','needs_customer_action'))
+                    """;
+                await cmd.ExecuteNonQueryAsync();
+            }
+            catch (DbException) { }
+        }
+    }
+
+    private static void AddNullable(DbCommand cmd, string name, string? value)
+    {
+        var parameter = cmd.CreateParameter();
+        parameter.ParameterName = name;
+        parameter.Value = (object?)value ?? DBNull.Value;
+        cmd.Parameters.Add(parameter);
     }
 }

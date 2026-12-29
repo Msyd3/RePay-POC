@@ -1,6 +1,6 @@
 # Wallet card vault and MCP pay
 
-Cards are stored encrypted in the existing Tarout PostgreSQL database used by this repo. Each card gets its own data key. That data key is wrapped with `RePay__WalletCardVaultKey` from secret storage. The wrapping key is never stored in the database or in appsettings. CVV is never accepted or stored. PAN is never written to logs, MCP responses, or approval responses.
+Cards are stored encrypted in the existing Tarout PostgreSQL database used by this repo. Each card gets its own data key. That data key is wrapped with `RePay__WalletCardVaultKey` from secret storage. The wrapping key is never stored in the database or in appsettings. CVV is never stored. It may be sent once on approval, kept in memory for that fill, then cleared. PAN and CVV are never written to logs, MCP responses, or approval responses.
 
 ## Flags
 
@@ -55,18 +55,28 @@ Tools:
 
 1. `list_saved_cards` → `{ cards: [{ id, brand, last4, expiry }] }`
 2. `repay_pay` `{ merchantHost, checkoutUrl, amountMinor, currency, cardId?, merchantId?, merchantName? }` → `{ requestId, status: "pending", approvalUrl, approvalId, brand, last4, amountMinor, currency, merchantName }`
-3. `get_payment_status` `{ requestId }` → same shape plus `paymentReference` after fill
+3. `get_payment_status` `{ requestId }` → same shape plus `paymentReference` after fill. If the bank asks for a challenge, `status` is `needs_customer_action` and `actionUrl` is `https://wallet.repay.sa/approval/{id}/verify/`.
 
-The agent never receives PAN or CVV. Card data in tool arguments is rejected.
+The agent never receives PAN, CVV, or challenge codes. Card data in tool arguments is rejected.
 
 ## Approval hook
 
 Existing page: `/approval/{id}` (`/summary?id=` redirects there).
 
-- `GET /api/wallet/approvals/{id}` returns merchant, amount, currency, quoteVersion, status, brand, last4.
-- `POST /api/wallet/approvals/{id}/decision` with `{ merchantId, amountMinor, currency, quoteVersion, decision: "approve"|"deny" }`.
+- `GET /api/wallet/approvals/{id}` returns merchant, amount, currency, quoteVersion, status, brand, last4, optional `requiresCvv`, and `actionUrl` when a challenge is waiting.
+- `POST /api/wallet/approvals/{id}/decision` with `{ merchantId, amountMinor, currency, quoteVersion, decision: "approve"|"deny", cvv? }`. `cvv` is optional, 3 or 4 digits, used only for that fill, and never returned.
 
-On approve the vault decrypts the card, fills the merchant checkout URL, submits, and returns only status and a payment reference. The approval is single-use, bound to merchant + amount, and expires in 5 minutes.
+On approve the vault decrypts the card, fills the merchant checkout URL, submits, and returns only status and a payment reference. If the merchant page has a required CVV field and none was supplied, status becomes `needs_cvv` and the form is not submitted. The customer can approve again with `cvv`. The approval is bound to merchant + amount and expires in 5 minutes.
+
+## Bank challenge
+
+If checkout submit lands on 3DS, ACS, OTP, or another verification step, the filler keeps that browser session for 5 minutes and sets status `needs_customer_action`.
+
+- `GET /api/wallet/approvals/{id}/challenge` returns `{ type, prompt, fields, screenshotDataUrl? }` with no card data.
+- `POST /api/wallet/approvals/{id}/challenge` with `{ code }` or `{ fields }` types the value into the live challenge and continues. Same session, ownership, and CSRF rules as the decision endpoint. The submit is single-use. Success returns payment status only.
+- If the session expires, the payment becomes `failed` and the browser is closed.
+
+The verify page is `/approval/{id}/verify/`.
 
 ## Checkout fill today
 
@@ -83,6 +93,6 @@ The separate frontend is not edited here. Its existing screens need:
 
 1. Add card: when vault status `enabled` is true, collect name, number, expiry on the existing add-card screen and `POST /api/wallet/vault/cards`. Do not send CVV. Show returned `brand`/`last4`.
 2. Cards list: `GET /api/wallet/vault/cards`. Delete control: `DELETE /api/wallet/vault/cards/{id}` with the same session, Origin, and CSRF as add-card. Success is `204`.
-3. Approval page `/approval/{id}`: `GET /api/wallet/approvals/{id}`, then Approve/Deny `POST /api/wallet/approvals/{id}/decision` with the quote fields above.
+3. Approval page `/approval/{id}`: `GET /api/wallet/approvals/{id}`, then Approve/Deny `POST /api/wallet/approvals/{id}/decision` with the quote fields above. Send optional `cvv` only on approve. If status is `needs_cvv`, ask for CVV and approve again. If status is `needs_customer_action`, open `/approval/{id}/verify/`, `GET /api/wallet/approvals/{id}/challenge`, then `POST /api/wallet/approvals/{id}/challenge` with `{ "code": "..." }`.
 4. Allow those routes in the frontend API client. Split frontend must send Bearer session, Origin, and CSRF.
 5. Agent grant, if the wallet UI starts an agent session: `POST /api/wallet/vault/agent-grant`.

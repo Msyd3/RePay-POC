@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Net;
 using System.Text;
@@ -8,34 +9,206 @@ using Microsoft.Playwright;
 namespace RePay.WhatsAppPoc.Services;
 
 // Tries a headless browser first, then a same-origin HTML form post.
-// Card values stay inside this process and are never returned to the agent.
-public sealed class CompositeCheckoutFiller(IOptions<RePayOptions> options, ILogger<CompositeCheckoutFiller> log) : ICheckoutFiller
+// Card values and challenge codes stay inside this process.
+public sealed class CompositeCheckoutFiller(IOptions<RePayOptions> options, ILogger<CompositeCheckoutFiller> log) : ICheckoutFiller, IAsyncDisposable
 {
+    private readonly ConcurrentDictionary<string, LiveChallenge> sessions = new();
+
     public async Task<CheckoutFillResult> FillAndSubmitAsync(CheckoutFillRequest request, CancellationToken ct)
     {
         if (!WalletCardVaultRules.TryCheckoutUrl(request.CheckoutUrl, request.MerchantHost, options.Value.WalletCheckoutAllowLoopback, out _))
             return new CheckoutFillResult(false, "checkout_url_rejected");
+        await CloseChallengeAsync(request.PaymentId);
         try
         {
-            var chrome = await ChromeCheckoutFiller.FillAsync(request, ct);
-            if (chrome.Completed || chrome.Status != "browser_unavailable") return chrome;
+            var chrome = await ChromeCheckoutFiller.FillAsync(request, sessions, ct);
+            if (chrome.Completed || chrome.Status is not "browser_unavailable") return chrome;
         }
         catch (Exception ex)
         {
             log.LogInformation("Headless checkout fill unavailable: {Reason}", ex.GetType().Name);
         }
-        return await HtmlFormCheckoutFiller.FillAsync(request, options.Value.WalletCheckoutAllowLoopback, ct);
+        return await HtmlFormCheckoutFiller.FillAsync(request, options.Value.WalletCheckoutAllowLoopback, sessions, ct);
+    }
+
+    public async Task<CheckoutChallengeView?> ReadChallengeAsync(string paymentId, CancellationToken ct)
+    {
+        await ExpireAsync(paymentId);
+        if (!sessions.TryGetValue(paymentId, out var session)) return null;
+        return await session.DescribeAsync(ct);
+    }
+
+    public async Task<CheckoutFillResult> ContinueChallengeAsync(string paymentId, string? code, IReadOnlyDictionary<string, string>? fields, CancellationToken ct)
+    {
+        await ExpireAsync(paymentId);
+        if (!sessions.TryGetValue(paymentId, out var session)) return new CheckoutFillResult(false, "challenge_expired");
+        var result = await session.ContinueAsync(code, fields, ct);
+        if (result.Status != "needs_customer_action") await CloseChallengeAsync(paymentId);
+        return result;
+    }
+
+    public async Task CloseChallengeAsync(string paymentId)
+    {
+        if (sessions.TryRemove(paymentId, out var session)) await session.DisposeAsync();
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        foreach (var id in sessions.Keys) await CloseChallengeAsync(id);
+    }
+
+    private async Task ExpireAsync(string paymentId)
+    {
+        if (sessions.TryGetValue(paymentId, out var session) && session.ExpiresAt <= DateTimeOffset.UtcNow)
+            await CloseChallengeAsync(paymentId);
+    }
+}
+
+internal sealed class LiveChallenge : IAsyncDisposable
+{
+    public required string PaymentId { get; init; }
+    public required DateTimeOffset ExpiresAt { get; init; }
+    public IPlaywright? Playwright { get; init; }
+    public IBrowser? Browser { get; init; }
+    public IPage? Page { get; init; }
+    public HttpClient? Http { get; init; }
+    public string? HtmlAction { get; init; }
+    public string? Html { get; set; }
+
+    public async Task<CheckoutChallengeView> DescribeAsync(CancellationToken ct)
+    {
+        if (Page is not null)
+        {
+            var prompt = await ChallengeDetector.PromptAsync(Page);
+            var fields = await ChallengeDetector.FieldsAsync(Page);
+            string? shot = null;
+            var body = await Page.ContentAsync();
+            if (!VaultCardCrypto.ContainsCardSecret(body))
+            {
+                var bytes = await Page.ScreenshotAsync(new PageScreenshotOptions { FullPage = true, Type = ScreenshotType.Png });
+                shot = "data:image/png;base64," + Convert.ToBase64String(bytes);
+            }
+            return new CheckoutChallengeView(ChallengeDetector.TypeOf(Page.Url, body), prompt, fields, shot);
+        }
+        var html = Html ?? "";
+        return new CheckoutChallengeView(ChallengeDetector.TypeOf(HtmlAction ?? "", html), ChallengeDetector.PromptFromHtml(html), ChallengeDetector.FieldsFromHtml(html), null);
+    }
+
+    public async Task<CheckoutFillResult> ContinueAsync(string? code, IReadOnlyDictionary<string, string>? fields, CancellationToken ct)
+    {
+        if (Page is not null)
+        {
+            if (!string.IsNullOrWhiteSpace(code))
+                await ChromeCheckoutFiller.FillIfPresent(Page, ChallengeDetector.CodeSelectors, code);
+            if (fields is not null)
+            {
+                foreach (var pair in fields)
+                    await ChromeCheckoutFiller.FillIfPresent(Page, [$"input[name='{pair.Key}']", $"#{pair.Key}"], pair.Value);
+            }
+            var submit = Page.Locator("button[type='submit'], input[type='submit'], button:has-text('Verify'), button:has-text('Continue'), button:has-text('تحقق')").First;
+            if (await submit.CountAsync() > 0) await submit.ClickAsync();
+            await Page.WaitForLoadStateAsync(LoadState.DOMContentLoaded);
+            return await ChromeCheckoutFiller.ClassifyAsync(Page, PaymentId, null);
+        }
+        if (Http is null || HtmlAction is null) return new CheckoutFillResult(false, "challenge_expired");
+        var form = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (!string.IsNullOrWhiteSpace(code)) form["code"] = code;
+        if (fields is not null) foreach (var pair in fields) form[pair.Key] = pair.Value;
+        using var posted = await Http.PostAsync(HtmlAction, new FormUrlEncodedContent(form), ct);
+        var body = await posted.Content.ReadAsStringAsync(ct);
+        Html = body;
+        return HtmlFormCheckoutFiller.Classify(body, PaymentId);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (Page is not null) await Page.CloseAsync();
+        if (Browser is not null) await Browser.CloseAsync();
+        Playwright?.Dispose();
+        Http?.Dispose();
+    }
+}
+
+internal static class ChallengeDetector
+{
+    public static readonly string[] CodeSelectors =
+    [
+        "input[autocomplete='one-time-code']", "input[name='otp']", "input[name='code']", "input[name='challenge']",
+        "input[id*='otp' i]", "input[name*='otp' i]"
+    ];
+
+    public static bool LooksLikeChallenge(string url, string body)
+    {
+        var text = url + "\n" + body;
+        return Regex.IsMatch(text, "acs|3ds|3dsecure|three.?ds|cardinal|arcot", RegexOptions.IgnoreCase)
+            || Regex.IsMatch(body, "one-time-code|name=['\"]otp['\"]|name=['\"]code['\"]", RegexOptions.IgnoreCase)
+            || Regex.IsMatch(body, "verify|authentication|رمز التحقق|تحقق", RegexOptions.IgnoreCase)
+               && Regex.IsMatch(body, "<input", RegexOptions.IgnoreCase);
+    }
+
+    public static string TypeOf(string url, string body) =>
+        Regex.IsMatch(url + body, "3ds|3dsecure|acs", RegexOptions.IgnoreCase) ? "3ds"
+        : Regex.IsMatch(body, "otp|one-time-code|رمز", RegexOptions.IgnoreCase) ? "otp"
+        : "authentication";
+
+    public static async Task<string> PromptAsync(IPage page)
+    {
+        var text = (await page.InnerTextAsync("body")).Trim();
+        text = Regex.Replace(text, @"\b\d{13,19}\b", "");
+        return text.Length <= 280 ? text : text[..280];
+    }
+
+    public static string PromptFromHtml(string html)
+    {
+        var text = Regex.Replace(html, "<[^>]+>", " ");
+        text = Regex.Replace(text, @"\s+", " ").Trim();
+        text = Regex.Replace(text, @"\b\d{13,19}\b", "");
+        return text.Length <= 280 ? text : text[..280];
+    }
+
+    public static async Task<IReadOnlyList<CheckoutChallengeField>> FieldsAsync(IPage page)
+    {
+        var fields = new List<CheckoutChallengeField>();
+        foreach (var selector in CodeSelectors)
+        {
+            var field = page.Locator(selector).First;
+            if (await field.CountAsync() == 0) continue;
+            var name = await field.GetAttributeAsync("name") ?? "code";
+            fields.Add(new CheckoutChallengeField(name, "Verification code", "text"));
+            break;
+        }
+        if (fields.Count == 0) fields.Add(new CheckoutChallengeField("code", "Verification code", "text"));
+        return fields;
+    }
+
+    public static IReadOnlyList<CheckoutChallengeField> FieldsFromHtml(string html)
+    {
+        var fields = new List<CheckoutChallengeField>();
+        foreach (Match input in Regex.Matches(html, "<input\\b[^>]*>", RegexOptions.IgnoreCase))
+        {
+            var name = Attr(input.Value, "name");
+            if (string.IsNullOrWhiteSpace(name) || name is "cardnumber" or "cardholder" or "expiry" or "cvv") continue;
+            fields.Add(new CheckoutChallengeField(name, name, Attr(input.Value, "type") ?? "text"));
+        }
+        if (fields.Count == 0) fields.Add(new CheckoutChallengeField("code", "Verification code", "text"));
+        return fields;
+    }
+
+    private static string? Attr(string tag, string name)
+    {
+        var match = Regex.Match(tag, name + "\\s*=\\s*['\"]([^'\"]*)['\"]", RegexOptions.IgnoreCase);
+        return match.Success ? WebUtility.HtmlDecode(match.Groups[1].Value) : null;
     }
 }
 
 internal static class ChromeCheckoutFiller
 {
-    public static async Task<CheckoutFillResult> FillAsync(CheckoutFillRequest request, CancellationToken ct)
+    public static async Task<CheckoutFillResult> FillAsync(CheckoutFillRequest request, ConcurrentDictionary<string, LiveChallenge> sessions, CancellationToken ct)
     {
         var chrome = FindChrome();
         if (chrome is null) return new CheckoutFillResult(false, "browser_unavailable");
-        using var playwright = await Playwright.CreateAsync();
-        await using var browser = await playwright.Chromium.LaunchAsync(new BrowserTypeLaunchOptions
+        var playwright = await Playwright.CreateAsync();
+        var browser = await playwright.Chromium.LaunchAsync(new BrowserTypeLaunchOptions
         {
             Headless = true,
             ExecutablePath = chrome,
@@ -43,21 +216,67 @@ internal static class ChromeCheckoutFiller
         });
         var page = await browser.NewPageAsync();
         page.SetDefaultTimeout(15000);
-        await page.GotoAsync(request.CheckoutUrl, new PageGotoOptions { WaitUntil = WaitUntilState.DOMContentLoaded });
-        if (!HostMatches(page.Url, request.MerchantHost)) return new CheckoutFillResult(false, "checkout_host_mismatch");
-        await FillIfPresent(page, ["input[autocomplete='cc-number']", "input[name='cardnumber']", "input[name='cardNumber']", "input[name='card_number']", "#card-number", "#repay-checkout-number"], request.Pan);
-        await FillIfPresent(page, ["input[autocomplete='cc-name']", "input[name='ccname']", "input[name='cardholder']", "input[name='cardholderName']", "#cardholder-name"], request.CardholderName);
-        var expiry = $"{request.ExpiryMonth:00}/{request.ExpiryYear % 100:00}";
-        await FillIfPresent(page, ["input[autocomplete='cc-exp']", "input[name='exp']", "input[name='expiry']", "#card-expiry"], expiry);
-        await FillIfPresent(page, ["input[autocomplete='cc-exp-month']", "input[name='exp_month']", "input[name='expiryMonth']"], request.ExpiryMonth.ToString("00"));
-        await FillIfPresent(page, ["input[autocomplete='cc-exp-year']", "input[name='exp_year']", "input[name='expiryYear']"], request.ExpiryYear.ToString());
-        var submit = page.Locator("button[type='submit'], input[type='submit'], button:has-text('Pay'), button:has-text('ادفع')").First;
-        if (await submit.CountAsync() == 0) return new CheckoutFillResult(false, "checkout_submit_missing");
-        await submit.ClickAsync();
-        await page.WaitForLoadStateAsync(LoadState.DOMContentLoaded);
+        try
+        {
+            await page.GotoAsync(request.CheckoutUrl, new PageGotoOptions { WaitUntil = WaitUntilState.DOMContentLoaded });
+            if (!HostMatches(page.Url, request.MerchantHost))
+            {
+                await browser.CloseAsync(); playwright.Dispose();
+                return new CheckoutFillResult(false, "checkout_host_mismatch");
+            }
+            var cvvField = await FindCvvAsync(page);
+            if (cvvField.Present && cvvField.Required && string.IsNullOrWhiteSpace(request.Cvv))
+            {
+                await browser.CloseAsync(); playwright.Dispose();
+                return new CheckoutFillResult(false, "needs_cvv");
+            }
+            await FillIfPresent(page, ["input[autocomplete='cc-number']", "input[name='cardnumber']", "input[name='cardNumber']", "input[name='card_number']", "#card-number", "#repay-checkout-number"], request.Pan);
+            await FillIfPresent(page, ["input[autocomplete='cc-name']", "input[name='ccname']", "input[name='cardholder']", "input[name='cardholderName']", "#cardholder-name"], request.CardholderName);
+            var expiry = $"{request.ExpiryMonth:00}/{request.ExpiryYear % 100:00}";
+            await FillIfPresent(page, ["input[autocomplete='cc-exp']", "input[name='exp']", "input[name='expiry']", "#card-expiry"], expiry);
+            await FillIfPresent(page, ["input[autocomplete='cc-exp-month']", "input[name='exp_month']", "input[name='expiryMonth']"], request.ExpiryMonth.ToString("00"));
+            await FillIfPresent(page, ["input[autocomplete='cc-exp-year']", "input[name='exp_year']", "input[name='expiryYear']"], request.ExpiryYear.ToString());
+            if (!string.IsNullOrWhiteSpace(request.Cvv))
+                await FillIfPresent(page, CvvSelectors, request.Cvv);
+            var submit = page.Locator("button[type='submit'], input[type='submit'], button:has-text('Pay'), button:has-text('ادفع')").First;
+            if (await submit.CountAsync() == 0)
+            {
+                await browser.CloseAsync(); playwright.Dispose();
+                return new CheckoutFillResult(false, "checkout_submit_missing");
+            }
+            await submit.ClickAsync();
+            await page.WaitForLoadStateAsync(LoadState.DOMContentLoaded);
+            var classified = await ClassifyAsync(page, request.PaymentId, request.Pan);
+            if (classified.Status == "needs_customer_action")
+            {
+                var session = new LiveChallenge
+                {
+                    PaymentId = request.PaymentId,
+                    ExpiresAt = DateTimeOffset.UtcNow + WalletCardVaultRules.ChallengeLifetime,
+                    Playwright = playwright,
+                    Browser = browser,
+                    Page = page
+                };
+                sessions[request.PaymentId] = session;
+                return classified with { Challenge = await session.DescribeAsync(ct) };
+            }
+            await browser.CloseAsync(); playwright.Dispose();
+            return classified;
+        }
+        catch
+        {
+            await browser.CloseAsync(); playwright.Dispose();
+            throw;
+        }
+    }
+
+    public static async Task<CheckoutFillResult> ClassifyAsync(IPage page, string paymentId, string? pan)
+    {
         var body = await page.ContentAsync();
-        if (VaultCardCrypto.ContainsCardSecret(body) && body.Contains(request.Pan, StringComparison.Ordinal))
+        if (pan is not null && body.Contains(pan, StringComparison.Ordinal))
             return new CheckoutFillResult(false, "checkout_echoed_card");
+        if (ChallengeDetector.LooksLikeChallenge(page.Url, body) || await HasChallengeFrameAsync(page))
+            return new CheckoutFillResult(false, "needs_customer_action");
         var completed = body.Contains("paid", StringComparison.OrdinalIgnoreCase)
             || body.Contains("success", StringComparison.OrdinalIgnoreCase)
             || body.Contains("تم الدفع", StringComparison.Ordinal)
@@ -66,7 +285,7 @@ internal static class ChromeCheckoutFiller
         return new CheckoutFillResult(completed, completed ? "filled" : "checkout_not_confirmed");
     }
 
-    private static async Task FillIfPresent(IPage page, string[] selectors, string value)
+    public static async Task FillIfPresent(IPage page, string[] selectors, string value)
     {
         foreach (var selector in selectors)
         {
@@ -75,6 +294,34 @@ internal static class ChromeCheckoutFiller
             await field.FillAsync(value);
             return;
         }
+    }
+
+    private static readonly string[] CvvSelectors =
+    [
+        "input[autocomplete='cc-csc']", "input[name='cvv']", "input[name='cvc']", "input[name='csc']",
+        "input[name='securityCode']", "input[name='security_code']", "#card-cvv"
+    ];
+
+    private static async Task<(bool Present, bool Required)> FindCvvAsync(IPage page)
+    {
+        foreach (var selector in CvvSelectors)
+        {
+            var field = page.Locator(selector).First;
+            if (await field.CountAsync() == 0) continue;
+            var required = await field.GetAttributeAsync("required") is not null
+                || string.Equals(await field.GetAttributeAsync("aria-required"), "true", StringComparison.OrdinalIgnoreCase);
+            return (true, required);
+        }
+        return (false, false);
+    }
+
+    private static async Task<bool> HasChallengeFrameAsync(IPage page)
+    {
+        foreach (var frame in page.Frames)
+        {
+            if (ChallengeDetector.LooksLikeChallenge(frame.Url, "")) return true;
+        }
+        return false;
     }
 
     private static bool HostMatches(string url, string merchantHost) =>
@@ -159,17 +406,26 @@ internal static class ChromeCheckoutFiller
 
 internal static class HtmlFormCheckoutFiller
 {
-    public static async Task<CheckoutFillResult> FillAsync(CheckoutFillRequest request, bool allowLoopback, CancellationToken ct)
+    public static async Task<CheckoutFillResult> FillAsync(CheckoutFillRequest request, bool allowLoopback, ConcurrentDictionary<string, LiveChallenge> sessions, CancellationToken ct)
     {
-        using var handler = new HttpClientHandler { AllowAutoRedirect = true, UseCookies = true };
-        using var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(15) };
+        var handler = new HttpClientHandler { AllowAutoRedirect = true, UseCookies = true };
+        var http = new HttpClient(handler) { Timeout = TimeSpan.FromSeconds(15) };
         using var get = await http.GetAsync(request.CheckoutUrl, ct);
-        if (!get.IsSuccessStatusCode) return new CheckoutFillResult(false, "checkout_unreachable");
+        if (!get.IsSuccessStatusCode) { http.Dispose(); return new CheckoutFillResult(false, "checkout_unreachable"); }
         var html = await get.Content.ReadAsStringAsync(ct);
+        var cvv = FindCvv(html);
+        if (cvv.Present && cvv.Required && string.IsNullOrWhiteSpace(request.Cvv))
+        {
+            http.Dispose();
+            return new CheckoutFillResult(false, "needs_cvv");
+        }
         var action = FormAction(html, request.CheckoutUrl);
         if (!WalletCardVaultRules.TryCheckoutUrl(action, request.MerchantHost, allowLoopback, out var postUrl)
             && !(allowLoopback && Uri.TryCreate(action, UriKind.Absolute, out var loop) && loop.IsLoopback))
+        {
+            http.Dispose();
             return new CheckoutFillResult(false, "checkout_form_rejected");
+        }
         var fields = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (Match input in Regex.Matches(html, "<input\\b[^>]*>", RegexOptions.IgnoreCase))
         {
@@ -182,15 +438,46 @@ internal static class HtmlFormCheckoutFiller
         Assign(fields, html, $"{request.ExpiryMonth:00}/{request.ExpiryYear % 100:00}", "cc-exp", "expiry", "exp");
         Assign(fields, html, request.ExpiryMonth.ToString("00"), "cc-exp-month", "exp_month", "expiryMonth");
         Assign(fields, html, request.ExpiryYear.ToString(), "cc-exp-year", "exp_year", "expiryYear");
-        if (!fields.Values.Any(v => v == request.Pan)) return new CheckoutFillResult(false, "checkout_fields_missing");
+        if (!string.IsNullOrWhiteSpace(request.Cvv))
+            Assign(fields, html, request.Cvv, "cc-csc", "cvv", "cvc", "csc", "securityCode", "security_code");
+        if (!fields.Values.Any(v => v == request.Pan)) { http.Dispose(); return new CheckoutFillResult(false, "checkout_fields_missing"); }
         using var posted = await http.PostAsync(postUrl, new FormUrlEncodedContent(fields), ct);
         var body = await posted.Content.ReadAsStringAsync(ct);
-        if (body.Contains(request.Pan, StringComparison.Ordinal)) return new CheckoutFillResult(false, "checkout_echoed_card");
-        var completed = posted.IsSuccessStatusCode && (
-            body.Contains("paid", StringComparison.OrdinalIgnoreCase)
+        if (body.Contains(request.Pan, StringComparison.Ordinal)) { http.Dispose(); return new CheckoutFillResult(false, "checkout_echoed_card"); }
+        var classified = Classify(body, request.PaymentId);
+        if (classified.Status == "needs_customer_action")
+        {
+            var next = FormAction(body, postUrl);
+            var session = new LiveChallenge
+            {
+                PaymentId = request.PaymentId,
+                ExpiresAt = DateTimeOffset.UtcNow + WalletCardVaultRules.ChallengeLifetime,
+                Http = http,
+                HtmlAction = next,
+                Html = body
+            };
+            sessions[request.PaymentId] = session;
+            return classified with { Challenge = await session.DescribeAsync(ct) };
+        }
+        http.Dispose();
+        return classified;
+    }
+
+    public static CheckoutFillResult Classify(string body, string paymentId)
+    {
+        if (ChallengeDetector.LooksLikeChallenge("", body))
+            return new CheckoutFillResult(false, "needs_customer_action");
+        var completed = body.Contains("paid", StringComparison.OrdinalIgnoreCase)
             || body.Contains("success", StringComparison.OrdinalIgnoreCase)
-            || body.Contains("تم الدفع", StringComparison.Ordinal));
+            || body.Contains("تم الدفع", StringComparison.Ordinal);
         return new CheckoutFillResult(completed, completed ? "filled" : "checkout_not_confirmed");
+    }
+
+    private static (bool Present, bool Required) FindCvv(string html)
+    {
+        var match = Regex.Match(html, "<input\\b[^>]*(cc-csc|cvv|cvc|security)[^>]*>", RegexOptions.IgnoreCase);
+        if (!match.Success) return (false, false);
+        return (true, match.Value.Contains("required", StringComparison.OrdinalIgnoreCase));
     }
 
     private static void Assign(Dictionary<string, string> fields, string html, string value, params string[] keys)
