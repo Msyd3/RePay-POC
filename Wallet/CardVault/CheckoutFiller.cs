@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -87,13 +88,72 @@ internal static class ChromeCheckoutFiller
         foreach (var path in new[]
         {
             Environment.GetEnvironmentVariable("CHROME_PATH"),
-            "/usr/bin/google-chrome",
             "/usr/bin/google-chrome-stable",
+            "/usr/bin/google-chrome",
             "/usr/bin/chromium",
             "/usr/bin/chromium-browser"
         })
-            if (!string.IsNullOrWhiteSpace(path) && File.Exists(path)) return path;
+        {
+            if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) continue;
+            if (IsSnapStub(path) || !ReportsChromeVersion(path)) continue;
+            return path;
+        }
         return null;
+    }
+
+    private static bool IsSnapStub(string path)
+    {
+        try
+        {
+            using var stream = File.OpenRead(path);
+            var buffer = new byte[8192];
+            var read = stream.Read(buffer, 0, buffer.Length);
+            var text = Encoding.UTF8.GetString(buffer, 0, read);
+            return text.StartsWith("#!", StringComparison.Ordinal)
+                && (text.Contains("/snap/", StringComparison.Ordinal)
+                    || text.Contains("snap install", StringComparison.Ordinal));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return true;
+        }
+    }
+
+    private static bool ReportsChromeVersion(string path)
+    {
+        try
+        {
+            using var process = new Process
+            {
+                StartInfo = new ProcessStartInfo
+                {
+                    FileName = path,
+                    Arguments = "--version",
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                }
+            };
+            process.Start();
+            var stdout = process.StandardOutput.ReadToEndAsync();
+            var stderr = process.StandardError.ReadToEndAsync();
+            if (!process.WaitForExit(10000))
+            {
+                try { process.Kill(entireProcessTree: true); } catch { }
+                return false;
+            }
+            process.WaitForExit();
+            var output = stdout.GetAwaiter().GetResult() + stderr.GetAwaiter().GetResult();
+            return process.ExitCode == 0 && output.Contains("Chrom", StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception
+            or IOException
+            or InvalidOperationException
+            or UnauthorizedAccessException)
+        {
+            return false;
+        }
     }
 }
 
