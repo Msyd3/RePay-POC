@@ -37,7 +37,7 @@ The host behind `api.repay.sa` can move from Render to Tarout, or again later, t
 | --- | --- | --- | --- |
 | Conversation context, agent memory, model traces and tool runs | Tarout | Tarout | `ConversationStore` and `Infrastructure/AI/` |
 | Customer profile, identity, permissions and financial operation records | Tarout temporarily | Google Cloud | `IUserProfileDirectory` |
-| Card details and payment credentials | Never RePay database | Certified vault/payment partner | Token-only payment adapter |
+| Card details and payment credentials | Customer device (encrypted vault) | Customer device | `Wallet/public/js/device-vault.js` |
 
 `IUserProfileDirectory` is a boundary rather than a database query inside the chat flow. The existing Tarout implementation is a temporary compatibility adapter. When customer data moves to Google Cloud, add a Google implementation and replace its single registration in `ServiceRegistration`; the WhatsApp workflow and AI memory remain unchanged.
 

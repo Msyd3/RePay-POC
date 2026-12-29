@@ -128,6 +128,7 @@ public static partial class WalletEndpoints
     {
         var routes=app.MapGroup("/api");
         MapSubscriptions(routes);
+        // Device-vault status is mapped from WalletCardVaultEndpoints. No PAN route.
         routes.MapGet("/session",(HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db)=>{
             ctx.Response.Headers.CacheControl="no-store";
             if(!Enabled(ctx,options.Value,db))return Results.StatusCode(503);

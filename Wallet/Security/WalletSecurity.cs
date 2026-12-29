@@ -80,7 +80,7 @@ public static class WalletSecurity
             || path.StartsWithSegments("/summary") || path.StartsWithSegments("/api/wallet")
             || path.StartsWithSegments("/api/auth") || path.StartsWithSegments("/api/profile")
             || path.StartsWithSegments("/api/session") || path.StartsWithSegments("/api/subscriptions")
-            || path.StartsWithSegments("/subscriptions");
+            || path.StartsWithSegments("/subscriptions") || path.StartsWithSegments("/vault-checkout");
     }
 
     public static void ApplyHeaders(HttpContext context, RePayOptions options)
@@ -90,7 +90,7 @@ public static class WalletSecurity
         headers["Referrer-Policy"] = "no-referrer";
         headers["X-Frame-Options"] = "DENY";
         headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=(), payment=(), usb=()";
-        headers["Content-Security-Policy"] = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
+        headers["Content-Security-Policy"] = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'";
         headers["X-Robots-Tag"] = "noindex, nofollow, noarchive";
         if (IsWalletHost(context, options)) headers["Strict-Transport-Security"] = "max-age=31536000";
         headers.CacheControl = "no-store, max-age=0";

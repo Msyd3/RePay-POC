@@ -47,6 +47,8 @@ public sealed class RePayOptionsValidator : IValidateOptions<RePayOptions>
         }
         if (options.WalletApprovalReadEnabled && !options.WalletAuthEnabled)
             errors.Add("Wallet approval reads require wallet authentication.");
+        if (options.WalletCardVaultEnabled && !options.WalletAuthEnabled)
+            errors.Add("The device card vault requires wallet authentication.");
         CheckHttps(options.MetaGraphBaseUrl, nameof(options.MetaGraphBaseUrl), errors);
         CheckHttps(options.GroqBaseUrl, nameof(options.GroqBaseUrl), errors);
         CheckHttps(options.GeminiBaseUrl, nameof(options.GeminiBaseUrl), errors);

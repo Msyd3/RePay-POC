@@ -32,6 +32,7 @@ jobs:
       - run: dotnet run --project tests/ConversationChecks.csproj
       - run: dotnet build tools/ConversationMigration/ConversationMigration.csproj
       - run: node tests/dashboard-checks.cjs
+      - run: node tests/device-vault-checks.cjs
       - run: docker build -t repay-check .
 
   vault-checks:

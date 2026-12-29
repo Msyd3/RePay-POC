@@ -56,6 +56,7 @@ app.UseRateLimiter();
 app.UseStaticFiles();
 app.MapWalletPages(repay);
 app.MapWalletApi();
+app.MapWalletCardVaultApi();
 app.MapGet("/analytics", () => Results.Redirect("/analytics.html"));
 app.MapGet("/api/analytics/login-mode", (Microsoft.Extensions.Options.IOptions<RePayOptions> options, HttpContext context) =>
 {

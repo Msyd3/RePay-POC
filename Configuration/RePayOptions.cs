@@ -20,6 +20,9 @@ public sealed class RePayOptions
     // Opt-in synthetic-only storage bridge. Independent key, environment only.
     public bool WalletVaultSandboxEnabled { get; init; }
     public string WalletVaultSandboxBridgeKey { get; init; } = "";
+    // On-device card vault. Off unless explicitly enabled. Cards never leave
+    // the customer device in plaintext. CVV is never stored.
+    public bool WalletCardVaultEnabled { get; init; }
     // Wallet verification is independent of the WhatsApp conversation transport.
     public string WalletOtpProvider { get; init; } = "disabled";
     public string WalletBevatelApiKey { get; init; } = "";

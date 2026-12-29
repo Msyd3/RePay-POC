@@ -1,10 +1,15 @@
 # RePay-operated vault — phase 1 (isolated sandbox)
 
-The vault is owned and operated by RePay, not a third-party card vault. Phase 1
+This folder remains the isolated **synthetic fixture** sandbox used by existing
+bridge checks. It is separate from the new on-device card vault in
+`Wallet/public/js/device-vault.js`, which stores real cards encrypted on the
+customer device and never sends PAN/CVV to this host.
+
+The isolated sandbox vault is owned and operated by RePay. Phase 1
 introduced a separate .NET 10 core project and PostgreSQL persistence
 for **synthetic fixtures only**. No real PAN, expiry, CVV, PIN, bank OTP or
-customer-entered payment credential is accepted. There is no payment executor,
-real-card HTTP route, public capture form, or access
+customer-entered payment credential is accepted **by this sandbox host**.
+There is no payment executor, real-card HTTP route, public capture form, or access
 from chat, agents, MCP or OS. Phase 2 below adds an optional synthetic-only wallet bridge; the live setting remains off by default.
 
 ## Implemented
