@@ -1,0 +1,151 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Microsoft.Extensions.Options;
+
+namespace RePay.WhatsAppPoc.Services;
+
+public static class WalletMcpEndpoints
+{
+    private static readonly JsonSerializerOptions Json = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
+
+    public static void MapWalletMcp(this WebApplication app)
+    {
+        app.MapPost("/mcp", HandleAsync).RequireRateLimiting("wallet-auth");
+    }
+
+    private static async Task<IResult> HandleAsync(HttpContext ctx, IOptions<RePayOptions> options, ConversationStore db, CancellationToken ct)
+    {
+        ctx.Response.Headers.CacheControl = "no-store";
+        var cfg = options.Value;
+        if (!cfg.WalletMcpEnabled || !cfg.WalletCardVaultEnabled || !cfg.WalletAuthEnabled || !db.HasDurableWebhookInbox)
+            return Results.NotFound();
+        if (!AuthorizedAgent(ctx, cfg)) return Results.Unauthorized();
+        var grant = ctx.Request.Headers["X-RePay-Agent-Grant"].ToString();
+        var ownerId = await db.ReadWalletAgentGrantAsync(grant, DateTimeOffset.UtcNow, ct);
+        if (ownerId is null) return Results.Unauthorized();
+
+        JsonDocument doc;
+        try { doc = await JsonDocument.ParseAsync(ctx.Request.Body, cancellationToken: ct); }
+        catch (JsonException) { return RpcError(null, -32700, "parse_error"); }
+        using (doc)
+        {
+            var root = doc.RootElement;
+            var id = root.TryGetProperty("id", out var idEl) ? idEl.Clone() : (JsonElement?)null;
+            var method = root.TryGetProperty("method", out var methodEl) ? methodEl.GetString() : null;
+            if (method is "initialize")
+                return RpcOk(id, new { protocolVersion = "2024-11-05", capabilities = new { tools = new { } }, serverInfo = new { name = "repay-wallet", version = "1.0.0" } });
+            if (method is "notifications/initialized" or "initialized")
+                return Results.NoContent();
+            if (method is "tools/list")
+                return RpcOk(id, new { tools = Tools() });
+            if (method is not "tools/call")
+                return RpcError(id, -32601, "method_not_found");
+            if (!root.TryGetProperty("params", out var parms) || parms.ValueKind != JsonValueKind.Object)
+                return RpcError(id, -32602, "invalid_params");
+            var name = parms.TryGetProperty("name", out var nameEl) ? nameEl.GetString() : null;
+            var args = parms.TryGetProperty("arguments", out var argsEl) && argsEl.ValueKind == JsonValueKind.Object ? argsEl : default;
+            if (args.ValueKind == JsonValueKind.Object && ContainsCardArgument(args))
+                return ToolError(id, "card_data_rejected");
+            return name switch
+            {
+                "list_saved_cards" => await ListCards(id, db, ownerId, ct),
+                "repay_pay" => await Pay(id, db, cfg, ownerId, args, ct),
+                "get_payment_status" => await Status(id, db, cfg, ownerId, args, ct),
+                _ => ToolError(id, "unknown_tool")
+            };
+        }
+    }
+
+    private static object[] Tools() =>
+    [
+        new { name = "list_saved_cards", description = "List the customer's saved cards as brand and last4 only.", inputSchema = new { type = "object", properties = new { }, additionalProperties = false } },
+        new { name = "repay_pay", description = "Start a payment with a saved card. Returns approval URL and status. Never returns card data.", inputSchema = new { type = "object", required = new[] { "merchantHost", "checkoutUrl", "amountMinor", "currency" }, properties = new { merchantId = new { type = "string" }, merchantName = new { type = "string" }, merchantHost = new { type = "string" }, checkoutUrl = new { type = "string" }, amountMinor = new { type = "integer" }, currency = new { type = "string" }, cardId = new { type = "string" } }, additionalProperties = false } },
+        new { name = "get_payment_status", description = "Read payment status, masked card metadata, and payment reference.", inputSchema = new { type = "object", required = new[] { "requestId" }, properties = new { requestId = new { type = "string" } }, additionalProperties = false } }
+    ];
+
+    private static async Task<IResult> ListCards(JsonElement? id, ConversationStore db, string ownerId, CancellationToken ct)
+    {
+        var cards = await db.ListWalletVaultCardsAsync(ownerId, ct);
+        return ToolOk(id, new
+        {
+            cards = cards.Select(c => new AgentCardView(c.Id, c.Brand, c.Last4, $"{c.ExpiryMonth:00}/{c.ExpiryYear % 100:00}"))
+        });
+    }
+
+    private static async Task<IResult> Pay(JsonElement? id, ConversationStore db, RePayOptions cfg, string ownerId, JsonElement args, CancellationToken ct)
+    {
+        if (args.ValueKind != JsonValueKind.Object) return ToolError(id, "invalid_params");
+        var merchantHost = args.TryGetProperty("merchantHost", out var hostEl) ? hostEl.GetString() : null;
+        var checkoutUrl = args.TryGetProperty("checkoutUrl", out var urlEl) ? urlEl.GetString() : null;
+        var merchantId = args.TryGetProperty("merchantId", out var idEl) ? idEl.GetString() : null;
+        var merchantName = args.TryGetProperty("merchantName", out var nameEl) ? nameEl.GetString() : null;
+        var currency = args.TryGetProperty("currency", out var curEl) ? curEl.GetString() : null;
+        var cardId = args.TryGetProperty("cardId", out var cardEl) ? cardEl.GetString() : null;
+        if (!args.TryGetProperty("amountMinor", out var amountEl) || !amountEl.TryGetInt64(out var amount))
+            return ToolError(id, "invalid_amount");
+        var host = WalletCardVaultRules.NormalizeHost(merchantHost);
+        if (host is null) return ToolError(id, "invalid_merchant");
+        if (!WalletCardVaultRules.TryCheckoutUrl(checkoutUrl, host, cfg.WalletCheckoutAllowLoopback, out var checkout))
+            return ToolError(id, "invalid_checkout");
+        merchantId ??= host.Replace('.', '_');
+        merchantName ??= host;
+        var payment = await db.CreateWalletVaultPaymentAsync(ownerId, cardId, merchantId, merchantName, host, checkout, amount, currency ?? "", DateTimeOffset.UtcNow, ct);
+        return payment is null ? ToolError(id, "payment_not_created") : ToolOk(id, View(cfg, payment));
+    }
+
+    private static async Task<IResult> Status(JsonElement? id, ConversationStore db, RePayOptions cfg, string ownerId, JsonElement args, CancellationToken ct)
+    {
+        var requestId = args.ValueKind == JsonValueKind.Object && args.TryGetProperty("requestId", out var req) ? req.GetString() : null;
+        if (!WalletSecurity.IsOpaqueReviewId(requestId)) return ToolError(id, "invalid_request");
+        var payment = await db.ReadWalletVaultPaymentAsync(ownerId, requestId!, DateTimeOffset.UtcNow, ct);
+        return payment is null ? ToolError(id, "not_found") : ToolOk(id, View(cfg, payment));
+    }
+
+    private static AgentPaymentView View(RePayOptions cfg, WalletVaultPayment payment) => new(
+        payment.Id, payment.Status, cfg.WalletBaseUrl.TrimEnd('/') + "/approval/" + payment.Id + "/",
+        payment.Id, payment.MerchantName, payment.AmountMinor, payment.Currency, payment.Brand, payment.Last4, payment.PaymentReference);
+
+    private static bool ContainsCardArgument(JsonElement args)
+    {
+        foreach (var property in args.EnumerateObject())
+        {
+            var key = property.Name;
+            if (key.Contains("cvv", StringComparison.OrdinalIgnoreCase) || key.Contains("cvc", StringComparison.OrdinalIgnoreCase)
+                || key.Contains("pan", StringComparison.OrdinalIgnoreCase) || key.Equals("number", StringComparison.OrdinalIgnoreCase)
+                || key.Contains("cardNumber", StringComparison.OrdinalIgnoreCase) || key.Contains("card_number", StringComparison.OrdinalIgnoreCase))
+                return true;
+            if (property.Value.ValueKind == JsonValueKind.String)
+            {
+                var raw = property.Value.GetString() ?? "";
+                var compact = raw.Replace(" ", "").Replace("-", "");
+                if (compact.Length is >= 13 and <= 19 && compact.All(char.IsDigit) && VaultCardCrypto.Luhn(compact))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool AuthorizedAgent(HttpContext ctx, RePayOptions cfg)
+    {
+        var expected = cfg.WalletMcpSandboxToken;
+        if (string.IsNullOrWhiteSpace(expected) || expected.Length < 16) return false;
+        var header = ctx.Request.Headers.Authorization.ToString();
+        var token = header.StartsWith("Bearer ", StringComparison.Ordinal) ? header[7..] : "";
+        var left = Encoding.UTF8.GetBytes(token);
+        var right = Encoding.UTF8.GetBytes(expected);
+        return left.Length == right.Length && CryptographicOperations.FixedTimeEquals(left, right);
+    }
+
+    private static IResult ToolOk(JsonElement? id, object payload) =>
+        RpcOk(id, new { content = new[] { new { type = "text", text = JsonSerializer.Serialize(payload, Json) } }, structuredContent = payload, isError = false });
+
+    private static IResult ToolError(JsonElement? id, string code) =>
+        RpcOk(id, new { content = new[] { new { type = "text", text = code } }, isError = true });
+
+    private static IResult RpcOk(JsonElement? id, object result) =>
+        Results.Json(new Dictionary<string, object?> { ["jsonrpc"] = "2.0", ["id"] = id, ["result"] = result });
+
+    private static IResult RpcError(JsonElement? id, int code, string message) =>
+        Results.Json(new Dictionary<string, object?> { ["jsonrpc"] = "2.0", ["id"] = id, ["error"] = new { code, message } });
+}

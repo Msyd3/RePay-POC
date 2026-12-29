@@ -1,25 +1,38 @@
 using System.Net;
 using System.Net.Http.Json;
 using System.Text;
+using System.Text.Json;
 using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 using RePay.WhatsAppPoc.Services;
 
 internal static class WalletCardVaultChecks
 {
+    private const string Pan = "4000000000000002";
+    private const string McpToken = "mcp-sandbox-token-32chars!!";
+
     public static async Task RunAsync(ConversationStore db, string pg, Action<bool, string> check)
     {
+        var merchant = await StartMerchantAsync();
+        var merchantAddress = merchant.Address;
         var logs = new ListLoggerProvider();
+        var key = Convert.ToBase64String(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
         var options = new RePayOptions
         {
             WalletAuthEnabled = true,
             WalletCardVaultEnabled = true,
+            WalletCardVaultKey = key,
+            WalletMcpEnabled = true,
+            WalletMcpSandboxToken = McpToken,
+            WalletCheckoutAllowLoopback = true,
             WalletSplitFrontendEnabled = true,
             DatabaseConnectionString = pg
         };
@@ -29,85 +42,149 @@ internal static class WalletCardVaultChecks
         builder.Logging.AddProvider(logs);
         builder.Services.AddSingleton(db);
         builder.Services.AddSingleton<IOptions<RePayOptions>>(Options.Create(options));
+        builder.Services.AddSingleton<ICheckoutFiller, CompositeCheckoutFiller>();
+        builder.Services.AddSingleton<WalletVaultPaymentService>();
+        builder.Services.AddSingleton(new MetaWhatsAppClient(new HttpClient(new HttpClientHandler()), Options.Create(options)));
+        builder.Services.AddSingleton(new BevatelOtpClient(new HttpClient(), Options.Create(options), NullLogger<BevatelOtpClient>.Instance));
+        builder.Services.AddSingleton(new ResendOtpClient(new HttpClient(), Options.Create(options), NullLogger<ResendOtpClient>.Instance));
+        builder.Services.AddSingleton(new VaultSandboxClient(new HttpClient(), Options.Create(options)));
+        builder.Services.AddSingleton(new WalletSubscriptionSearchClient(new HttpClient(), Options.Create(options)));
         builder.Services.AddRateLimiter(o =>
         {
             o.RejectionStatusCode = 429;
             o.AddPolicy("wallet-auth", ctx => WalletSecurity.IpLimit(ctx, 120));
+            o.AddPolicy("wallet-subscription-search", ctx => WalletSecurity.IpLimit(ctx, 8));
+            o.AddPolicy("wallet-otp-send", ctx => WalletSecurity.IpLimit(ctx, 20));
+            o.AddPolicy("wallet-otp-verify", ctx => WalletSecurity.IpLimit(ctx, 40));
         });
         builder.Environment.ContentRootPath = Directory.GetCurrentDirectory();
         await using var app = builder.Build();
         app.UseRateLimiter();
         app.MapWalletPages(options);
+        app.MapWalletApi();
         app.MapWalletCardVaultApi();
+        app.MapWalletMcp();
         await app.StartAsync();
         var address = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single();
         using var client = new HttpClient { BaseAddress = new Uri(address) };
 
-        using (var status = new HttpRequestMessage(HttpMethod.Get, "/api/wallet/vault/status"))
+        var phone = "966500000188";
+        await using (var account = await db.OpenSessionAsync(phone, default))
+        { account.State.Name = "محمد السالم"; await account.SaveAsync(default); }
+        var browser = ConversationStore.NewWalletToken();
+        var challenge = ConversationStore.NewWalletToken();
+        var session = ConversationStore.NewWalletToken();
+        var now = DateTimeOffset.UtcNow;
+        check(await db.CreateWalletChallengeAsync(challenge, phone, browser, "123456", now, default), "Vault test creates a wallet challenge");
+        check(await db.VerifyWalletChallengeAsync(challenge, browser, "123456", session, now, default), "Vault test mints a wallet session");
+        var csrf = ConversationStore.WalletMac(session, "wallet-csrf");
+
+        using (var status = WalletGet("/api/wallet/vault/status", session))
+        using (var response = await client.SendAsync(status))
         {
-            status.Headers.Host = "wallet.repay.sa";
-            using var response = await client.SendAsync(status);
             var body = await response.Content.ReadAsStringAsync();
-            check(response.IsSuccessStatusCode && body.Contains("\"deviceVault\":true") && body.Contains("\"storesCvv\":false"), "Vault status advertises on-device storage and no CVV");
-            check(!body.Contains("4000000000000002") && !body.Contains("cvv\":\""), "Vault status contains no card data");
+            check(response.IsSuccessStatusCode && body.Contains("\"storesCvv\":false") && body.Contains("\"enabled\":true"), "Vault status is enabled and never stores CVV");
         }
 
-        using (var checkout = new HttpRequestMessage(HttpMethod.Get, "/vault-checkout"))
+        using (var cvv = WalletPost("/api/wallet/vault/cards", session, csrf, new { cardholderName = "Test User", number = Pan, expiryMonth = 12, expiryYear = 2030, cvv = "123" }))
+        using (var response = await client.SendAsync(cvv))
         {
-            checkout.Headers.Host = "wallet.repay.sa";
-            using var response = await client.SendAsync(checkout);
-            check(response.IsSuccessStatusCode, "Wallet host serves vault checkout when the flag is on");
-        }
-
-        using (var split = new HttpRequestMessage(HttpMethod.Get, "/api/wallet/vault/status"))
-        {
-            split.Headers.Host = "repay-whatsapp-gateway-xtnyng.tarout.app";
-            split.Headers.TryAddWithoutValidation("Origin", "https://wallet.repay.sa");
-            using var response = await client.SendAsync(split);
             var body = await response.Content.ReadAsStringAsync();
-            check(response.StatusCode == HttpStatusCode.NotFound, "Split frontend cannot read vault status");
-            check(!body.Contains("\"enabled\":true") && !body.Contains("\"realCards\":true"), "Split frontend never receives vault enablement");
+            check(response.StatusCode == HttpStatusCode.BadRequest, "Add-card rejects a CVV field");
+            check(!body.Contains(Pan) && !body.Contains("123"), "Rejected CVV response does not echo card data");
         }
 
-        using (var pan = new HttpRequestMessage(HttpMethod.Post, "/api/wallet/vault/cards"))
+        string cardId;
+        using (var save = WalletPost("/api/wallet/vault/cards", session, csrf, new { cardholderName = "Test User", number = Pan, expiry = "12/30" }))
+        using (var response = await client.SendAsync(save))
         {
-            pan.Headers.Host = "wallet.repay.sa";
-            pan.Headers.TryAddWithoutValidation("Origin", "https://wallet.repay.sa");
-            pan.Content = new StringContent("{\"number\":\"4000000000000002\",\"cvv\":\"123\"}", Encoding.UTF8, "application/json");
-            using var response = await client.SendAsync(pan);
             var body = await response.Content.ReadAsStringAsync();
-            check(response.StatusCode is HttpStatusCode.NotFound or HttpStatusCode.MethodNotAllowed, "No server route accepts a card number");
-            check(!body.Contains("4000000000000002") && !body.Contains("123"), "Rejected card POST does not echo PAN or CVV");
+            check(response.IsSuccessStatusCode && body.Contains("\"last4\":\"0002\"") && body.Contains("\"brand\":\"Visa\""), "Add-card stores a real card and returns masked metadata");
+            check(!body.Contains(Pan), "Add-card response never returns PAN");
+            cardId = JsonDocument.Parse(body).RootElement.GetProperty("id").GetString()!;
         }
 
-        using (var direct = new HttpRequestMessage(HttpMethod.Post, "/v1/repay-direct/pay"))
+        using (var list = WalletGet("/api/wallet/vault/cards", session))
+        using (var response = await client.SendAsync(list))
         {
-            direct.Content = JsonContent.Create(new { merchantHost = "shop.example", amountMinor = 1000, currency = "SAR" });
-            using var response = await client.SendAsync(direct);
-            check(response.StatusCode == HttpStatusCode.NotFound, "Agent pay API is not part of the vault");
+            var body = await response.Content.ReadAsStringAsync();
+            check(response.IsSuccessStatusCode && body.Contains(cardId) && !body.Contains(Pan), "Card list returns masked metadata only");
         }
 
-        using (var mcp = new HttpRequestMessage(HttpMethod.Post, "/mcp"))
+        string grant;
+        using (var grantReq = WalletPost("/api/wallet/vault/agent-grant", session, csrf, new { }))
+        using (var response = await client.SendAsync(grantReq))
         {
-            mcp.Content = new StringContent("{\"jsonrpc\":\"2.0\",\"method\":\"tools/list\",\"id\":1}", Encoding.UTF8, "application/json");
-            using var response = await client.SendAsync(mcp);
-            check(response.StatusCode == HttpStatusCode.NotFound, "MCP payment tools are not exposed by the vault");
+            var body = await response.Content.ReadAsStringAsync();
+            check(response.IsSuccessStatusCode, "Wallet can mint an MCP agent grant");
+            grant = JsonDocument.Parse(body).RootElement.GetProperty("grant").GetString()!;
+        }
+
+        using (var listed = await Mcp(client, grant, "tools/list", new { }))
+        {
+            var body = await listed.Content.ReadAsStringAsync();
+            check(listed.IsSuccessStatusCode && body.Contains("repay_pay") && body.Contains("list_saved_cards") && body.Contains("get_payment_status"), "MCP registers the payment tools");
+        }
+
+        using (var cards = await McpCall(client, grant, "list_saved_cards", new { }))
+        {
+            var body = await cards.Content.ReadAsStringAsync();
+            check(body.Contains("0002") && !body.Contains(Pan), "MCP list_saved_cards returns last4 only");
+        }
+
+        using (var leak = await McpCall(client, grant, "repay_pay", new { merchantHost = "127.0.0.1", checkoutUrl = merchantAddress + "/pay", amountMinor = 24900, currency = "SAR", cardId, number = Pan }))
+        {
+            var body = await leak.Content.ReadAsStringAsync();
+            check(body.Contains("card_data_rejected") && !body.Contains(Pan), "MCP rejects card data in tool arguments");
+        }
+
+        string requestId, quoteVersion, merchantId;
+        using (var pay = await McpCall(client, grant, "repay_pay", new { merchantHost = "127.0.0.1", checkoutUrl = merchantAddress + "/pay", amountMinor = 24900, currency = "SAR", cardId, merchantName = "Test Shop" }))
+        {
+            var body = await pay.Content.ReadAsStringAsync();
+            check(pay.IsSuccessStatusCode && body.Contains("pending") && body.Contains("/approval/") && !body.Contains(Pan), "MCP repay_pay returns pending approval without card data");
+            var structured = JsonDocument.Parse(body).RootElement.GetProperty("result").GetProperty("structuredContent");
+            requestId = structured.GetProperty("requestId").GetString()!;
+            check(structured.GetProperty("approvalUrl").GetString()!.Contains("/approval/" + requestId), "MCP returns the existing approval page URL");
+        }
+
+        using (var quote = WalletGet("/api/wallet/approvals/" + requestId, session))
+        using (var response = await client.SendAsync(quote))
+        {
+            var body = await response.Content.ReadAsStringAsync();
+            check(response.IsSuccessStatusCode && body.Contains("\"status\":\"pending\"") && body.Contains("0002") && !body.Contains(Pan), "Existing approval page can load the pending vault payment");
+            var parsed = JsonDocument.Parse(body).RootElement;
+            quoteVersion = parsed.GetProperty("quoteVersion").GetString()!;
+            merchantId = parsed.GetProperty("merchantId").GetString()!;
+        }
+
+        using (var approve = WalletPost("/api/wallet/approvals/" + requestId + "/decision", session, csrf, new { merchantId, amountMinor = 24900, currency = "SAR", quoteVersion, decision = "approve" }))
+        using (var response = await client.SendAsync(approve))
+        {
+            var body = await response.Content.ReadAsStringAsync();
+            check(response.IsSuccessStatusCode && body.Contains("filled") && !body.Contains(Pan), "Approve fills merchant checkout and returns status only");
+        }
+
+        check(merchant.ReceivedPan == Pan && merchant.Completed, "Merchant checkout received the card from the vault filler");
+
+        using (var replay = WalletPost("/api/wallet/approvals/" + requestId + "/decision", session, csrf, new { merchantId, amountMinor = 24900, currency = "SAR", quoteVersion, decision = "approve" }))
+        using (var response = await client.SendAsync(replay))
+            check(response.StatusCode == HttpStatusCode.Conflict, "Approval is single-use");
+
+        using (var statusPay = await McpCall(client, grant, "get_payment_status", new { requestId }))
+        {
+            var body = await statusPay.Content.ReadAsStringAsync();
+            check(body.Contains("filled") && body.Contains("pay_") && !body.Contains(Pan), "MCP payment status returns reference without PAN");
         }
 
         var joined = string.Join('\n', logs.Lines);
-        check(!joined.Contains("4000000000000002") && !joined.Contains("\"cvv\""), "Server logs never contain PAN or CVV");
+        check(!joined.Contains(Pan) && !joined.Contains("\"cvv\""), "Server logs never contain PAN or CVV");
         await app.StopAsync();
+        await merchant.App.StopAsync();
 
-        var disabled = new RePayOptions
-        {
-            WalletAuthEnabled = true,
-            WalletCardVaultEnabled = false,
-            WalletSplitFrontendEnabled = true,
-            DatabaseConnectionString = pg
-        };
+        var disabled = new RePayOptions { WalletAuthEnabled = true, WalletCardVaultEnabled = false, WalletMcpEnabled = false, DatabaseConnectionString = pg };
         var disabledBuilder = WebApplication.CreateBuilder();
         disabledBuilder.WebHost.UseUrls("http://127.0.0.1:0");
-        disabledBuilder.Environment.ContentRootPath = Directory.GetCurrentDirectory();
         disabledBuilder.Services.AddSingleton(db);
         disabledBuilder.Services.AddSingleton<IOptions<RePayOptions>>(Options.Create(disabled));
         disabledBuilder.Services.AddRateLimiter(o =>
@@ -117,25 +194,91 @@ internal static class WalletCardVaultChecks
         });
         await using var disabledApp = disabledBuilder.Build();
         disabledApp.UseRateLimiter();
-        disabledApp.MapWalletPages(disabled);
         disabledApp.MapWalletCardVaultApi();
+        disabledApp.MapWalletMcp();
         await disabledApp.StartAsync();
         var disabledAddress = disabledApp.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single();
         using var disabledClient = new HttpClient { BaseAddress = new Uri(disabledAddress) };
-        using (var checkoutOff = new HttpRequestMessage(HttpMethod.Get, "/vault-checkout"))
+        using (var cardsOff = new HttpRequestMessage(HttpMethod.Post, "/api/wallet/vault/cards"))
         {
-            checkoutOff.Headers.Host = "wallet.repay.sa";
-            using var response = await disabledClient.SendAsync(checkoutOff);
-            check(response.StatusCode == HttpStatusCode.NotFound, "Vault checkout is hidden when the flag is off");
+            cardsOff.Headers.Host = "wallet.repay.sa";
+            using var response = await disabledClient.SendAsync(cardsOff);
+            check(response.StatusCode == HttpStatusCode.NotFound, "Add-card is hidden when the vault flag is off");
         }
-        using (var statusOff = new HttpRequestMessage(HttpMethod.Get, "/api/wallet/vault/status"))
+        using (var mcpOff = new HttpRequestMessage(HttpMethod.Post, "/mcp"))
         {
-            statusOff.Headers.Host = "wallet.repay.sa";
-            using var response = await disabledClient.SendAsync(statusOff);
-            var body = await response.Content.ReadAsStringAsync();
-            check(response.IsSuccessStatusCode && body.Contains("\"enabled\":false"), "Wallet host reports vault disabled when the flag is off");
+            mcpOff.Content = new StringContent("{\"jsonrpc\":\"2.0\",\"method\":\"tools/list\",\"id\":1}", Encoding.UTF8, "application/json");
+            using var response = await disabledClient.SendAsync(mcpOff);
+            check(response.StatusCode == HttpStatusCode.NotFound, "MCP is hidden when the flag is off");
         }
         await disabledApp.StopAsync();
+    }
+
+    private static HttpRequestMessage WalletGet(string path, string session)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Get, path);
+        request.Headers.Host = "wallet.repay.sa";
+        request.Headers.TryAddWithoutValidation("Cookie", WalletSecurity.Cookie + "=" + session);
+        return request;
+    }
+
+    private static HttpRequestMessage WalletPost(string path, string session, string csrf, object data)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Post, path);
+        request.Headers.Host = "wallet.repay.sa";
+        request.Headers.TryAddWithoutValidation("Origin", "https://wallet.repay.sa");
+        request.Headers.TryAddWithoutValidation("Cookie", WalletSecurity.Cookie + "=" + session);
+        request.Headers.TryAddWithoutValidation("X-CSRF-Token", csrf);
+        request.Content = JsonContent.Create(data);
+        return request;
+    }
+
+    private static Task<HttpResponseMessage> Mcp(HttpClient client, string grant, string method, object parms)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Post, "/mcp");
+        request.Headers.TryAddWithoutValidation("Authorization", "Bearer " + McpToken);
+        request.Headers.TryAddWithoutValidation("X-RePay-Agent-Grant", grant);
+        request.Content = JsonContent.Create(new { jsonrpc = "2.0", id = 1, method, @params = parms });
+        return client.SendAsync(request);
+    }
+
+    private static Task<HttpResponseMessage> McpCall(HttpClient client, string grant, string name, object arguments) =>
+        Mcp(client, grant, "tools/call", new { name, arguments });
+
+    private static async Task<TestMerchant> StartMerchantAsync()
+    {
+        var merchant = new TestMerchant();
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        merchant.App = builder.Build();
+        merchant.App.MapGet("/pay", () => Results.Content("""
+            <html><body>
+            <form method="post" action="/pay">
+              <input name="cardholder" autocomplete="cc-name" />
+              <input name="cardnumber" autocomplete="cc-number" />
+              <input name="expiry" autocomplete="cc-exp" />
+              <button type="submit">Pay</button>
+            </form>
+            </body></html>
+            """, "text/html"));
+        merchant.App.MapPost("/pay", async (HttpContext ctx) =>
+        {
+            var form = await ctx.Request.ReadFormAsync();
+            merchant.ReceivedPan = form["cardnumber"].ToString();
+            merchant.Completed = merchant.ReceivedPan == Pan;
+            return Results.Content(merchant.Completed ? "paid" : "declined", "text/plain");
+        });
+        await merchant.App.StartAsync();
+        merchant.Address = merchant.App.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single().TrimEnd('/');
+        return merchant;
+    }
+
+    private sealed class TestMerchant
+    {
+        public WebApplication App { get; set; } = null!;
+        public string Address { get; set; } = "";
+        public string ReceivedPan { get; set; } = "";
+        public bool Completed { get; set; }
     }
 
     private sealed class ListLoggerProvider : ILoggerProvider

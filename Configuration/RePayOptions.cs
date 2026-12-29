@@ -20,9 +20,15 @@ public sealed class RePayOptions
     // Opt-in synthetic-only storage bridge. Independent key, environment only.
     public bool WalletVaultSandboxEnabled { get; init; }
     public string WalletVaultSandboxBridgeKey { get; init; } = "";
-    // On-device card vault. Off unless explicitly enabled. Cards never leave
-    // the customer device in plaintext. CVV is never stored.
+    // Server-side encrypted card vault on the existing Tarout database.
+    // Off unless explicitly enabled. CVV is never stored. The wrapping key
+    // is secret-only and must not be placed in appsettings.
     public bool WalletCardVaultEnabled { get; init; }
+    public string WalletCardVaultKey { get; init; } = "";
+    public bool WalletMcpEnabled { get; init; }
+    public string WalletMcpSandboxToken { get; init; } = "";
+    // Test-only: allow HTTP loopback checkout URLs for the local filler.
+    public bool WalletCheckoutAllowLoopback { get; init; }
     // Wallet verification is independent of the WhatsApp conversation transport.
     public string WalletOtpProvider { get; init; } = "disabled";
     public string WalletBevatelApiKey { get; init; } = "";

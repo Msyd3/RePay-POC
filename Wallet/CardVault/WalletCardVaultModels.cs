@@ -1,0 +1,71 @@
+using System.Text.Json.Serialization;
+
+namespace RePay.WhatsAppPoc.Services;
+
+public sealed record WalletVaultCard(string Id, string Brand, string Last4, int ExpiryMonth, int ExpiryYear);
+
+public sealed record WalletVaultPayment(
+    string Id, string OwnerId, string CardId, string MerchantId, string MerchantName, string MerchantHost,
+    string CheckoutUrl, long AmountMinor, string Currency, string QuoteVersion, string Status, DateTimeOffset ExpiresAt,
+    string Brand, string Last4, string? PaymentReference);
+
+[JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+public sealed record WalletVaultCardInput(string? CardholderName, string? Number, int? ExpiryMonth, int? ExpiryYear, string? Expiry);
+
+public sealed record AgentCardView(string Id, string Brand, string Last4, string Expiry);
+
+public sealed record AgentPaymentView(
+    string RequestId, string Status, string ApprovalUrl, string ApprovalId, string MerchantName,
+    long AmountMinor, string Currency, string? Brand, string? Last4, string? PaymentReference);
+
+public sealed record CheckoutFillRequest(string CheckoutUrl, string MerchantHost, long AmountMinor, string Currency,
+    string Pan, int ExpiryMonth, int ExpiryYear, string CardholderName);
+
+public sealed record CheckoutFillResult(bool Completed, string Status);
+
+public interface ICheckoutFiller
+{
+    Task<CheckoutFillResult> FillAndSubmitAsync(CheckoutFillRequest request, CancellationToken ct);
+}
+
+public static class WalletCardVaultRules
+{
+    public static readonly TimeSpan ApprovalLifetime = TimeSpan.FromMinutes(5);
+    public static readonly TimeSpan AgentGrantLifetime = TimeSpan.FromHours(12);
+    public const int MaxCards = 8;
+
+    public static bool ValidMerchantId(string? value) =>
+        value is { Length: >= 1 and <= 100 } && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_');
+
+    public static bool ValidMerchantName(string? value) =>
+        value is { Length: >= 1 and <= 120 } && !value.Any(char.IsControl);
+
+    public static bool ValidCardholder(string? value) =>
+        value is { Length: >= 1 and <= 80 } && !value.Any(char.IsControl);
+
+    public static string? NormalizeHost(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        var s = raw.Trim().ToLowerInvariant();
+        if (s.Contains("://", StringComparison.Ordinal)) s = s[(s.IndexOf("://", StringComparison.Ordinal) + 3)..];
+        s = s.Split('/')[0].Split('?')[0].Split('#')[0];
+        if (s.Contains('@')) s = s[(s.LastIndexOf('@') + 1)..];
+        if (s.Contains(':')) s = s[..s.IndexOf(':')];
+        if (s.Length is 0 or > 253 || s.Contains(' ') || !s.Contains('.') || s.StartsWith('.') || s.EndsWith('.') || s.Contains(".."))
+            return null;
+        return s;
+    }
+
+    public static bool TryCheckoutUrl(string? raw, string merchantHost, bool allowLoopback, out string url)
+    {
+        url = "";
+        if (!Uri.TryCreate(raw, UriKind.Absolute, out var uri)) return false;
+        if (uri.Scheme != Uri.UriSchemeHttps && !(allowLoopback && uri.Scheme == Uri.UriSchemeHttp && uri.IsLoopback))
+            return false;
+        if (!string.IsNullOrEmpty(uri.UserInfo)) return false;
+        var host = uri.IdnHost.ToLowerInvariant();
+        if (host != merchantHost && !host.EndsWith("." + merchantHost, StringComparison.Ordinal)) return false;
+        url = uri.GetLeftPart(UriPartial.Path) + uri.Query;
+        return url.Length <= 500;
+    }
+}

@@ -1,9 +1,8 @@
 # RePay-operated vault — phase 1 (isolated sandbox)
 
 This folder remains the isolated **synthetic fixture** sandbox used by existing
-bridge checks. It is separate from the new on-device card vault in
-`Wallet/public/js/device-vault.js`, which stores real cards encrypted on the
-customer device and never sends PAN/CVV to this host.
+bridge checks. It is separate from the wallet card vault in `Wallet/CardVault`,
+which stores real cards envelope-encrypted in the existing Tarout database.
 
 The isolated sandbox vault is owned and operated by RePay. Phase 1
 introduced a separate .NET 10 core project and PostgreSQL persistence

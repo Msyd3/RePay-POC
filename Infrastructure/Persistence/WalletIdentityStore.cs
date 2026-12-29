@@ -127,6 +127,7 @@ public sealed partial class ConversationStore
         await InitializeWalletSubscriptionsAsync(db);
         await InitializeWalletDeletionAsync(db);
         await InitializeWalletCardNicknamesAsync(db);
+        await InitializeWalletCardVaultAsync(db);
     }
 
     public static string NewWalletToken()=>Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32));

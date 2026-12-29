@@ -47,6 +47,8 @@ public static class ServiceRegistration
         services.AddScoped<IAgentProvider>(sp => sp.GetRequiredService<StudioAgentClient>());
         services.AddScoped<AgentRouter>();
         services.AddSingleton<ConversationStore>();
+        services.AddSingleton<ICheckoutFiller, CompositeCheckoutFiller>();
+        services.AddSingleton<WalletVaultPaymentService>();
         // Current temporary profile directory uses Tarout conversation data.
         // Replace only this registration when the customer database moves to Google Cloud.
         services.AddSingleton<IUserProfileDirectory>(sp => sp.GetRequiredService<ConversationStore>());

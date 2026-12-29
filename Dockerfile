@@ -11,8 +11,9 @@ RUN dotnet publish tools/ConversationMigration/ConversationMigration.csproj -c R
 FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS runtime
 WORKDIR /app
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends curl \
+  && apt-get install -y --no-install-recommends curl chromium \
   && rm -rf /var/lib/apt/lists/*
+ENV CHROME_PATH=/usr/bin/chromium
 COPY --from=build /app/publish ./
 COPY --from=build /app/migration ./migration
 COPY --from=build /src/Wallet/public ./wallet

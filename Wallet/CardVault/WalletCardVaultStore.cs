@@ -1,0 +1,220 @@
+using System.Data.Common;
+using System.Security.Cryptography;
+
+namespace RePay.WhatsAppPoc.Services;
+
+public sealed partial class ConversationStore
+{
+    public async Task InitializeWalletCardVaultAsync(DbConnection db)
+    {
+        await using var cmd = db.CreateCommand();
+        cmd.CommandText = $"""
+            CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_wallet_vault_cards (
+                id TEXT PRIMARY KEY, user_id TEXT NOT NULL, brand TEXT NOT NULL, last4 TEXT NOT NULL,
+                expiry_month INTEGER NOT NULL, expiry_year INTEGER NOT NULL,
+                wrapped_dek TEXT NOT NULL, dek_nonce TEXT NOT NULL, dek_tag TEXT NOT NULL,
+                nonce TEXT NOT NULL, ciphertext TEXT NOT NULL, tag TEXT NOT NULL, created_at TEXT NOT NULL
+            )
+            """;
+        await cmd.ExecuteNonQueryAsync();
+        cmd.CommandText = $"CREATE INDEX IF NOT EXISTS repay_wallet_vault_cards_owner ON {SchemaPrefix}repay_wallet_vault_cards(user_id)";
+        await cmd.ExecuteNonQueryAsync();
+        cmd.CommandText = $"""
+            CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_wallet_vault_payments (
+                id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, card_id TEXT NOT NULL, merchant_host TEXT NOT NULL,
+                checkout_url TEXT NOT NULL, status TEXT NOT NULL CHECK(status IN ('pending','filled','failed','denied')),
+                payment_reference TEXT, created_at TEXT NOT NULL, filled_at TEXT
+            )
+            """;
+        await cmd.ExecuteNonQueryAsync();
+        cmd.CommandText = $"""
+            CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_wallet_agent_grants (
+                token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires_at TEXT NOT NULL
+            )
+            """;
+        await cmd.ExecuteNonQueryAsync();
+    }
+
+    public async Task<WalletVaultCard?> SaveWalletVaultCardAsync(string ownerId, byte[] kek, string pan, int month, int year, string name, DateTimeOffset now, CancellationToken ct)
+    {
+        if (!Guid.TryParse(ownerId, out _) || !VaultCardCrypto.Luhn(pan) || month is < 1 or > 12
+            || year < now.Year || year > now.Year + 20 || !WalletCardVaultRules.ValidCardholder(name))
+            return null;
+        var id = Guid.NewGuid().ToString("N");
+        var brand = VaultCardCrypto.Brand(pan);
+        var last4 = pan[^4..];
+        var sealedCard = VaultCardCrypto.Seal(kek, ownerId, id, pan, month, year, name);
+        await using var db = CreateConnection(); await db.OpenAsync(ct); await using var tx = await db.BeginTransactionAsync(ct);
+        if (!await LockWalletAccountAsync(db, tx, ownerId, ct) || await PendingDeletionAsync(db, tx, ownerId, ct) is not null)
+            return null;
+        await using var cmd = db.CreateCommand(); cmd.Transaction = tx;
+        cmd.CommandText = $"SELECT COUNT(*) FROM {SchemaPrefix}repay_wallet_vault_cards WHERE user_id=@owner";
+        Add(cmd, "owner", ownerId);
+        if (Convert.ToInt32(await cmd.ExecuteScalarAsync(ct)) >= WalletCardVaultRules.MaxCards) return null;
+        cmd.Parameters.Clear();
+        cmd.CommandText = $"""
+            INSERT INTO {SchemaPrefix}repay_wallet_vault_cards
+              (id,user_id,brand,last4,expiry_month,expiry_year,wrapped_dek,dek_nonce,dek_tag,nonce,ciphertext,tag,created_at)
+            VALUES (@id,@owner,@brand,@last4,@month,@year,@wrapped,@dnonce,@dtag,@nonce,@cipher,@tag,@now)
+            """;
+        Add(cmd, "id", id); Add(cmd, "owner", ownerId); Add(cmd, "brand", brand); Add(cmd, "last4", last4);
+        Add(cmd, "month", month); Add(cmd, "year", year);
+        Add(cmd, "wrapped", Convert.ToBase64String(sealedCard.WrappedDek));
+        Add(cmd, "dnonce", Convert.ToBase64String(sealedCard.DekNonce));
+        Add(cmd, "dtag", Convert.ToBase64String(sealedCard.DekTag));
+        Add(cmd, "nonce", Convert.ToBase64String(sealedCard.Nonce));
+        Add(cmd, "cipher", Convert.ToBase64String(sealedCard.Ciphertext));
+        Add(cmd, "tag", Convert.ToBase64String(sealedCard.Tag));
+        Add(cmd, "now", WalletTime(now));
+        await cmd.ExecuteNonQueryAsync(ct);
+        await AppendWalletAuditAsync(db, tx, ownerId, "vault.card.saved", now, ct);
+        await tx.CommitAsync(ct);
+        return new WalletVaultCard(id, brand, last4, month, year);
+    }
+
+    public async Task<IReadOnlyList<WalletVaultCard>> ListWalletVaultCardsAsync(string ownerId, CancellationToken ct)
+    {
+        await using var db = CreateConnection(); await db.OpenAsync(ct); await using var cmd = db.CreateCommand();
+        cmd.CommandText = $"""
+            SELECT id,brand,last4,expiry_month,expiry_year FROM {SchemaPrefix}repay_wallet_vault_cards
+            WHERE user_id=@owner ORDER BY created_at
+            """;
+        Add(cmd, "owner", ownerId);
+        var cards = new List<WalletVaultCard>();
+        await using var r = await cmd.ExecuteReaderAsync(ct);
+        while (await r.ReadAsync(ct))
+            cards.Add(new WalletVaultCard(r.GetString(0), r.GetString(1), r.GetString(2), Convert.ToInt32(r.GetValue(3)), Convert.ToInt32(r.GetValue(4))));
+        return cards;
+    }
+
+    public async Task<string> CreateWalletAgentGrantAsync(string ownerId, DateTimeOffset now, CancellationToken ct)
+    {
+        var grant = NewWalletToken();
+        await using var db = CreateConnection(); await db.OpenAsync(ct); await using var cmd = db.CreateCommand();
+        cmd.CommandText = $"""
+            INSERT INTO {SchemaPrefix}repay_wallet_agent_grants(token_hash,user_id,expires_at)
+            VALUES (@hash,@owner,@expires)
+            """;
+        Add(cmd, "hash", WalletHash(grant)); Add(cmd, "owner", ownerId);
+        Add(cmd, "expires", WalletTime(now + WalletCardVaultRules.AgentGrantLifetime));
+        await cmd.ExecuteNonQueryAsync(ct);
+        return grant;
+    }
+
+    public async Task<string?> ReadWalletAgentGrantAsync(string grant, DateTimeOffset now, CancellationToken ct)
+    {
+        if (!ValidWalletToken(grant)) return null;
+        await using var db = CreateConnection(); await db.OpenAsync(ct); await using var cmd = db.CreateCommand();
+        cmd.CommandText = $"""
+            SELECT user_id FROM {SchemaPrefix}repay_wallet_agent_grants
+            WHERE token_hash=@hash AND expires_at>@now
+              AND NOT EXISTS (SELECT 1 FROM {SchemaPrefix}repay_wallet_deletion_requests WHERE user_id={SchemaPrefix}repay_wallet_agent_grants.user_id)
+            """;
+        Add(cmd, "hash", WalletHash(grant)); Add(cmd, "now", WalletTime(now));
+        return await cmd.ExecuteScalarAsync(ct) as string;
+    }
+
+    public async Task<WalletVaultPayment?> CreateWalletVaultPaymentAsync(string ownerId, string? cardId, string merchantId,
+        string merchantName, string merchantHost, string checkoutUrl, long amountMinor, string currency, DateTimeOffset now, CancellationToken ct)
+    {
+        if (!WalletCardVaultRules.ValidMerchantId(merchantId) || !WalletCardVaultRules.ValidMerchantName(merchantName)
+            || WalletCardVaultRules.NormalizeHost(merchantHost) is not { } host
+            || string.IsNullOrWhiteSpace(checkoutUrl)
+            || currency != "SAR" || amountMinor is <= 0 or > 9007199254740991L)
+            return null;
+        var cards = await ListWalletVaultCardsAsync(ownerId, ct);
+        var card = string.IsNullOrWhiteSpace(cardId)
+            ? cards.Count == 1 ? cards[0] : null
+            : cards.FirstOrDefault(c => c.Id == cardId);
+        if (card is null) return null;
+        var quote = await CreateWalletApprovalAsync(ownerId, merchantId, merchantName, amountMinor, currency, now,
+            WalletCardVaultRules.ApprovalLifetime, ct);
+        await using var db = CreateConnection(); await db.OpenAsync(ct); await using var cmd = db.CreateCommand();
+        cmd.CommandText = $"""
+            INSERT INTO {SchemaPrefix}repay_wallet_vault_payments
+              (id,owner_id,card_id,merchant_host,checkout_url,status,created_at)
+            VALUES (@id,@owner,@card,@host,@url,'pending',@now)
+            """;
+        Add(cmd, "id", quote.Id); Add(cmd, "owner", ownerId); Add(cmd, "card", card.Id);
+        Add(cmd, "host", host); Add(cmd, "url", checkoutUrl); Add(cmd, "now", WalletTime(now));
+        await cmd.ExecuteNonQueryAsync(ct);
+        return new WalletVaultPayment(quote.Id, ownerId, card.Id, merchantId, merchantName, host, checkoutUrl, amountMinor, currency,
+            quote.QuoteVersion, "pending", quote.ExpiresAt, card.Brand, card.Last4, null);
+    }
+
+    public async Task<WalletVaultPayment?> ReadWalletVaultPaymentAsync(string ownerId, string id, DateTimeOffset now, CancellationToken ct)
+    {
+        if (!WalletSecurity.IsOpaqueReviewId(id)) return null;
+        await using var db = CreateConnection(); await db.OpenAsync(ct); await using var cmd = db.CreateCommand();
+        cmd.CommandText = $"""
+            SELECT p.id,p.owner_id,p.card_id,a.merchant_id,a.merchant_name,p.merchant_host,p.checkout_url,a.amount_minor,a.currency,
+                   a.quote_version,p.status,a.expires_at,c.brand,c.last4,p.payment_reference
+            FROM {SchemaPrefix}repay_wallet_vault_payments p
+            JOIN {SchemaPrefix}repay_wallet_payment_approvals a ON a.id=p.id AND a.owner_id=p.owner_id
+            JOIN {SchemaPrefix}repay_wallet_vault_cards c ON c.id=p.card_id AND c.user_id=p.owner_id
+            WHERE p.id=@id AND p.owner_id=@owner
+              AND NOT EXISTS (SELECT 1 FROM {SchemaPrefix}repay_wallet_deletion_requests WHERE user_id=@owner)
+            """;
+        Add(cmd, "id", id); Add(cmd, "owner", ownerId);
+        await using var r = await cmd.ExecuteReaderAsync(ct);
+        if (!await r.ReadAsync(ct)) return null;
+        var expires = DateTimeOffset.Parse(r.GetString(11));
+        var status = r.GetString(10);
+        if (status == "pending" && expires <= now) status = "expired";
+        return new WalletVaultPayment(r.GetString(0), r.GetString(1), r.GetString(2), r.GetString(3), r.GetString(4),
+            r.GetString(5), r.GetString(6), r.GetInt64(7), r.GetString(8), r.GetString(9), status, expires,
+            r.GetString(12), r.GetString(13), r.IsDBNull(14) ? null : r.GetString(14));
+    }
+
+    public async Task<bool> DenyWalletVaultPaymentAsync(string ownerId, string id, WalletApprovalDecision decision, DateTimeOffset now, CancellationToken ct)
+    {
+        if (!await DecideWalletApprovalAsync(ownerId, id, decision, now, ct)) return false;
+        await SetVaultPaymentStatusAsync(ownerId, id, "denied", null, now, ct);
+        return true;
+    }
+
+    public async Task<bool> ConsumeWalletVaultPaymentAsync(string ownerId, string id, WalletApprovalDecision decision, DateTimeOffset now, CancellationToken ct)
+    {
+        if (!await DecideWalletApprovalAsync(ownerId, id, decision, now, ct)) return false;
+        return await ConsumeWalletApprovalAsync(ownerId, id, decision, now, ct);
+    }
+
+    public async Task<(string Pan, int Month, int Year, string Name)?> OpenWalletVaultCardAsync(string ownerId, string cardId, byte[] kek, CancellationToken ct)
+    {
+        await using var db = CreateConnection(); await db.OpenAsync(ct); await using var cmd = db.CreateCommand();
+        cmd.CommandText = $"""
+            SELECT wrapped_dek,dek_nonce,dek_tag,nonce,ciphertext,tag
+            FROM {SchemaPrefix}repay_wallet_vault_cards WHERE id=@id AND user_id=@owner
+            """;
+        Add(cmd, "id", cardId); Add(cmd, "owner", ownerId);
+        await using var r = await cmd.ExecuteReaderAsync(ct);
+        if (!await r.ReadAsync(ct)) return null;
+        try
+        {
+            return VaultCardCrypto.Open(kek, ownerId, cardId,
+                Convert.FromBase64String(r.GetString(0)), Convert.FromBase64String(r.GetString(1)), Convert.FromBase64String(r.GetString(2)),
+                Convert.FromBase64String(r.GetString(3)), Convert.FromBase64String(r.GetString(4)), Convert.FromBase64String(r.GetString(5)));
+        }
+        catch (CryptographicException) { return null; }
+    }
+
+    public Task MarkWalletVaultPaymentAsync(string ownerId, string id, string status, string? reference, DateTimeOffset now, CancellationToken ct) =>
+        SetVaultPaymentStatusAsync(ownerId, id, status, reference, now, ct);
+
+    private async Task SetVaultPaymentStatusAsync(string ownerId, string id, string status, string? reference, DateTimeOffset now, CancellationToken ct)
+    {
+        await using var db = CreateConnection(); await db.OpenAsync(ct); await using var cmd = db.CreateCommand();
+        cmd.CommandText = $"""
+            UPDATE {SchemaPrefix}repay_wallet_vault_payments
+            SET status=@status, payment_reference=@ref, filled_at=@now
+            WHERE id=@id AND owner_id=@owner AND status='pending'
+            """;
+        Add(cmd, "status", status);
+        var referenceParameter = cmd.CreateParameter();
+        referenceParameter.ParameterName = "ref";
+        referenceParameter.Value = (object?)reference ?? DBNull.Value;
+        cmd.Parameters.Add(referenceParameter);
+        Add(cmd, "now", WalletTime(now)); Add(cmd, "id", id); Add(cmd, "owner", ownerId);
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+}

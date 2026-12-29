@@ -4,21 +4,7 @@ One canonical user ID in the existing Tarout PostgreSQL database. The wallet use
 
 Legacy /summary links redirect to the new approval screen. Transfer reviews are authorized against the same sender identity; only a simulated acknowledgement is available, never a real transfer. The old interface source is removed from the active module and remains recoverable in Git history.
 
-## Device card vault
-The on-device vault is gated by `RePay__WalletCardVaultEnabled` and stays off in production by default. When enabled on the first-party wallet host, the customer can save a real card (number, expiry, cardholder name) encrypted in the browser. The PAN never goes to RePay servers. CVV is never stored; the customer types it at fill time.
+## Card vault and MCP pay
+The vault is gated by `RePay__WalletCardVaultEnabled` and `RePay__WalletMcpEnabled`, both off in production by default. Cards are envelope-encrypted in the existing Tarout database. CVV is never stored. After the customer accepts on `/approval/{id}`, the server fills the merchant checkout. See [docs/wallet-card-vault.md](../docs/wallet-card-vault.md).
 
-Unlock uses a local PIN that wraps a WebCrypto AES-GCM key. That is the simplest on-device secret that does not send a key to the server and does not require passkeys. Approval before fill is a single **موافقة / Approve** button.
-
-Fill happens locally:
-- Wallet checkout: `/vault-checkout`
-- Merchant sites: Chromium extension in `Wallet/Extension`
-
-Owner trigger:
-
-```js
-await RePayVault.approveAndFill({ vault, pin, cardId, cvv, document, approved: true });
-```
-
-The GitHub Pages split origin must not collect card data. Isolated synthetic vault fixtures remain in [Vault](Vault/README.md) and are a separate sandbox.
-
-Before real customer cards in production: security review, PCI DSS scope assessment for device-side storage, key-management review, and confirmation that logs/analytics never receive PAN/CVV.
+Isolated synthetic vault fixtures remain in [Vault](Vault/README.md) and are a separate sandbox.
