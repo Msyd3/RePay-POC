@@ -128,6 +128,7 @@ public sealed partial class ConversationStore
         await InitializeWalletDeletionAsync(db);
         await InitializeWalletCardNicknamesAsync(db);
         await InitializeWalletCardVaultAsync(db);
+        await InitializeWalletOAuthAsync(db);
         await InitializeWalletPasskeysAsync(db);
     }
 

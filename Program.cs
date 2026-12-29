@@ -9,14 +9,21 @@ if (int.TryParse(Environment.GetEnvironmentVariable("PORT"), out var port) && po
 builder.WebHost.ConfigureKestrel(server => server.Limits.MaxRequestBodySize = 1024 * 1024);
 builder.Services.AddRePayPlatform(builder.Configuration);
 var repay = builder.Configuration.GetSection(RePayOptions.SectionName).Get<RePayOptions>() ?? new RePayOptions();
-builder.Services.AddCors(options => options.AddPolicy("wallet-summary", policy =>
-    policy.WithOrigins(repay.WalletOrigins).WithMethods("GET", "POST", "PATCH", "DELETE")
-        .WithHeaders("Accept", "Authorization", "Content-Type", "X-CSRF-Token")));
+builder.Services.AddCors(options =>
+{
+    options.AddPolicy("wallet-summary", policy =>
+        policy.WithOrigins(repay.WalletOrigins).WithMethods("GET", "POST", "PATCH", "DELETE")
+            .WithHeaders("Accept", "Authorization", "Content-Type", "X-CSRF-Token"));
+    options.AddPolicy("oauth-public", policy =>
+        policy.AllowAnyOrigin().WithMethods("GET", "POST", "OPTIONS")
+            .WithHeaders("Accept", "Authorization", "Content-Type", "MCP-Protocol-Version"));
+});
 
 builder.Services.AddRateLimiter(options =>
 {
     options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
     options.AddPolicy("wallet-auth", ctx => WalletSecurity.IpLimit(ctx, 120));
+    options.AddPolicy("oauth-register", ctx => WalletSecurity.IpLimit(ctx, 20));
     options.AddPolicy("wallet-subscription-search", ctx => WalletSecurity.IpLimit(ctx, 8));
     options.AddPolicy("wallet-otp-send", ctx => WalletSecurity.IpLimit(ctx, 20));
     options.AddPolicy("wallet-otp-verify", ctx => WalletSecurity.IpLimit(ctx, 40));
@@ -59,6 +66,7 @@ app.MapWalletApi();
 app.MapWalletCardVaultApi();
 app.MapWalletPasskeyApi();
 app.MapWalletMcp();
+app.MapWalletOAuth();
 app.MapGet("/analytics", () => Results.Redirect("/analytics.html"));
 app.MapGet("/api/analytics/login-mode", (Microsoft.Extensions.Options.IOptions<RePayOptions> options, HttpContext context) =>
 {

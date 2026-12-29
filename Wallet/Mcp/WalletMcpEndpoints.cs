@@ -11,20 +11,36 @@ public static class WalletMcpEndpoints
 
     public static void MapWalletMcp(this WebApplication app)
     {
-        app.MapPost("/mcp", HandleAsync).RequireRateLimiting("wallet-auth");
+        app.MapGet("/mcp", () => Results.StatusCode(StatusCodes.Status405MethodNotAllowed)).RequireCors("oauth-public");
+        app.MapPost("/mcp", HandleAsync).RequireCors("oauth-public").RequireRateLimiting("wallet-auth");
     }
 
     private static async Task<IResult> HandleAsync(HttpContext ctx, IOptions<RePayOptions> options, ConversationStore db, CancellationToken ct)
     {
         ctx.Response.Headers.CacheControl = "no-store";
+        ctx.Response.ContentType = "application/json";
         var cfg = options.Value;
         if (!cfg.WalletMcpEnabled || !cfg.WalletCardVaultEnabled || !cfg.WalletAuthEnabled || !db.HasDurableWebhookInbox)
             return Results.NotFound();
-        if (!AuthorizedAgent(ctx, cfg)) return Results.Unauthorized();
         var grant = ctx.Request.Headers["X-RePay-Agent-Grant"].ToString();
-        var grantInfo = await db.ReadWalletAgentGrantInfoAsync(grant, DateTimeOffset.UtcNow, ct);
-        if (grantInfo is null) return Results.Unauthorized();
-        var ownerId = grantInfo.Value.UserId;
+        string ownerId;
+        string? agentName;
+        var legacy = AuthorizedAgent(ctx, cfg);
+        if (legacy)
+        {
+            var grantInfo = await db.ReadWalletAgentGrantInfoAsync(grant, DateTimeOffset.UtcNow, ct);
+            if (grantInfo is null) return UnauthorizedMcp(ctx, cfg);
+            ownerId = grantInfo.Value.UserId;
+            agentName = AgentName(grantInfo.Value.ClientName, grantInfo.Value.Label);
+        }
+        else
+        {
+            var bearer = Bearer(ctx);
+            var access = bearer is null ? null : await db.ReadWalletOAuthAccessAsync(bearer, DateTimeOffset.UtcNow, ct);
+            if (access is null) return UnauthorizedMcp(ctx, cfg);
+            ownerId = access.UserId;
+            agentName = access.ClientName;
+        }
 
         JsonDocument doc;
         try { doc = await JsonDocument.ParseAsync(ctx.Request.Body, cancellationToken: ct); }
@@ -37,8 +53,8 @@ public static class WalletMcpEndpoints
             if (method is "initialize")
             {
                 var clientName = ReadClientName(root);
-                if (clientName is not null) await db.SetWalletAgentGrantClientAsync(grant, clientName, ct);
-                return RpcOk(id, new { protocolVersion = "2024-11-05", capabilities = new { tools = new { } }, serverInfo = new { name = "repay-wallet", version = "1.0.0" } });
+                if (legacy && clientName is not null) await db.SetWalletAgentGrantClientAsync(grant, clientName, ct);
+                return RpcOk(id, new { protocolVersion = NegotiatedVersion(root), capabilities = new { tools = new { } }, serverInfo = new { name = "repay-wallet", version = "1.0.0" } });
             }
             if (method is "notifications/initialized" or "initialized")
                 return Results.NoContent();
@@ -55,7 +71,7 @@ public static class WalletMcpEndpoints
             return name switch
             {
                 "list_saved_cards" => await ListCards(id, db, ownerId, ct),
-                "repay_pay" => await Pay(id, db, cfg, ownerId, args, AgentName(grantInfo.Value.ClientName, grantInfo.Value.Label), ct),
+                "repay_pay" => await Pay(id, db, cfg, ownerId, args, agentName, ct),
                 "get_payment_status" => await Status(id, db, cfg, ownerId, args, ct),
                 _ => ToolError(id, "unknown_tool")
             };
@@ -164,6 +180,26 @@ public static class WalletMcpEndpoints
             }
         }
         return false;
+    }
+
+    private static IResult UnauthorizedMcp(HttpContext ctx, RePayOptions cfg)
+    {
+        var issuer = WalletOAuthEndpoints.Issuer(cfg);
+        ctx.Response.Headers.WWWAuthenticate = $"Bearer resource_metadata=\"{issuer}/.well-known/oauth-protected-resource\"";
+        return Results.Json(new { error = "unauthorized" }, statusCode: 401);
+    }
+
+    private static string? Bearer(HttpContext ctx)
+    {
+        var header = ctx.Request.Headers.Authorization.ToString();
+        return header.StartsWith("Bearer ", StringComparison.Ordinal) ? header[7..] : null;
+    }
+
+    private static string NegotiatedVersion(JsonElement root)
+    {
+        var requested = root.TryGetProperty("params", out var parms) && parms.ValueKind == JsonValueKind.Object
+            && parms.TryGetProperty("protocolVersion", out var version) ? version.GetString() : null;
+        return requested is "2025-06-18" or "2025-03-26" or "2024-11-05" ? requested : "2025-06-18";
     }
 
     private static bool AuthorizedAgent(HttpContext ctx, RePayOptions cfg)

@@ -13,6 +13,7 @@ Keep these off in production until review:
 - `RePay__WalletWebAuthnOrigins` default `https://wallet.repay.sa`
 - `RePay__WalletApprovalWebAuthnRequired` default `true`
 - `RePay__WalletMcpSandboxToken` = agent bearer token, secret only
+- `RePay__WalletOAuthIssuer` default `https://repay-whatsapp-gateway-xtnyng.tarout.app`
 
 Wallet auth and a durable database are required.
 
@@ -48,6 +49,18 @@ Response:
 Same auth as add-card. Success is `204`. A missing card, or a card that belongs to another account, is `404`. Missing CSRF is `403`.
 
 Delete removes the encrypted card row and its wrapped data key. Pending payments and approvals that reference that card are marked denied, so they cannot be approved or filled. `list_saved_cards` no longer returns the card.
+
+## MCP OAuth
+
+Consumer agents connect with OAuth 2.1 and PKCE. The issuer is `RePay__WalletOAuthIssuer`. The MCP resource is `{issuer}/mcp`.
+
+- `GET /.well-known/oauth-protected-resource` and `GET /.well-known/oauth-protected-resource/mcp`
+- `GET /.well-known/oauth-authorization-server`
+- `POST /oauth/register`, `GET /oauth/authorize`, `POST /oauth/token`, `POST /oauth/revoke`
+- Wallet consent: `GET /api/wallet/oauth/requests/{requestId}` and `POST /api/wallet/oauth/requests/{requestId}/decision` with `{ "decision": "allow"|"deny" }` returning `{ "redirectUrl" }`
+- `GET /api/wallet/agents/connections` and `DELETE /api/wallet/agents/connections/{id}`
+
+`POST /mcp` accepts `Authorization: Bearer <oauth access token>` alone. The legacy sandbox token plus `X-RePay-Agent-Grant` still works. A 401 includes `WWW-Authenticate: Bearer resource_metadata="{issuer}/.well-known/oauth-protected-resource"`.
 
 ## MCP
 
