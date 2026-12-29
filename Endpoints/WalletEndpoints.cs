@@ -459,7 +459,7 @@ public static partial class WalletEndpoints
             var token=Token(ctx,options.Value);if(token is null)return Results.Unauthorized();
             var owner=await db.ReadWalletSessionAsync(token,DateTimeOffset.UtcNow,ct);if(owner is null)return Results.Unauthorized();
             var payment=options.Value.WalletCardVaultEnabled?await db.ReadWalletVaultPaymentAsync(owner.UserId,id,DateTimeOffset.UtcNow,ct):null;
-            if(payment is not null)return Results.Ok(new{payment.Id,payment.MerchantId,payment.MerchantName,payment.MerchantHost,payment.AmountMinor,payment.Currency,payment.QuoteVersion,payment.Status,payment.ExpiresAt,payment.Brand,payment.Last4,payment.PaymentReference});
+            if(payment is not null)return Results.Ok(new{payment.Id,payment.MerchantId,payment.MerchantName,payment.MerchantHost,payment.AmountMinor,payment.Currency,payment.QuoteVersion,payment.Status,payment.ExpiresAt,payment.Brand,payment.Last4,payment.PaymentReference,payment.ActionUrl,payment.RequiresCvv});
             if(!options.Value.WalletApprovalReadEnabled||WalletSecurity.IsSplitFrontend(ctx,options.Value))return Results.NotFound();
             var quote=await db.ReadWalletApprovalAsync(owner.UserId,id,DateTimeOffset.UtcNow,ct);
             return quote is null?Results.NotFound():Results.Ok(new{quote.Id,quote.MerchantId,quote.MerchantName,quote.AmountMinor,quote.Currency,quote.QuoteVersion,quote.Status,quote.ExpiresAt});
@@ -473,13 +473,34 @@ public static partial class WalletEndpoints
             {
                 var vault=ctx.RequestServices.GetService<WalletVaultPaymentService>();
                 if(vault is null)return Results.StatusCode(503);
-                var filled=await vault.AcceptAsync(owner.UserId,id,request,ct);
-                return filled is null?Results.Conflict():Results.Ok(new{filled.Id,filled.Status,filled.PaymentReference,filled.Brand,filled.Last4});
+                if(!string.IsNullOrWhiteSpace(request.Cvv) && !WalletCardVaultRules.ValidCvv(request.Cvv,null))return Results.BadRequest(new{status="invalid_cvv"});
+                var filled=await vault.AcceptAsync(owner.UserId,id,request,request.Cvv,ct);
+                return filled is null?Results.Conflict():Results.Ok(new{filled.Id,filled.Status,filled.PaymentReference,filled.Brand,filled.Last4,filled.ActionUrl,filled.RequiresCvv});
             }
             if(!options.Value.WalletApprovalReadEnabled||WalletSecurity.IsSplitFrontend(ctx,options.Value))return Results.NotFound();
             var quote=await db.ReadWalletApprovalAsync(owner.UserId,id,DateTimeOffset.UtcNow,ct);if(quote is null)return Results.NotFound();
             return await db.DecideWalletApprovalAsync(owner.UserId,id,request,DateTimeOffset.UtcNow,ct)
                 ? Results.NoContent():Results.Conflict();
+        }).RequireRateLimiting("wallet-auth");
+        routes.MapGet("/wallet/approvals/{id}/challenge",async (string id,HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db,CancellationToken ct)=>{
+            ctx.Response.Headers.CacheControl="no-store";
+            if(!Enabled(ctx,options.Value,db)||!options.Value.WalletCardVaultEnabled)return Results.NotFound();
+            var token=Token(ctx,options.Value);if(token is null)return Results.Unauthorized();
+            var owner=await db.ReadWalletSessionAsync(token,DateTimeOffset.UtcNow,ct);if(owner is null)return Results.Unauthorized();
+            var vault=ctx.RequestServices.GetService<WalletVaultPaymentService>();
+            if(vault is null)return Results.StatusCode(503);
+            var challenge=await vault.ReadChallengeAsync(owner.UserId,id,ct);
+            return challenge is null?Results.NotFound():Results.Ok(new{challenge.Type,challenge.Prompt,challenge.Fields,screenshotDataUrl=challenge.ScreenshotDataUrl});
+        }).RequireRateLimiting("wallet-auth");
+        routes.MapPost("/wallet/approvals/{id}/challenge",async (string id,WalletChallengeInput request,HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db,CancellationToken ct)=>{
+            ctx.Response.Headers.CacheControl="no-store";
+            if(!Enabled(ctx,options.Value,db)||!options.Value.WalletCardVaultEnabled)return Results.NotFound();
+            var token=Token(ctx,options.Value);if(!Csrf(ctx,options.Value,token))return Results.StatusCode(403);
+            var owner=await db.ReadWalletSessionAsync(token!,DateTimeOffset.UtcNow,ct);if(owner is null)return Results.Unauthorized();
+            var vault=ctx.RequestServices.GetService<WalletVaultPaymentService>();
+            if(vault is null)return Results.StatusCode(503);
+            var payment=await vault.ContinueChallengeAsync(owner.UserId,id,request.Code,request.Fields,ct);
+            return payment is null?Results.Conflict():Results.Ok(new{payment.Id,payment.Status,payment.PaymentReference,payment.Brand,payment.Last4,payment.ActionUrl});
         }).RequireRateLimiting("wallet-auth");
         routes.MapPost("/profile/deletion",async (WalletDeletionConfirmation request,HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db,CancellationToken ct)=>{
             ctx.Response.Headers.CacheControl="no-store";var token=Token(ctx,options.Value);

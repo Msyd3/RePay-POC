@@ -1,6 +1,6 @@
 # Wallet MCP
 
-When `RePay__WalletMcpEnabled` and `RePay__WalletCardVaultEnabled` are on, `POST /mcp` exposes `list_saved_cards`, `repay_pay`, and `get_payment_status`. Responses contain masked card metadata, approval status, and a payment reference only. See [docs/wallet-card-vault.md](../../docs/wallet-card-vault.md).
+When `RePay__WalletMcpEnabled` and `RePay__WalletCardVaultEnabled` are on, `POST /mcp` exposes `list_saved_cards`, `repay_pay`, and `get_payment_status`. Responses contain masked card metadata, approval status, a payment reference, and `actionUrl` when the customer must complete a bank challenge. They never contain PAN, CVV, or challenge codes. See [docs/wallet-card-vault.md](../../docs/wallet-card-vault.md).
 
 The notes below remain the long-term authorization target.
 The wallet owns identity, authorization, approval and vault isolation. An MCP connection does not grant access to user data, a browsing session or payment authority.
