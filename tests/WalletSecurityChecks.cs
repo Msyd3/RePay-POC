@@ -224,5 +224,38 @@ internal static class WalletSecurityChecks
             allPaidSlots &= await db.CreateWalletChallengeAsync(ConversationStore.NewWalletToken(),"9665"+(i+10000000).ToString(),ConversationStore.NewWalletToken(),"123456",paidTime,default,limitPaidSms:true);
         check(allPaidSlots,"Paid SMS quota accepts all slots before limit");
         check(!await db.CreateWalletChallengeAsync(ConversationStore.NewWalletToken(),"966599999999",ConversationStore.NewWalletToken(),"123456",paidTime,default,limitPaidSms:true),"Shared paid SMS quota blocks rotation across unrelated phones");
+        // Email-only quota batching must keep atomic, durable behavior. No
+        // transport is called. All dates, addresses and codes are synthetic.
+        var mailTime=paidTime.AddDays(1);
+        var mailName="quota-"+Guid.NewGuid().ToString("N");
+        var mailKey=ConversationStore.EmailChallengeKey(mailName+"@example.com");
+        var mailBrowser=ConversationStore.NewWalletToken();
+        string lastAllowed="";
+        for(int i=0;i<WalletSecurity.OtpSendsPerHour;i++)
+        {
+            lastAllowed=ConversationStore.NewWalletToken();
+            check(await db.CreateWalletChallengeAsync(lastAllowed,mailKey,mailBrowser,"123456",mailTime.AddMinutes(i),default,limitPaidEmail:true),"Email quota batch accepts one per-email slot");
+        }
+        var blockedMailTime=mailTime.AddMinutes(WalletSecurity.OtpSendsPerHour);
+        check(!await db.CreateWalletChallengeAsync(ConversationStore.NewWalletToken(),mailKey,ConversationStore.NewWalletToken(),"123456",blockedMailTime,default,limitPaidEmail:true),"Batched email per-address limit blocks browser rotation");
+        check(await db.CurrentWalletChallengeAsync(mailKey,mailBrowser,blockedMailTime,default)==lastAllowed,"Failed batch preserves the earlier email challenge");
+        bool allMailSlots=true;
+        for(int i=WalletSecurity.OtpSendsPerHour;i<WalletSecurity.SmsSendsPerHour;i++)
+            allMailSlots &= await db.CreateWalletChallengeAsync(ConversationStore.NewWalletToken(),ConversationStore.EmailChallengeKey(mailName+"-"+i+"@example.com"),ConversationStore.NewWalletToken(),"123456",blockedMailTime,default,limitPaidEmail:true);
+        check(allMailSlots,"A failed per-email batch consumed no shared email quota");
+        var mailOverflow=ConversationStore.EmailChallengeKey(mailName+"-overflow@example.com");
+        var overflowBrowser=ConversationStore.NewWalletToken();
+        check(!await db.CreateWalletChallengeAsync(ConversationStore.NewWalletToken(),mailOverflow,overflowBrowser,"123456",blockedMailTime,default,limitPaidEmail:true),"Batched global email hourly limit blocks unrelated addresses");
+        check(await db.CurrentWalletChallengeAsync(mailOverflow,overflowBrowser,blockedMailTime,default) is null,"Shared quota rejection leaves no new challenge");
+        var nextMailHour=mailTime.AddHours(1);
+        bool allNewMailSlots=true;
+        for(int i=0;i<WalletSecurity.OtpSendsPerDay;i++)
+        {
+            var slot=nextMailHour.AddHours(i/WalletSecurity.OtpSendsPerHour).AddMinutes(i%WalletSecurity.OtpSendsPerHour);
+            allNewMailSlots &= await db.CreateWalletChallengeAsync(ConversationStore.NewWalletToken(),mailOverflow,overflowBrowser,"123456",slot,default,limitPaidEmail:true);
+        }
+        check(allNewMailSlots,"Blocked global email batch leaves the full per-address daily quota untouched");
+        check(!await db.CreateWalletChallengeAsync(ConversationStore.NewWalletToken(),mailOverflow,overflowBrowser,"123456",nextMailHour.AddHours(4),default,limitPaidEmail:true),"Batched per-address daily quota remains enforced");
+
     }
 }

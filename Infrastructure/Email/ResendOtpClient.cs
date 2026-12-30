@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Text;
 using System.Text.Json;
@@ -43,15 +44,23 @@ public sealed class ResendOtpClient(HttpClient http,IOptions<RePayOptions> optio
         request.Content=new StringContent(payload,Encoding.UTF8,"application/json");
         // Resend returns 200 with an id on acceptance, not delivery. Never
         // retry here or log the response, recipient, OTP, body, or credential.
+        // Measure provider acceptance (not inbox delivery). Only the elapsed
+        // milliseconds and outcome are logged; no recipient/code/body/token.
+        var started=Stopwatch.GetTimestamp();
         try
         {
             using var response=await http.SendAsync(request,HttpCompletionOption.ResponseHeadersRead,ct);
-            if(response.StatusCode==HttpStatusCode.OK)return true;
-            logger.LogWarning("Resend OTP submission rejected, HTTP {StatusCode}.",(int)response.StatusCode);
+            var elapsed=Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+            if(response.StatusCode==HttpStatusCode.OK)
+            {
+                logger.LogInformation("Resend OTP submission accepted in {ElapsedMilliseconds:F0} ms.",elapsed);
+                return true;
+            }
+            logger.LogWarning("Resend OTP submission rejected, HTTP {StatusCode}, in {ElapsedMilliseconds:F0} ms.",(int)response.StatusCode,elapsed);
             return false;
         }
-        catch(HttpRequestException){logger.LogWarning("Resend OTP submission failed.");return false;}
-        catch(OperationCanceledException) when(!ct.IsCancellationRequested){logger.LogWarning("Resend OTP submission timed out.");return false;}
+        catch(HttpRequestException){logger.LogWarning("Resend OTP submission failed after {ElapsedMilliseconds:F0} ms.",Stopwatch.GetElapsedTime(started).TotalMilliseconds);return false;}
+        catch(OperationCanceledException) when(!ct.IsCancellationRequested){logger.LogWarning("Resend OTP submission timed out after {ElapsedMilliseconds:F0} ms.",Stopwatch.GetElapsedTime(started).TotalMilliseconds);return false;}
     }
 
     // Email-safe layout: explicit direction/alignment on cells, plus one

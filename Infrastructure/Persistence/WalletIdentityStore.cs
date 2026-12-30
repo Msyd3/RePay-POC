@@ -186,17 +186,46 @@ public sealed partial class ConversationStore
             budgets.Add(("@resend-global","hour",hour,WalletSecurity.SmsSendsPerHour));
             budgets.Add(("@resend-global","day",day,WalletSecurity.SmsSendsPerDay));
         }
-        foreach(var entry in budgets)
+        if(limitPaidEmail&&!limitPaidSms)
         {
+            // One parameterized UPSERT for the four email quota buckets.
+            // The affected-row count includes only successful increments; if
+            // any bucket is full roll back ALL increments and the challenge,
+            // exactly as before. This saves three PostgreSQL round trips on
+            // the email-only path without changing SMS or quota semantics.
             cmd.Parameters.Clear();
+            var rows=new List<string>(budgets.Count);
+            var limits=new List<string>(budgets.Count);
+            for(var i=0;i<budgets.Count;i++)
+            {
+                var entry=budgets[i];
+                rows.Add($"(@phone{i},@bucket{i},@start{i},1)");
+                limits.Add($"WHEN excluded.phone=@phone{i} AND excluded.bucket=@bucket{i} THEN @limit{i}");
+                Add(cmd,$"phone{i}",entry.Phone);Add(cmd,$"bucket{i}",entry.Name);
+                Add(cmd,$"start{i}",WalletTime(entry.Start));Add(cmd,$"limit{i}",entry.Limit);
+            }
             cmd.CommandText=$"""
                 INSERT INTO {SchemaPrefix}repay_wallet_otp_budget(phone,bucket,window_start,used)
-                VALUES(@phone,@bucket,@start,1)
+                VALUES {string.Join(",",rows)}
                 ON CONFLICT(phone,bucket,window_start) DO UPDATE SET used=repay_wallet_otp_budget.used+1
-                WHERE repay_wallet_otp_budget.used<@limit
+                WHERE repay_wallet_otp_budget.used < CASE {string.Join(" ",limits)} END
                 """;
-            Add(cmd,"phone",entry.Phone);Add(cmd,"bucket",entry.Name);Add(cmd,"start",WalletTime(entry.Start));Add(cmd,"limit",entry.Limit);
-            if(await cmd.ExecuteNonQueryAsync(ct)!=1){await tx.RollbackAsync(ct);return false;}
+            if(await cmd.ExecuteNonQueryAsync(ct)!=budgets.Count){await tx.RollbackAsync(ct);return false;}
+        }
+        else
+        {
+            foreach(var entry in budgets)
+            {
+                cmd.Parameters.Clear();
+                cmd.CommandText=$"""
+                    INSERT INTO {SchemaPrefix}repay_wallet_otp_budget(phone,bucket,window_start,used)
+                    VALUES(@phone,@bucket,@start,1)
+                    ON CONFLICT(phone,bucket,window_start) DO UPDATE SET used=repay_wallet_otp_budget.used+1
+                    WHERE repay_wallet_otp_budget.used<@limit
+                    """;
+                Add(cmd,"phone",entry.Phone);Add(cmd,"bucket",entry.Name);Add(cmd,"start",WalletTime(entry.Start));Add(cmd,"limit",entry.Limit);
+                if(await cmd.ExecuteNonQueryAsync(ct)!=1){await tx.RollbackAsync(ct);return false;}
+            }
         }
         cmd.Parameters.Clear();cmd.CommandText=$"DELETE FROM {SchemaPrefix}repay_wallet_otp_budget WHERE window_start<@cutoff";
         Add(cmd,"cutoff",WalletTime(day.AddDays(-1)));await cmd.ExecuteNonQueryAsync(ct);
