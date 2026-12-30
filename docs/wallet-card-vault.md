@@ -74,9 +74,11 @@ Headers:
 
 Tools:
 
-1. `list_saved_cards` → `{ cards: [{ id, brand, last4 }] }`. Expiry is not returned to the agent.
-2. `repay_pay` `{ merchantHost, checkoutUrl, amountMinor, currency, cardId?, merchantId?, merchantName?, productName? }` → `{ requestId, status: "pending", approvalUrl, approvalId, brand, last4, amountMinor, currency, merchantName, reason }`. `productName` is optional, at most 200 characters, and shown on the approval page. For an OAuth connection, `agentName` is the verified agent name, or `Unverified: ` plus the registered name. The legacy sandbox grant still uses the MCP client name or the grant label.
+1. `list_saved_cards` → `{ cards: [{ id, brand, last4 }], addCardUrl }`. Expiry is not returned to the agent. `addCardUrl` is `https://wallet.repay.sa/cards/add/`.
+2. `repay_pay` `{ merchantHost, checkoutUrl, amountMinor, currency, cardId?, merchantId?, merchantName?, productName? }` → `{ requestId, status: "pending", approvalUrl, approvalId, brand, last4, amountMinor, currency, merchantName, productName, reason }`. `productName` is optional, at most 200 characters, and shown on the approval page. For an OAuth connection, `agentName` is the verified agent name, or `Unverified: ` plus the registered name. The legacy sandbox grant still uses the MCP client name or the grant label.
 3. `get_payment_status` `{ requestId }` → same shape plus `paymentReference` after fill. `reason` is stored on the payment and is one of `customer_denied`, `card_removed`, `expired`, `checkout_form_not_found`, `bank_declined`, or `fill_error` when the payment did not complete. A repeated approval decision for the same quote returns the current status and does not fill the checkout again. If the bank asks for a challenge, `status` is `needs_customer_action`, `actionUrl` is the one-time bank launcher, `fallbackUrl` is `https://wallet.repay.sa/approval/{id}/verify/`, and `customerInstruction` says: send actionUrl to the customer in the chat so they can complete their bank's verification. After `repay_pay`, keep polling this status.
+
+Chat hosts that support MCP Apps or the OpenAI Apps SDK receive HTML widgets from `resources/list` and `resources/read`. Tools declare `_meta.ui.resourceUri` and `_meta["openai/outputTemplate"]`. The confirm card opens `approvalUrl` on `wallet.repay.sa`. Approval and Face ID stay on that page. Plain clients still receive the JSON text fallback.
 
 The agent never receives PAN, CVV, or challenge codes. Card data in tool arguments is rejected.
 

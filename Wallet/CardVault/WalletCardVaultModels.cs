@@ -19,7 +19,7 @@ public sealed record AgentCardView(string Id, string Brand, string Last4);
 public sealed record AgentPaymentView(
     string RequestId, string Status, string ApprovalUrl, string ApprovalId, string MerchantName,
     long AmountMinor, string Currency, string? Brand, string? Last4, string? PaymentReference, string? ActionUrl, string? FallbackUrl, string? CustomerInstruction,
-    string? Reason);
+    string? ProductName, string? Reason);
 
 public sealed record CheckoutFillRequest(string PaymentId, string CheckoutUrl, string MerchantHost, long AmountMinor, string Currency,
     string Pan, int ExpiryMonth, int ExpiryYear, string CardholderName, string? Cvv);
