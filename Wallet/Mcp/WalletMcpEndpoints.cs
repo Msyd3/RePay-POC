@@ -25,6 +25,8 @@ public static class WalletMcpEndpoints
         var grant = ctx.Request.Headers["X-RePay-Agent-Grant"].ToString();
         string ownerId;
         string? agentName;
+        var agentVerified = false;
+        string? agentKey = null;
         var legacy = AuthorizedAgent(ctx, cfg);
         if (legacy)
         {
@@ -40,6 +42,8 @@ public static class WalletMcpEndpoints
             if (access is null) return UnauthorizedMcp(ctx, cfg);
             ownerId = access.UserId;
             agentName = access.ClientName;
+            agentVerified = access.Verified;
+            agentKey = access.AgentKey;
         }
 
         JsonDocument doc;
@@ -93,7 +97,7 @@ public static class WalletMcpEndpoints
             return name switch
             {
                 "list_saved_cards" => await ListCards(id, db, cfg, ownerId, ct),
-                "repay_pay" => await Pay(id, db, cfg, ownerId, args, agentName, ct),
+                "repay_pay" => await Pay(id, db, cfg, ownerId, args, agentName, agentVerified, agentKey, ct),
                 "get_payment_status" => await Status(id, db, cfg, ownerId, args, ct),
                 _ => ToolError(id, "unknown_tool")
             };
@@ -128,7 +132,7 @@ public static class WalletMcpEndpoints
         });
     }
 
-    private static async Task<IResult> Pay(JsonElement? id, ConversationStore db, RePayOptions cfg, string ownerId, JsonElement args, string? agentName, CancellationToken ct)
+    private static async Task<IResult> Pay(JsonElement? id, ConversationStore db, RePayOptions cfg, string ownerId, JsonElement args, string? agentName, bool agentVerified, string? agentKey, CancellationToken ct)
     {
         if (args.ValueKind != JsonValueKind.Object) return ToolError(id, "invalid_params");
         var merchantHost = args.TryGetProperty("merchantHost", out var hostEl) ? hostEl.GetString() : null;
@@ -149,7 +153,7 @@ public static class WalletMcpEndpoints
             return ToolError(id, "invalid_checkout");
         merchantId ??= host.Replace('.', '_');
         merchantName ??= host;
-        var payment = await db.CreateWalletVaultPaymentAsync(ownerId, cardId, merchantId, merchantName, host, checkout, amount, currency ?? "", DateTimeOffset.UtcNow, ct, agentName, productName);
+        var payment = await db.CreateWalletVaultPaymentAsync(ownerId, cardId, merchantId, merchantName, host, checkout, amount, currency ?? "", DateTimeOffset.UtcNow, ct, agentName, productName, agentVerified, agentKey);
         return payment is null ? ToolError(id, "payment_not_created") : ToolOk(id, View(cfg, payment));
     }
 

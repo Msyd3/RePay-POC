@@ -6,7 +6,7 @@ namespace RePay.WhatsAppPoc.Services;
 public sealed record WalletOAuthClient(string ClientId, string? SecretHash, string ClientName, string? ClientUri, string? LogoUri, string[] RedirectUris, string AuthMethod, string? AgentKey = null);
 public sealed record WalletOAuthAuthRequest(string Id, string ClientId, string RedirectUri, string? State, string CodeChallenge, string Scope, string? Resource, DateTimeOffset ExpiresAt, string? UserId, string? Decision);
 public sealed record WalletAgentConnection(string Id, string UserId, string ClientId, string ClientName, DateTimeOffset CreatedAt, DateTimeOffset? LastUsedAt);
-public sealed record WalletOAuthAccess(string UserId, string ConnectionId, string ClientName);
+public sealed record WalletOAuthAccess(string UserId, string ConnectionId, string ClientName, bool Verified = false, string? AgentKey = null);
 
 public sealed partial class ConversationStore
 {
@@ -205,7 +205,10 @@ public sealed partial class ConversationStore
         var clientId = await ReadConnectionClientIdAsync(access.ConnectionId, ct);
         var client = clientId is null ? null : await ReadWalletOAuthClientAsync(clientId, ct);
         if (client is not null)
-            access = access with { ClientName = WalletKnownAgents.Identify(client.ClientName, client.RedirectUris).DisplayName };
+        {
+            var identity = WalletKnownAgents.Identify(client.ClientName, client.RedirectUris);
+            access = access with { ClientName = identity.DisplayName, Verified = identity.Verified, AgentKey = identity.AgentKey };
+        }
         cmd.Parameters.Clear();
         cmd.CommandText = $"UPDATE {SchemaPrefix}repay_wallet_agent_connections SET last_used_at=@now WHERE id=@id";
         Add(cmd, "now", WalletTime(now)); Add(cmd, "id", access.ConnectionId);

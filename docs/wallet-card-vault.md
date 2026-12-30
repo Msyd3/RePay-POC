@@ -48,6 +48,8 @@ Response:
 
 Same auth as add-card. Success is `204`. A missing card, or a card that belongs to another account, is `404`. Missing CSRF is `403`.
 
+`GET /api/wallet/payments?limit=&cursor=` and `GET /api/wallet/payments/{id}` return the signed-in owner's agent payments, newest first. Another account receives `404` for a payment id. The response includes status, failure reason and labels, agent name, verified flag, agent key, merchant, amount, card brand and last4, and `approvalUrl` while the payment is still `pending` or `needs_cvv`. It never includes PAN or expiry.
+
 Delete removes the encrypted card row and its wrapped data key. Pending payments and approvals that reference that card are marked denied, so they cannot be approved or filled. `list_saved_cards` no longer returns the card.
 
 ## MCP OAuth
