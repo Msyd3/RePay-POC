@@ -8,16 +8,18 @@ public sealed record WalletVaultPayment(
     string Id, string OwnerId, string CardId, string MerchantId, string MerchantName, string MerchantHost,
     string CheckoutUrl, long AmountMinor, string Currency, string QuoteVersion, string Status, DateTimeOffset ExpiresAt,
     string Brand, string Last4, string? PaymentReference, string? ActionUrl = null, bool? RequiresCvv = null,
-    DateTimeOffset? ChallengeExpiresAt = null, string? FallbackUrl = null, string? AgentName = null, string? ProductName = null);
+    DateTimeOffset? ChallengeExpiresAt = null, string? FallbackUrl = null, string? AgentName = null, string? ProductName = null,
+    string? FailureReason = null);
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record WalletVaultCardInput(string? CardholderName, string? Number, int? ExpiryMonth, int? ExpiryYear, string? Expiry);
 
-public sealed record AgentCardView(string Id, string Brand, string Last4, string Expiry);
+public sealed record AgentCardView(string Id, string Brand, string Last4);
 
 public sealed record AgentPaymentView(
     string RequestId, string Status, string ApprovalUrl, string ApprovalId, string MerchantName,
-    long AmountMinor, string Currency, string? Brand, string? Last4, string? PaymentReference, string? ActionUrl, string? FallbackUrl, string? CustomerInstruction);
+    long AmountMinor, string Currency, string? Brand, string? Last4, string? PaymentReference, string? ActionUrl, string? FallbackUrl, string? CustomerInstruction,
+    string? Reason);
 
 public sealed record CheckoutFillRequest(string PaymentId, string CheckoutUrl, string MerchantHost, long AmountMinor, string Currency,
     string Pan, int ExpiryMonth, int ExpiryYear, string CardholderName, string? Cvv);

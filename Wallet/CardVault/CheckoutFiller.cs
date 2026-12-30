@@ -26,7 +26,7 @@ public sealed class CompositeCheckoutFiller(IOptions<RePayOptions> options, ILog
         }
         catch (Exception ex)
         {
-            log.LogInformation("Headless checkout fill unavailable: {Reason}", ex.GetType().Name);
+            log.LogWarning(ex, "Headless checkout fill unavailable: {Reason}: {Message}", ex.GetType().Name, ex.Message);
         }
         return await HtmlFormCheckoutFiller.FillAsync(request, options.Value.WalletCheckoutAllowLoopback, sessions, ct);
     }
@@ -308,12 +308,7 @@ internal static class ChromeCheckoutFiller
         var chrome = FindChrome();
         if (chrome is null) return new CheckoutFillResult(false, "browser_unavailable");
         var playwright = await Playwright.CreateAsync();
-        var browser = await playwright.Chromium.LaunchAsync(new BrowserTypeLaunchOptions
-        {
-            Headless = true,
-            ExecutablePath = chrome,
-            Args = ["--no-sandbox", "--disable-dev-shm-usage"]
-        });
+        var browser = await playwright.Chromium.LaunchAsync(LaunchOptions(chrome));
         var page = await browser.NewPageAsync();
         page.SetDefaultTimeout(15000);
         try
@@ -436,22 +431,69 @@ internal static class ChromeCheckoutFiller
             || uri.IdnHost.EndsWith("." + merchantHost, StringComparison.OrdinalIgnoreCase)
             || uri.IsLoopback);
 
-    private static string? FindChrome()
+    internal static async Task<(bool Launched, string Detail)> ProbeAsync()
+    {
+        var chrome = FindChrome();
+        if (chrome is null) return (false, "no usable Chrome binary");
+        try
+        {
+            using var playwright = await Playwright.CreateAsync();
+            await using var browser = await playwright.Chromium.LaunchAsync(LaunchOptions(chrome));
+            var page = await browser.NewPageAsync();
+            await page.GotoAsync("about:blank");
+            return (true, chrome);
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.GetType().Name + ": " + ex.Message);
+        }
+    }
+
+    private static BrowserTypeLaunchOptions LaunchOptions(string chrome) => new()
+    {
+        Headless = true,
+        ExecutablePath = chrome,
+        Args = ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage", "--disable-gpu"]
+    };
+
+    internal static string? FindChrome()
     {
         foreach (var path in new[]
         {
             Environment.GetEnvironmentVariable("CHROME_PATH"),
+            "/opt/google/chrome/chrome",
             "/usr/bin/google-chrome-stable",
             "/usr/bin/google-chrome",
             "/usr/bin/chromium",
             "/usr/bin/chromium-browser"
         })
         {
-            if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) continue;
-            if (IsSnapStub(path) || !ReportsChromeVersion(path)) continue;
-            return path;
+            var resolved = ResolveChrome(path);
+            if (resolved is null) continue;
+            if (IsSnapStub(resolved) || !ReportsChromeVersion(resolved)) continue;
+            return resolved;
         }
         return null;
+    }
+
+    private static string? ResolveChrome(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path)) return null;
+        try
+        {
+            var full = Path.GetFullPath(path);
+            var target = File.ResolveLinkTarget(full, true)?.FullName ?? full;
+            if (target.EndsWith("google-chrome", StringComparison.Ordinal) || target.EndsWith("google-chrome-stable", StringComparison.Ordinal))
+            {
+                var binary = Path.Combine(Path.GetDirectoryName(target) ?? "", "chrome");
+                if (File.Exists(binary)) return binary;
+            }
+            return target;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
     }
 
     private static bool IsSnapStub(string path)

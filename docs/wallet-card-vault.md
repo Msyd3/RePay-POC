@@ -57,8 +57,9 @@ Consumer agents connect with OAuth 2.1 and PKCE. The issuer is `RePay__WalletOAu
 - `GET /.well-known/oauth-protected-resource` and `GET /.well-known/oauth-protected-resource/mcp`
 - `GET /.well-known/oauth-authorization-server`
 - `POST /oauth/register`, `GET /oauth/authorize`, `POST /oauth/token`, `POST /oauth/revoke`
-- Wallet consent: `GET /api/wallet/oauth/requests/{requestId}` and `POST /api/wallet/oauth/requests/{requestId}/decision` with `{ "decision": "allow"|"deny" }` returning `{ "redirectUrl" }`
-- `GET /api/wallet/agents/connections` and `DELETE /api/wallet/agents/connections/{id}`
+- Wallet consent: `GET /api/wallet/oauth/requests/{requestId}` returns `clientName`, `registeredName`, `verified`, `agentKey`, `clientUri`, `logoUri`, `redirectHost`, `scopes`, and `expiresAt`. `POST /api/wallet/oauth/requests/{requestId}/decision` with `{ "decision": "allow"|"deny" }` returns `{ "redirectUrl" }`.
+- `GET /api/wallet/agents/connections` returns `{ id, clientName, registeredName, verified, agentKey, createdAt, lastUsedAt }`. `DELETE /api/wallet/agents/connections/{id}` revokes one connection.
+- Agent identity is derived from the registered HTTPS redirect hosts, not from `client_name`. Known hosts: `chatgpt.com` and `chat.openai.com` (`chatgpt`), `claude.ai` and `claude.com` (`claude`), `grok.com` and `x.ai` (`grok`), `gemini.google.com` and `oauth-redirect.googleusercontent.com` plus the sandbox and test Google redirect hosts (`gemini`), and `cursor.com` (`cursor`, including Grok Bot). A verified client is shown under that agent's name. Any other client is `verified: false`, `agentKey: null`, and `clientName` is `Unverified: ` plus the registered name.
 
 `POST /mcp` accepts `Authorization: Bearer <oauth access token>` alone. The legacy sandbox token plus `X-RePay-Agent-Grant` still works. A 401 includes `WWW-Authenticate: Bearer resource_metadata="{issuer}/.well-known/oauth-protected-resource"`.
 
@@ -73,9 +74,9 @@ Headers:
 
 Tools:
 
-1. `list_saved_cards` → `{ cards: [{ id, brand, last4, expiry }] }`
-2. `repay_pay` `{ merchantHost, checkoutUrl, amountMinor, currency, cardId?, merchantId?, merchantName?, productName? }` → `{ requestId, status: "pending", approvalUrl, approvalId, brand, last4, amountMinor, currency, merchantName }`. `productName` is optional, at most 200 characters, and shown on the approval page. `agentName` comes from MCP `initialize` `clientInfo.name`, or from the agent grant `label` if the client name is absent.
-3. `get_payment_status` `{ requestId }` → same shape plus `paymentReference` after fill. If the bank asks for a challenge, `status` is `needs_customer_action`, `actionUrl` is the one-time bank launcher, `fallbackUrl` is `https://wallet.repay.sa/approval/{id}/verify/`, and `customerInstruction` says: send actionUrl to the customer in the chat so they can complete their bank's verification. After `repay_pay`, keep polling this status.
+1. `list_saved_cards` → `{ cards: [{ id, brand, last4 }] }`. Expiry is not returned to the agent.
+2. `repay_pay` `{ merchantHost, checkoutUrl, amountMinor, currency, cardId?, merchantId?, merchantName?, productName? }` → `{ requestId, status: "pending", approvalUrl, approvalId, brand, last4, amountMinor, currency, merchantName, reason }`. `productName` is optional, at most 200 characters, and shown on the approval page. For an OAuth connection, `agentName` is the verified agent name, or `Unverified: ` plus the registered name. The legacy sandbox grant still uses the MCP client name or the grant label.
+3. `get_payment_status` `{ requestId }` → same shape plus `paymentReference` after fill. `reason` is stored on the payment and is one of `customer_denied`, `card_removed`, `expired`, `checkout_form_not_found`, `bank_declined`, or `fill_error` when the payment did not complete. A repeated approval decision for the same quote returns the current status and does not fill the checkout again. If the bank asks for a challenge, `status` is `needs_customer_action`, `actionUrl` is the one-time bank launcher, `fallbackUrl` is `https://wallet.repay.sa/approval/{id}/verify/`, and `customerInstruction` says: send actionUrl to the customer in the chat so they can complete their bank's verification. After `repay_pay`, keep polling this status.
 
 The agent never receives PAN, CVV, or challenge codes. Card data in tool arguments is rejected.
 

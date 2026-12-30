@@ -50,6 +50,7 @@ public static class ServiceRegistration
         services.AddSingleton<ICheckoutFiller, CompositeCheckoutFiller>();
         services.AddSingleton<WalletVaultPaymentService>();
         services.AddSingleton<WalletPasskeyService>();
+        services.AddHostedService<ChromeLaunchSelfCheck>();
         // Current temporary profile directory uses Tarout conversation data.
         // Replace only this registration when the customer database moves to Google Cloud.
         services.AddSingleton<IUserProfileDirectory>(sp => sp.GetRequiredService<ConversationStore>());

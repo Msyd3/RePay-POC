@@ -110,6 +110,18 @@ internal static class WalletOAuthChecks
         check(await db.CreateWalletChallengeAsync(challenge, phone, browser, "123456", DateTimeOffset.UtcNow, default), "OAuth test creates a wallet challenge");
         check(await db.VerifyWalletChallengeAsync(challenge, browser, "123456", session, DateTimeOffset.UtcNow, default), "OAuth test mints a wallet session");
         var csrf = ConversationStore.WalletMac(session, "wallet-csrf");
+        using (var spoof = await client.PostAsJsonAsync("/oauth/register", new { client_name = "ChatGPT", redirect_uris = new[] { "https://evil.example/callback" }, token_endpoint_auth_method = "none" }))
+        {
+            var spoofId = JsonDocument.Parse(await spoof.Content.ReadAsStringAsync()).RootElement.GetProperty("client_id").GetString()!;
+            check(spoof.StatusCode == HttpStatusCode.Created, "A client can still register with an unverified redirect host");
+            var spoofChallenge = Base64Url(SHA256.HashData(Encoding.ASCII.GetBytes(Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32)) + "abcd")));
+            using var spoofAuthorize = await client.GetAsync("/oauth/authorize?response_type=code&client_id=" + spoofId + "&redirect_uri=" + Uri.EscapeDataString("https://evil.example/callback") + "&state=spoof&code_challenge=" + spoofChallenge + "&code_challenge_method=S256");
+            var spoofRequest = (spoofAuthorize.Headers.Location?.ToString() ?? "").Split("request=")[1];
+            using var spoofConsent = WalletGet("/api/wallet/oauth/requests/" + spoofRequest, session);
+            using var spoofResponse = await client.SendAsync(spoofConsent);
+            var spoofBody = JsonDocument.Parse(await spoofResponse.Content.ReadAsStringAsync()).RootElement;
+            check(spoofResponse.IsSuccessStatusCode && !spoofBody.GetProperty("verified").GetBoolean() && spoofBody.GetProperty("agentKey").ValueKind == JsonValueKind.Null && spoofBody.GetProperty("clientName").GetString() == "Unverified: ChatGPT", "A self-declared ChatGPT name is unverified when the redirect host is not ChatGPT");
+        }
 
         var verifier = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32)) + "abcd";
         var challengeS256 = Base64Url(SHA256.HashData(Encoding.ASCII.GetBytes(verifier)));
@@ -124,7 +136,7 @@ internal static class WalletOAuthChecks
         using (var response = await client.SendAsync(consent))
         {
             var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement;
-            check(response.IsSuccessStatusCode && body.GetProperty("clientName").GetString() == "ChatGPT" && body.GetProperty("redirectHost").GetString() == "chatgpt.com" && body.GetProperty("scopes")[0].GetString() == "wallet.pay", "Consent API returns the pending client request");
+            check(response.IsSuccessStatusCode && body.GetProperty("clientName").GetString() == "ChatGPT" && body.GetProperty("verified").GetBoolean() && body.GetProperty("agentKey").GetString() == "chatgpt" && body.GetProperty("redirectHost").GetString() == "chatgpt.com" && body.GetProperty("scopes")[0].GetString() == "wallet.pay", "Consent API returns the pending client request");
         }
         string code;
         using (var decision = WalletPost("/api/wallet/oauth/requests/" + requestId + "/decision", session, csrf, new { decision = "allow" }))
@@ -174,7 +186,7 @@ internal static class WalletOAuthChecks
         using (var response = await client.SendAsync(connections))
         {
             var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement;
-            check(response.IsSuccessStatusCode && body.GetArrayLength() == 1 && body[0].GetProperty("clientName").GetString() == "ChatGPT", "Connections API lists the linked agent");
+            check(response.IsSuccessStatusCode && body.GetArrayLength() == 1 && body[0].GetProperty("clientName").GetString() == "ChatGPT" && body[0].GetProperty("verified").GetBoolean() && body[0].GetProperty("agentKey").GetString() == "chatgpt", "Connections API lists the linked agent");
             connectionId = body[0].GetProperty("id").GetString()!;
         }
 

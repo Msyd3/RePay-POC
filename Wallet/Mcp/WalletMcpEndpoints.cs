@@ -90,7 +90,7 @@ public static class WalletMcpEndpoints
         var cards = await db.ListWalletVaultCardsAsync(ownerId, ct);
         return ToolOk(id, new
         {
-            cards = cards.Select(c => new AgentCardView(c.Id, c.Brand, c.Last4, $"{c.ExpiryMonth:00}/{c.ExpiryYear % 100:00}"))
+            cards = cards.Select(c => new AgentCardView(c.Id, c.Brand, c.Last4))
         });
     }
 
@@ -132,7 +132,8 @@ public static class WalletMcpEndpoints
         payment.Id, payment.MerchantName, payment.AmountMinor, payment.Currency, payment.Brand, payment.Last4, payment.PaymentReference,
         payment.Status == "needs_customer_action" ? payment.ActionUrl : null,
         payment.Status == "needs_customer_action" ? payment.FallbackUrl : null,
-        payment.Status == "needs_customer_action" ? "send actionUrl to the customer in the chat so they can complete their bank's verification" : null);
+        payment.Status == "needs_customer_action" ? "send actionUrl to the customer in the chat so they can complete their bank's verification" : null,
+        payment.FailureReason ?? (payment.Status == "denied" ? "customer_denied" : payment.Status == "expired" ? "expired" : payment.Status == "failed" ? "fill_error" : null));
 
     private static string? ReadClientName(JsonElement root)
     {
