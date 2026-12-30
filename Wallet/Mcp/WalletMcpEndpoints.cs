@@ -187,26 +187,21 @@ public static class WalletMcpEndpoints
         var quantity = args.TryGetProperty("quantity", out var qtyEl) && qtyEl.TryGetInt32(out var qty) && qty > 0 ? qty : 1;
         var variant = args.TryGetProperty("variant", out var variantEl) ? variantEl.GetString() : null;
         var notes = args.TryGetProperty("notes", out var notesEl) ? notesEl.GetString() : null;
-        var address = await db.ReadDefaultWalletAddressAsync(ownerId, ct);
         var filler = ctx.RequestServices.GetService<ICheckoutFiller>();
         if (filler is null) return ToolError(id, "payment_not_created");
         var key = VaultCardCrypto.ParseKey(cfg.WalletCardVaultKey);
         var cookies = key is null ? null : await db.ReadWalletMerchantSessionAsync(ownerId, host, key, ct);
         var prepared = await filler.PrepareProductAsync(new CheckoutPrepareRequest(
-            payment.Id, ownerId, checkout, host, quantity, variant, notes, amount, cfg.WalletCheckoutOverageCapMinor,
-            address is null ? null : new WalletShippingAddress(address.FullName, address.Phone, address.City, address.District, address.Street, address.Details, address.PostalCode),
-            cookies), ct);
+            payment.Id, ownerId, checkout, host, quantity, variant, notes, amount, cfg.WalletCheckoutOverageCapMinor, cookies), ct);
         if (prepared.CookiesJson is not null && key is not null)
             await db.SaveWalletMerchantSessionAsync(ownerId, host, key, prepared.CookiesJson, DateTimeOffset.UtcNow, ct);
-        if (prepared.Status is "merchant_login_required" or "merchant_signup_required" or "merchant_verification_required")
+        if (prepared.Status is "merchant_login_required" or "merchant_signup_required" or "merchant_verification_required" or "merchant_details_required")
         {
             var handoff = cfg.WalletBaseUrl.TrimEnd('/') + "/handoff/" + payment.Id + "/";
             await db.SetWalletPaymentHandoffAsync(ownerId, payment.Id, prepared.Status, handoff, DateTimeOffset.UtcNow.AddMinutes(10), ct);
             payment = await db.ReadWalletVaultPaymentAsync(ownerId, payment.Id, DateTimeOffset.UtcNow, ct) ?? payment;
             return ToolOk(id, View(cfg, payment));
         }
-        if (prepared.Status == "address_required")
-            return ToolError(id, "address_required", new { error = "address_required", addressesUrl = cfg.WalletBaseUrl.TrimEnd('/') + "/addresses/", city = address?.City });
         if (prepared.Status == "amount_mismatch")
             return ToolError(id, "amount_mismatch", new { error = "amount_mismatch", approvedAmountMinor = amount, newAmountMinor = prepared.TotalMinor, message = "Ask the customer to approve the new total." });
         if (prepared.Status != "ready")
@@ -231,8 +226,8 @@ public static class WalletMcpEndpoints
         payment.Status == "needs_customer_action" ? payment.ActionUrl : null,
         payment.Status == "needs_customer_action" ? payment.FallbackUrl : null,
         payment.Status == "needs_customer_action"
-            ? payment.FailureReason is "merchant_login_required" or "merchant_signup_required" or "merchant_verification_required"
-                ? "send actionUrl to the customer so they can sign in or finish the store step, then keep polling"
+            ? payment.FailureReason is "merchant_login_required" or "merchant_signup_required" or "merchant_verification_required" or "merchant_details_required"
+                ? "send actionUrl to the customer so they can sign in or enter the store checkout details, then keep polling"
                 : "send actionUrl to the customer in the chat so they can complete their bank's verification"
             : null,
         payment.ProductName,

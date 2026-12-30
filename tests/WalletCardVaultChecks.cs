@@ -203,7 +203,7 @@ internal static class WalletCardVaultChecks
         using (var listed = await Mcp(client, grant, "tools/list", new { }))
         {
             var body = await listed.Content.ReadAsStringAsync();
-            check(listed.IsSuccessStatusCode && body.Contains("repay_pay") && body.Contains("list_saved_cards") && body.Contains("get_payment_status"), "MCP registers the payment tools");
+            check(listed.IsSuccessStatusCode && body.Contains("repay_pay") && body.Contains("list_saved_cards") && body.Contains("get_payment_status") && body.Contains("search_products") && body.Contains("cannot search the web yourself"), "MCP registers the payment tools");
             check(body.Contains("ui://repay/add-card") && body.Contains("ui://repay/confirm-payment") && body.Contains("ui://repay/payment-status") && body.Contains("openai/outputTemplate") && body.Contains("openai/widgetAccessible"), "MCP tools declare UI resource metadata");
         }
 

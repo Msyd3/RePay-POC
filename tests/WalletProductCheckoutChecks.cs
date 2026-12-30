@@ -36,6 +36,8 @@ internal static class WalletProductCheckoutChecks
         check(MerchantCheckoutAdapters.AmountAllowed(10000, 12000, 7500) && !MerchantCheckoutAdapters.AmountAllowed(10000, 18000, 7500), "Amount guard allows shipping within the cap and rejects a higher total");
         check(!MerchantCheckoutAdapters.HostAllowed("https://evil.example/login", "shop.example"), "Handoff navigation is limited to the merchant host");
         check(MerchantCheckoutAdapters.HostAllowed("https://checkout.shop.example/pay", "shop.example"), "Handoff allows the merchant host and its subdomains");
+        check(MerchantCheckoutAdapters.NeedsUnfilledCheckoutDetails("<form><input name=\"street\" /><input name=\"city\" value=\"\" /></form>"), "Empty store checkout details require the customer handoff");
+        check(!MerchantCheckoutAdapters.NeedsUnfilledCheckoutDetails("<form><input name=\"street\" value=\"Tahlia\" /><input name=\"city\" value=\"Riyadh\" /></form>"), "A store account with saved checkout details does not require the handoff");
 
         var phone = "966500000277";
         await using (var account = await db.OpenSessionAsync(phone, default))
@@ -72,24 +74,14 @@ internal static class WalletProductCheckoutChecks
         await using var app = builder.Build();
         app.UseWebSockets();
         app.UseRateLimiter();
-        app.MapWalletAddressApi();
         app.MapWalletHandoffApi();
         await app.StartAsync();
         var address = app.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single();
         using var client = new HttpClient { BaseAddress = new Uri(address) };
 
-        using (var create = WalletPost("/api/wallet/addresses", session, csrf, new { fullName = "نورة العتيبي", phone = "0500000277", city = "الرياض", district = "العليا", street = "شارع التحلية", details = "شقة 4", postalCode = "12211", isDefault = true }))
-        using (var response = await client.SendAsync(create))
-        {
-            var body = await response.Content.ReadAsStringAsync();
-            check(response.IsSuccessStatusCode && body.Contains("الرياض") && body.Contains("\"isDefault\":true"), "Owner can save a default delivery address");
-        }
-        using (var list = WalletGet("/api/wallet/addresses", session))
-        using (var response = await client.SendAsync(list))
-        {
-            var body = await response.Content.ReadAsStringAsync();
-            check(response.IsSuccessStatusCode && body.Contains("شارع التحلية"), "Owner can list saved addresses");
-        }
+        using (var addresses = WalletGet("/api/wallet/addresses", session))
+        using (var response = await client.SendAsync(addresses))
+            check(response.StatusCode == HttpStatusCode.NotFound, "RePay does not expose a saved-address API");
         using (var anonymous = new HttpRequestMessage(HttpMethod.Get, "/api/wallet/handoff/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
         {
             anonymous.Headers.Host = "wallet.repay.sa";

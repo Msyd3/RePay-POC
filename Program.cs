@@ -66,7 +66,6 @@ app.MapWalletPages(repay);
 app.MapWalletApi();
 app.MapWalletCardVaultApi();
 app.MapWalletPasskeyApi();
-app.MapWalletAddressApi();
 app.MapWalletHandoffApi();
 app.MapWalletMcp();
 app.MapWalletOAuth();

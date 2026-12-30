@@ -25,7 +25,7 @@ public static class WalletPaymentReasons
         "merchant_login_required" => ("يلزم تسجيل الدخول إلى المتجر", "Sign in to the store to continue"),
         "merchant_signup_required" => ("يلزم إنشاء حساب في المتجر", "Create a store account to continue"),
         "merchant_verification_required" => ("يلزم إكمال تحقق المتجر", "Complete the store verification to continue"),
-        "address_required" => ("يلزم حفظ عنوان توصيل", "A delivery address is required"),
+        "merchant_details_required" => ("يلزم إدخال بيانات التوصيل في المتجر", "Enter the delivery details on the store checkout"),
         "amount_mismatch" => ("المبلغ النهائي أعلى من المبلغ المعتمد", "The checkout total is higher than the approved amount"),
         "out_of_stock" => ("المنتج غير متوفر", "The product is out of stock"),
         "variant_not_found" => ("الخيار المطلوب غير موجود", "The requested option was not found"),
@@ -47,10 +47,8 @@ public sealed record AgentPaymentView(
 public sealed record CheckoutFillRequest(string PaymentId, string CheckoutUrl, string MerchantHost, long AmountMinor, string Currency,
     string Pan, int ExpiryMonth, int ExpiryYear, string CardholderName, string? Cvv, long OverageCapMinor = 0);
 
-public sealed record WalletShippingAddress(string FullName, string Phone, string City, string? District, string Street, string? Details, string? PostalCode);
-
 public sealed record CheckoutPrepareRequest(string PaymentId, string OwnerId, string ProductUrl, string MerchantHost, int Quantity,
-    string? Variant, string? Notes, long AmountMinor, long OverageCapMinor, WalletShippingAddress? Address, string? CookiesJson);
+    string? Variant, string? Notes, long AmountMinor, long OverageCapMinor, string? CookiesJson);
 
 public sealed record CheckoutPrepareResult(string Status, long? TotalMinor = null, string? CookiesJson = null, bool NeedsShipping = false);
 

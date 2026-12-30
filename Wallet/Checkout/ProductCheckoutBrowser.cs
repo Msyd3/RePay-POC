@@ -195,21 +195,22 @@ internal static class ProductCheckoutBrowser
         var html = await page.ContentAsync();
         var wall = Wall(page.Url, html);
         if (wall is not null) return await HandoffAsync(session, wall);
-        if (MerchantCheckoutAdapters.LooksOutOfStock(html)) return new CheckoutPrepareResult("out_of_stock");
-        if (MerchantCheckoutAdapters.VariantMissing(html, request.Variant)) return new CheckoutPrepareResult("variant_not_found");
-        if (!string.IsNullOrWhiteSpace(request.Variant))
-            await SelectVariantAsync(page, request.Variant);
-        if (!await AddToCartAsync(page, request))
-            return new CheckoutPrepareResult("cart_failed");
-        await OpenCheckoutAsync(page, request.MerchantHost);
-        html = await page.ContentAsync();
-        wall = Wall(page.Url, html);
-        if (wall is not null) return await HandoffAsync(session, wall);
+        if (!MerchantCheckoutAdapters.AlreadyInCheckout(page.Url, html))
+        {
+            if (MerchantCheckoutAdapters.LooksOutOfStock(html)) return new CheckoutPrepareResult("out_of_stock");
+            if (MerchantCheckoutAdapters.VariantMissing(html, request.Variant)) return new CheckoutPrepareResult("variant_not_found");
+            if (!string.IsNullOrWhiteSpace(request.Variant))
+                await SelectVariantAsync(page, request.Variant);
+            if (!await AddToCartAsync(page, request))
+                return new CheckoutPrepareResult("cart_failed");
+            await OpenCheckoutAsync(page, request.MerchantHost);
+            html = await page.ContentAsync();
+            wall = Wall(page.Url, html);
+            if (wall is not null) return await HandoffAsync(session, wall);
+        }
         var needsShipping = MerchantCheckoutAdapters.NeedsShipping(html);
-        if (needsShipping && request.Address is null)
-            return new CheckoutPrepareResult("address_required", NeedsShipping: true);
-        if (needsShipping && request.Address is not null)
-            await FillAddressAsync(page, request.Address, request.Notes);
+        if (MerchantCheckoutAdapters.NeedsUnfilledCheckoutDetails(html))
+            return await HandoffAsync(session, "merchant_details_required");
         html = await page.ContentAsync();
         var total = MerchantCheckoutAdapters.ReadTotalMinor(html);
         if (total is { } amount && !MerchantCheckoutAdapters.AmountAllowed(request.AmountMinor, amount, request.OverageCapMinor))
@@ -273,31 +274,6 @@ internal static class ProductCheckoutBrowser
     {
         var option = page.Locator($"button:has-text('{variant.Replace("'", "")}'), label:has-text('{variant.Replace("'", "")}'), option:has-text('{variant.Replace("'", "")}')").First;
         if (await option.CountAsync() > 0) await option.ClickAsync();
-    }
-
-    private static async Task FillAddressAsync(IPage page, WalletShippingAddress address, string? notes)
-    {
-        await FillNamedAsync(page, ["input[name='name']", "input[autocomplete='name']", "input[name='full_name']"], address.FullName);
-        await FillNamedAsync(page, ["input[name='phone']", "input[autocomplete='tel']", "input[name='mobile']"], address.Phone);
-        await FillNamedAsync(page, ["input[name='city']", "input[autocomplete='address-level2']"], address.City);
-        await FillNamedAsync(page, ["input[name='district']", "input[name='neighborhood']"], address.District ?? "");
-        await FillNamedAsync(page, ["input[name='address']", "input[name='street']", "input[autocomplete='street-address']", "input[autocomplete='address-line1']"], address.Street);
-        await FillNamedAsync(page, ["input[name='details']", "textarea[name='details']", "input[name='building']"], address.Details ?? "");
-        await FillNamedAsync(page, ["input[name='postal']", "input[name='postcode']", "input[autocomplete='postal-code']"], address.PostalCode ?? "");
-        if (!string.IsNullOrWhiteSpace(notes))
-            await FillNamedAsync(page, ["textarea[name='notes']", "textarea[name='note']"], notes);
-    }
-
-    private static async Task FillNamedAsync(IPage page, string[] selectors, string value)
-    {
-        if (string.IsNullOrWhiteSpace(value)) return;
-        foreach (var selector in selectors)
-        {
-            var field = page.Locator(selector).First;
-            if (await field.CountAsync() == 0 || !await field.IsVisibleAsync()) continue;
-            await field.FillAsync(value);
-            return;
-        }
     }
 
     private static async Task RestoreCookiesAsync(IBrowserContext context, string? cookiesJson, string merchantHost)

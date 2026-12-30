@@ -39,7 +39,7 @@ public sealed class CompositeCheckoutFiller(IOptions<RePayOptions> options, ILog
     public async Task<bool> ResumeHandoffAsync(string paymentId, CancellationToken ct)
     {
         var result = await ProductCheckoutBrowser.ResumeAsync(paymentId, ct);
-        return result.Status is "ready" or "merchant_login_required" or "merchant_signup_required" or "merchant_verification_required";
+        return result.Status is "ready" or "merchant_login_required" or "merchant_signup_required" or "merchant_verification_required" or "merchant_details_required";
     }
 
     public ProductHandoffSession? FindHandoff(string paymentId) => ProductCheckoutBrowser.FindHandoff(paymentId);

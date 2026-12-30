@@ -67,14 +67,11 @@ Consumer agents connect with OAuth 2.1 and PKCE. The issuer is `RePay__WalletOAu
 
 `POST /mcp` accepts `Authorization: Bearer <oauth access token>` alone. The legacy sandbox token plus `X-RePay-Agent-Grant` still works. A 401 includes `WWW-Authenticate: Bearer resource_metadata="{issuer}/.well-known/oauth-protected-resource"`.
 
-## Addresses and merchant handoff
+## Merchant handoff
 
-`GET /api/wallet/addresses` returns `{ addresses: [{ id, fullName, phone, city, district, street, details, postalCode, isDefault }] }`.
-`POST /api/wallet/addresses` and `PATCH /api/wallet/addresses/{id}` accept that object. `DELETE /api/wallet/addresses/{id}` removes one. Writes need the wallet session, Origin, and CSRF. Agents never receive the street, phone, or full address.
+RePay does not store delivery addresses. `DELETE /api/wallet/merchant-sessions/{host}` clears the encrypted store cookies saved for that owner and merchant. Those cookies let the next purchase reuse the address already saved in the customer's store account.
 
-`DELETE /api/wallet/merchant-sessions/{host}` clears the encrypted store cookies saved for that owner and merchant.
-
-When a store asks the customer to sign in, create an account, or finish a captcha, payment status is `needs_customer_action` and `actionUrl` is `https://wallet.repay.sa/handoff/{id}/`.
+When a store asks the customer to sign in, create an account, finish a captcha, or enter checkout contact and shipping details that are not already filled, payment status is `needs_customer_action` and `actionUrl` is `https://wallet.repay.sa/handoff/{id}/`. The reason is `merchant_login_required`, `merchant_signup_required`, `merchant_verification_required`, or `merchant_details_required`.
 
 - `GET /api/wallet/handoff/{id}` returns status, reason, merchantHost, expiresAt, and viewport.
 - `GET /api/wallet/handoff/{id}/events` is an SSE stream of `{ type: "frame", mime, data }` or `{ type: "paused", reason: "card_entry" }`.

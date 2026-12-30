@@ -205,7 +205,7 @@ public sealed class WalletVaultPaymentService(ConversationStore db, ICheckoutFil
         "out_of_stock" => "out_of_stock",
         "variant_not_found" => "variant_not_found",
         "cart_failed" => "cart_failed",
-        "address_required" => "address_required",
+        "merchant_details_required" => "merchant_details_required",
         "failed" => "bank_declined",
         "challenge_expired" => "expired",
         _ => "fill_error"

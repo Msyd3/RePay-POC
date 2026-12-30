@@ -60,6 +60,27 @@ public static class MerchantCheckoutAdapters
     public static bool NeedsShipping(string html) =>
         Regex.IsMatch(html, "shipping address|عنوان الشحن|عنوان التوصيل|name=[\"'](address|street|city|district)[\"']|autocomplete=[\"'](street-address|address-line1|postal-code)[\"']", RegexOptions.IgnoreCase);
 
+    public static bool NeedsUnfilledCheckoutDetails(string html)
+    {
+        foreach (Match input in Regex.Matches(html, "<(input|textarea)\\b[^>]*>", RegexOptions.IgnoreCase))
+        {
+            var tag = input.Value;
+            if (Regex.IsMatch(tag, "type=[\"'](hidden|submit|button|checkbox|radio|password)[\"']", RegexOptions.IgnoreCase)) continue;
+            if (Regex.IsMatch(tag, "autocomplete=[\"']cc-", RegexOptions.IgnoreCase)) continue;
+            var identity = tag;
+            if (!Regex.IsMatch(identity, "email|phone|mobile|tel|address|street|city|district|postal|postcode|zip|full.?name|first.?name|last.?name|عنوان|جوال", RegexOptions.IgnoreCase))
+                continue;
+            var value = Regex.Match(tag, "value=[\"']([^\"']*)[\"']", RegexOptions.IgnoreCase);
+            if (!value.Success || string.IsNullOrWhiteSpace(value.Groups[1].Value)) return true;
+        }
+        return false;
+    }
+
+    public static bool AlreadyInCheckout(string url, string html) =>
+        Regex.IsMatch(url, "/checkout|/cart", RegexOptions.IgnoreCase)
+        || NeedsShipping(html)
+        || Regex.IsMatch(html, "autocomplete=[\"']cc-number[\"']|name=[\"']cardnumber[\"']", RegexOptions.IgnoreCase);
+
     public static bool VariantMissing(string html, string? variant)
     {
         if (string.IsNullOrWhiteSpace(variant)) return false;

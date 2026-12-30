@@ -49,7 +49,7 @@ public static class WalletHandoffEndpoints
             var session = filler.FindHandoff(id);
             if (session is null || session.OwnerId != owner.UserId) return Results.NotFound();
             var prepared = await ProductCheckoutBrowser.ResumeAsync(id, ct);
-            if (prepared.Status is "merchant_login_required" or "merchant_signup_required" or "merchant_verification_required")
+            if (prepared.Status is "merchant_login_required" or "merchant_signup_required" or "merchant_verification_required" or "merchant_details_required")
                 return Results.Ok(new { status = "needs_customer_action", reason = prepared.Status });
             if (prepared.Status != "ready")
             {
@@ -79,6 +79,16 @@ public static class WalletHandoffEndpoints
                 await ctx.Response.Body.FlushAsync(ct);
                 await Task.Delay(400, ct);
             }
+        }).RequireRateLimiting("wallet-auth");
+
+        app.MapDelete("/api/wallet/merchant-sessions/{host}", async (string host, HttpContext ctx, IOptions<RePayOptions> options, ConversationStore db, CancellationToken ct) =>
+        {
+            var owner = await OwnerAsync(ctx, options.Value, db, ct, csrf: true);
+            if (owner.Result is not null) return owner.Result;
+            var normalized = WalletCardVaultRules.NormalizeHost(host);
+            if (normalized is null) return Results.NotFound();
+            await db.DeleteWalletMerchantSessionAsync(owner.UserId!, normalized, ct);
+            return Results.NoContent();
         }).RequireRateLimiting("wallet-auth");
 
         app.Map("/api/wallet/handoff/{id}/stream", async (string id, HttpContext ctx, IOptions<RePayOptions> options, ConversationStore db, ICheckoutFiller filler) =>
