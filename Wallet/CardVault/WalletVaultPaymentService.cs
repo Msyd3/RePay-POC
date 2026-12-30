@@ -84,7 +84,7 @@ public sealed class WalletVaultPaymentService(ConversationStore db, ICheckoutFil
         {
             var fill = await filler.FillAndSubmitAsync(new CheckoutFillRequest(
                 payment.Id, payment.CheckoutUrl, payment.MerchantHost, payment.AmountMinor, payment.Currency,
-                opened.Value.Pan, opened.Value.Month, opened.Value.Year, opened.Value.Name, secret), ct);
+                opened.Value.Pan, opened.Value.Month, opened.Value.Year, opened.Value.Name, secret, options.Value.WalletCheckoutOverageCapMinor), ct);
             return await ApplyFillAsync(ownerId, payment.Id, fill, ct);
         }
         finally
@@ -201,6 +201,11 @@ public sealed class WalletVaultPaymentService(ConversationStore db, ICheckoutFil
     internal static string FillReason(string? status) => status switch
     {
         "checkout_form_not_found" or "checkout_fields_missing" or "checkout_form_rejected" or "checkout_submit_missing" => "checkout_form_not_found",
+        "amount_mismatch" => "amount_mismatch",
+        "out_of_stock" => "out_of_stock",
+        "variant_not_found" => "variant_not_found",
+        "cart_failed" => "cart_failed",
+        "address_required" => "address_required",
         "failed" => "bank_declined",
         "challenge_expired" => "expired",
         _ => "fill_error"

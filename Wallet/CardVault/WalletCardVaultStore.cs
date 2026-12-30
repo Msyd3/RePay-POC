@@ -32,6 +32,7 @@ public sealed partial class ConversationStore
             """;
         await cmd.ExecuteNonQueryAsync();
         await EnsureVaultPaymentColumnsAsync(db);
+        await InitializeWalletAddressesAsync(db);
         cmd.CommandText = $"""
             CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_wallet_agent_grants (
                 token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires_at TEXT NOT NULL
@@ -551,7 +552,12 @@ public sealed partial class ConversationStore
             $"ALTER TABLE {SchemaPrefix}repay_wallet_vault_payments ADD COLUMN IF NOT EXISTS fill_lock INTEGER",
             $"ALTER TABLE {SchemaPrefix}repay_wallet_vault_payments ADD COLUMN IF NOT EXISTS agent_key TEXT",
             $"ALTER TABLE {SchemaPrefix}repay_wallet_vault_payments ADD COLUMN IF NOT EXISTS agent_verified INTEGER",
-            $"ALTER TABLE {SchemaPrefix}repay_wallet_vault_payments ADD COLUMN IF NOT EXISTS updated_at TEXT"
+            $"ALTER TABLE {SchemaPrefix}repay_wallet_vault_payments ADD COLUMN IF NOT EXISTS updated_at TEXT",
+            $"ALTER TABLE {SchemaPrefix}repay_wallet_vault_payments ADD COLUMN IF NOT EXISTS product_url TEXT",
+            $"ALTER TABLE {SchemaPrefix}repay_wallet_vault_payments ADD COLUMN IF NOT EXISTS quantity INTEGER",
+            $"ALTER TABLE {SchemaPrefix}repay_wallet_vault_payments ADD COLUMN IF NOT EXISTS variant_text TEXT",
+            $"ALTER TABLE {SchemaPrefix}repay_wallet_vault_payments ADD COLUMN IF NOT EXISTS order_notes TEXT",
+            $"ALTER TABLE {SchemaPrefix}repay_wallet_vault_payments ADD COLUMN IF NOT EXISTS checkout_total_minor BIGINT"
         })
         {
             try

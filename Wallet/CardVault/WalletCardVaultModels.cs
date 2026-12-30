@@ -22,6 +22,14 @@ public static class WalletPaymentReasons
         "checkout_form_not_found" => ("صفحة الدفع لا تحتوي على نموذج بطاقة", "The checkout page has no card form"),
         "bank_declined" => ("رفض البنك العملية", "The bank declined the payment"),
         "fill_error" => ("تعذر تعبئة بيانات الدفع", "Card details could not be filled"),
+        "merchant_login_required" => ("يلزم تسجيل الدخول إلى المتجر", "Sign in to the store to continue"),
+        "merchant_signup_required" => ("يلزم إنشاء حساب في المتجر", "Create a store account to continue"),
+        "merchant_verification_required" => ("يلزم إكمال تحقق المتجر", "Complete the store verification to continue"),
+        "address_required" => ("يلزم حفظ عنوان توصيل", "A delivery address is required"),
+        "amount_mismatch" => ("المبلغ النهائي أعلى من المبلغ المعتمد", "The checkout total is higher than the approved amount"),
+        "out_of_stock" => ("المنتج غير متوفر", "The product is out of stock"),
+        "variant_not_found" => ("الخيار المطلوب غير موجود", "The requested option was not found"),
+        "cart_failed" => ("تعذر إضافة المنتج إلى السلة", "The product could not be added to the cart"),
         _ => null
     };
 }
@@ -37,7 +45,25 @@ public sealed record AgentPaymentView(
     string? ProductName, string? Reason);
 
 public sealed record CheckoutFillRequest(string PaymentId, string CheckoutUrl, string MerchantHost, long AmountMinor, string Currency,
-    string Pan, int ExpiryMonth, int ExpiryYear, string CardholderName, string? Cvv);
+    string Pan, int ExpiryMonth, int ExpiryYear, string CardholderName, string? Cvv, long OverageCapMinor = 0);
+
+public sealed record WalletShippingAddress(string FullName, string Phone, string City, string? District, string Street, string? Details, string? PostalCode);
+
+public sealed record CheckoutPrepareRequest(string PaymentId, string OwnerId, string ProductUrl, string MerchantHost, int Quantity,
+    string? Variant, string? Notes, long AmountMinor, long OverageCapMinor, WalletShippingAddress? Address, string? CookiesJson);
+
+public sealed record CheckoutPrepareResult(string Status, long? TotalMinor = null, string? CookiesJson = null, bool NeedsShipping = false);
+
+public sealed class ProductHandoffSession
+{
+    public required string PaymentId { get; init; }
+    public required string OwnerId { get; init; }
+    public required string MerchantHost { get; init; }
+    public required DateTimeOffset ExpiresAt { get; init; }
+    public string? LatestFrame { get; set; }
+    public bool CardFillActive { get; set; }
+    public Func<string, Task>? SendInputAsync { get; init; }
+}
 
 public sealed record CheckoutChallengeField(string Name, string Label, string Type);
 
@@ -53,6 +79,9 @@ public sealed record WalletChallengeInput(string? Code, Dictionary<string, strin
 public interface ICheckoutFiller
 {
     Task<CheckoutFillResult> FillAndSubmitAsync(CheckoutFillRequest request, CancellationToken ct);
+    Task<CheckoutPrepareResult> PrepareProductAsync(CheckoutPrepareRequest request, CancellationToken ct);
+    Task<bool> ResumeHandoffAsync(string paymentId, CancellationToken ct);
+    ProductHandoffSession? FindHandoff(string paymentId);
     Task<CheckoutChallengeView?> ReadChallengeAsync(string paymentId, CancellationToken ct);
     Task<CheckoutFillResult> ContinueChallengeAsync(string paymentId, string? code, IReadOnlyDictionary<string, string>? fields, CancellationToken ct);
     Task CloseChallengeAsync(string paymentId);

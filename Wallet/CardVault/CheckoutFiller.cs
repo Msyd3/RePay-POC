@@ -19,6 +19,8 @@ public sealed class CompositeCheckoutFiller(IOptions<RePayOptions> options, ILog
         if (!WalletCardVaultRules.TryCheckoutUrl(request.CheckoutUrl, request.MerchantHost, options.Value.WalletCheckoutAllowLoopback, out _))
             return new CheckoutFillResult(false, "checkout_url_rejected");
         await CloseChallengeAsync(request.PaymentId);
+        if (ProductCheckoutBrowser.Sessions.ContainsKey(request.PaymentId))
+            return await ProductCheckoutBrowser.FillPreparedAsync(request, sessions, ct);
         try
         {
             var chrome = await ChromeCheckoutFiller.FillAsync(request, sessions, ct);
@@ -30,6 +32,17 @@ public sealed class CompositeCheckoutFiller(IOptions<RePayOptions> options, ILog
         }
         return await HtmlFormCheckoutFiller.FillAsync(request, options.Value.WalletCheckoutAllowLoopback, sessions, ct);
     }
+
+    public Task<CheckoutPrepareResult> PrepareProductAsync(CheckoutPrepareRequest request, CancellationToken ct) =>
+        ProductCheckoutBrowser.PrepareAsync(request, ct);
+
+    public async Task<bool> ResumeHandoffAsync(string paymentId, CancellationToken ct)
+    {
+        var result = await ProductCheckoutBrowser.ResumeAsync(paymentId, ct);
+        return result.Status is "ready" or "merchant_login_required" or "merchant_signup_required" or "merchant_verification_required";
+    }
+
+    public ProductHandoffSession? FindHandoff(string paymentId) => ProductCheckoutBrowser.FindHandoff(paymentId);
 
     public async Task<CheckoutChallengeView?> ReadChallengeAsync(string paymentId, CancellationToken ct)
     {
@@ -50,6 +63,8 @@ public sealed class CompositeCheckoutFiller(IOptions<RePayOptions> options, ILog
     public async Task CloseChallengeAsync(string paymentId)
     {
         if (sessions.TryRemove(paymentId, out var session)) await session.DisposeAsync();
+        if (!sessions.ContainsKey(paymentId))
+            await ProductCheckoutBrowser.CloseAsync(paymentId);
     }
 
     public async Task<BankChallengeLaunch?> TakeBankLaunchAsync(string paymentId)
@@ -325,6 +340,12 @@ internal static class ChromeCheckoutFiller
                 await browser.CloseAsync(); playwright.Dispose();
                 return new CheckoutFillResult(false, "checkout_form_not_found");
             }
+            var checkoutTotal = MerchantCheckoutAdapters.ReadTotalMinor(await page.ContentAsync());
+            if (checkoutTotal is { } total && !MerchantCheckoutAdapters.AmountAllowed(request.AmountMinor, total, request.OverageCapMinor))
+            {
+                await browser.CloseAsync(); playwright.Dispose();
+                return new CheckoutFillResult(false, "amount_mismatch");
+            }
             if (paymentForm.Cvv is not null && paymentForm.CvvRequired && string.IsNullOrWhiteSpace(request.Cvv))
             {
                 await browser.CloseAsync(); playwright.Dispose();
@@ -549,7 +570,7 @@ internal static class ChromeCheckoutFiller
         }
     }
 
-    private static BrowserTypeLaunchOptions LaunchOptions(string chrome) => new()
+    internal static BrowserTypeLaunchOptions LaunchOptions(string chrome) => new()
     {
         Headless = true,
         ExecutablePath = chrome,

@@ -875,6 +875,7 @@ if(!string.IsNullOrWhiteSpace(pgEnvironment))
     Check((await pgStore.FindByMobileAsync(pgPhone,default))?.PublicId==pgUser?.PublicId,"Public ID survives repeat migration");
     await WalletSplitHttpChecks.RunAsync(pgStore,pgEnvironment,pgPhone,Check);
     await WalletCardVaultChecks.RunAsync(pgStore,pgEnvironment,Check);
+    await WalletProductCheckoutChecks.RunAsync(pgStore,pgEnvironment,Check);
     await WalletOAuthChecks.RunAsync(pgStore,pgEnvironment,Check);
     await WalletSecurityChecks.RunAsync(pgStore,pgUser!.UserId,pgPhone,Check);
     await WalletDeletionChecks.RunAsync(pgStore,Check);

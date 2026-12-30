@@ -31,6 +31,13 @@ public sealed class RePayOptions
     public string WalletOAuthIssuer { get; init; } = "https://repay-whatsapp-gateway-xtnyng.tarout.app";
     // Test-only: allow HTTP loopback checkout URLs for the local filler.
     public bool WalletCheckoutAllowLoopback { get; init; }
+    // Product search fallback. A real provider uses WalletProductSearchApiKey.
+    // Without a key, search reads configured Saudi store search pages only.
+    public string WalletProductSearchProvider { get; init; } = "stores";
+    public string WalletProductSearchApiKey { get; init; } = "";
+    public string WalletProductSearchStores { get; init; } = "";
+    // Shipping and VAT may exceed the approved product price by this many halalas.
+    public long WalletCheckoutOverageCapMinor { get; init; } = 7500;
     // WebAuthn relying party for wallet passkeys. Origins are comma-separated.
     public string WalletWebAuthnRpId { get; init; } = "wallet.repay.sa";
     public string WalletWebAuthnOrigins { get; init; } = "https://wallet.repay.sa";

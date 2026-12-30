@@ -67,6 +67,25 @@ Consumer agents connect with OAuth 2.1 and PKCE. The issuer is `RePay__WalletOAu
 
 `POST /mcp` accepts `Authorization: Bearer <oauth access token>` alone. The legacy sandbox token plus `X-RePay-Agent-Grant` still works. A 401 includes `WWW-Authenticate: Bearer resource_metadata="{issuer}/.well-known/oauth-protected-resource"`.
 
+## Addresses and merchant handoff
+
+`GET /api/wallet/addresses` returns `{ addresses: [{ id, fullName, phone, city, district, street, details, postalCode, isDefault }] }`.
+`POST /api/wallet/addresses` and `PATCH /api/wallet/addresses/{id}` accept that object. `DELETE /api/wallet/addresses/{id}` removes one. Writes need the wallet session, Origin, and CSRF. Agents never receive the street, phone, or full address.
+
+`DELETE /api/wallet/merchant-sessions/{host}` clears the encrypted store cookies saved for that owner and merchant.
+
+When a store asks the customer to sign in, create an account, or finish a captcha, payment status is `needs_customer_action` and `actionUrl` is `https://wallet.repay.sa/handoff/{id}/`.
+
+- `GET /api/wallet/handoff/{id}` returns status, reason, merchantHost, expiresAt, and viewport.
+- `GET /api/wallet/handoff/{id}/events` is an SSE stream of `{ type: "frame", mime, data }` or `{ type: "paused", reason: "card_entry" }`.
+- `GET /api/wallet/handoff/{id}/stream` is a WebSocket with the same frames. The wallet sends `{ type: "tap", x, y }`, `{ type: "scroll", deltaY }`, or `{ type: "text", text }`.
+- `POST /api/wallet/handoff/{id}/input` accepts the same input object and needs CSRF.
+- `POST /api/wallet/handoff/{id}/complete` resumes checkout in the same browser session. Success returns `{ status: "pending", approvalUrl }`.
+
+Handoff requires the owner session. Another account gets `404`. Navigation stays on the merchant host. Card fields are not shown.
+
+Product search uses `RePay__WalletProductSearchProvider=brave` and `RePay__WalletProductSearchApiKey` when a search API is configured. Otherwise it reads `RePay__WalletProductSearchStores`, a comma-separated list of store origins. `RePay__WalletCheckoutOverageCapMinor` defaults to `7500`.
+
 ## MCP
 
 `POST /mcp` JSON-RPC 2.0.
