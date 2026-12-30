@@ -18,7 +18,7 @@ public sealed class WalletPasskeyService(ConversationStore db, IOptions<RePayOpt
         var created = fido.RequestNewCredential(new RequestNewCredentialParams
         {
             User = new Fido2User { Id = Encoding.UTF8.GetBytes(userId), Name = userName, DisplayName = displayName },
-            ExcludeCredentials = existing.Select(Descriptor).ToList(),
+            ExcludeCredentials = replaceExisting ? [] : existing.Select(Descriptor).ToList(),
             AuthenticatorSelection = new AuthenticatorSelection
             {
                 ResidentKey = ResidentKeyRequirement.Preferred,

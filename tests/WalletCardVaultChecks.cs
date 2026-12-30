@@ -792,6 +792,18 @@ internal static class WalletCardVaultChecks
             var body = await response.Content.ReadAsStringAsync();
             check(response.StatusCode == HttpStatusCode.Conflict && body.Contains("last_passkey"), "The last passkey cannot be deleted while approvals require WebAuthn");
         }
+        using (var keepExcluded = WalletPost("/api/wallet/passkeys/register/options", session, csrf, new { }))
+        using (var response = await client.SendAsync(keepExcluded))
+        {
+            var excluded = JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement.GetProperty("excludeCredentials");
+            check(response.IsSuccessStatusCode && excluded.GetArrayLength() == 1 && excluded[0].GetProperty("id").GetString() == authenticator.CredentialId, "Registration options exclude the owner's existing credential when replaceExisting is false");
+        }
+        using (var replaceOptionsEmpty = WalletPost("/api/wallet/passkeys/register/options?replaceExisting=true", session, csrf, new { }))
+        using (var response = await client.SendAsync(replaceOptionsEmpty))
+        {
+            var excluded = JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement.GetProperty("excludeCredentials");
+            check(response.IsSuccessStatusCode && excluded.GetArrayLength() == 0, "Registration options return empty excludeCredentials when replaceExisting is true");
+        }
         var iphone = new SoftWebAuthn(Guid.Parse("fbfc3007-154e-4ecc-8c0b-6e020557d7bd"));
         await RegisterPasskey(client, session, csrf, iphone, webOrigin, check);
         using (var labeled = WalletGet("/api/wallet/passkeys", session))
@@ -816,7 +828,7 @@ internal static class WalletCardVaultChecks
         {
             replaceOptions = await response.Content.ReadAsStringAsync();
             var parsed = JsonDocument.Parse(replaceOptions).RootElement;
-            check(response.IsSuccessStatusCode && parsed.GetProperty("user").GetProperty("name").GetString() == "966500000188" && parsed.GetProperty("user").GetProperty("displayName").GetString() == "RePay", "Passkey registration options use the owner phone and RePay display name");
+            check(response.IsSuccessStatusCode && parsed.GetProperty("user").GetProperty("name").GetString() == "966500000188" && parsed.GetProperty("user").GetProperty("displayName").GetString() == "RePay" && parsed.GetProperty("excludeCredentials").GetArrayLength() == 0, "Passkey registration options use the owner phone and RePay display name");
         }
         using (var verify = WalletPost("/api/wallet/passkeys/register/verify", session, csrf, new { credential = replacement.CreateCredential(replaceOptions, webOrigin) }))
         using (var response = await client.SendAsync(verify))
