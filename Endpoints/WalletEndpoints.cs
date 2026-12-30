@@ -480,6 +480,8 @@ public static partial class WalletEndpoints
                 if(vault is null)return Results.StatusCode(503);
                 if(!string.IsNullOrWhiteSpace(request.Cvv) && !WalletCardVaultRules.ValidCvv(request.Cvv,null))return Results.BadRequest(new{status="invalid_cvv"});
                 var current=await db.ReadWalletVaultPaymentAsync(owner.UserId,id,DateTimeOffset.UtcNow,ct);
+                if(current is not null && request.MerchantId==current.MerchantId && request.AmountMinor==current.AmountMinor && request.Currency==current.Currency && request.QuoteVersion==current.QuoteVersion && current.Status is "filled" or "failed" or "denied" or "expired" or "needs_customer_action" && request.Decision is "approve" or "deny")
+                    return Results.Ok(new{current.Id,current.Status,current.PaymentReference,cardId=current.CardId,current.Brand,current.Last4,current.ActionUrl,current.FallbackUrl,current.RequiresCvv,reason=current.FailureReason});
                 if(request.Decision=="approve" && current?.Status is "pending" or "needs_cvv")
                 {
                     var chosen=string.IsNullOrWhiteSpace(request.CardId)?current.CardId:request.CardId;
@@ -497,7 +499,7 @@ public static partial class WalletEndpoints
                         return Results.Json(new{error="card_not_allowed"},statusCode:400);
                 }
                 var filled=await vault.AcceptAsync(owner.UserId,id,request,request.Cvv,ct);
-                return filled is null?Results.Conflict():Results.Ok(new{filled.Id,filled.Status,filled.PaymentReference,cardId=filled.CardId,filled.Brand,filled.Last4,filled.ActionUrl,filled.FallbackUrl,filled.RequiresCvv});
+                return filled is null?Results.Conflict():Results.Ok(new{filled.Id,filled.Status,filled.PaymentReference,cardId=filled.CardId,filled.Brand,filled.Last4,filled.ActionUrl,filled.FallbackUrl,filled.RequiresCvv,reason=filled.FailureReason});
             }
             if(!options.Value.WalletApprovalReadEnabled||WalletSecurity.IsSplitFrontend(ctx,options.Value))return Results.NotFound();
             var quote=await db.ReadWalletApprovalAsync(owner.UserId,id,DateTimeOffset.UtcNow,ct);if(quote is null)return Results.NotFound();

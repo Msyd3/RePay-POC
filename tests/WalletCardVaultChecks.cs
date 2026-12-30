@@ -206,7 +206,8 @@ internal static class WalletCardVaultChecks
         using (var cards = await McpCall(client, grant, "list_saved_cards", new { }))
         {
             var body = await cards.Content.ReadAsStringAsync();
-            check(body.Contains("0002") && !body.Contains(Pan), "MCP list_saved_cards returns last4 only");
+            var listedCards = JsonDocument.Parse(body).RootElement.GetProperty("result").GetProperty("structuredContent").GetProperty("cards");
+            check(body.Contains("0002") && !body.Contains(Pan) && !body.Contains("expiry") && !body.Contains("12/30") && listedCards[0].EnumerateObject().All(p => p.Name is "id" or "brand" or "last4"), "MCP list_saved_cards returns id, brand, and last4 only");
         }
 
         using (var leak = await McpCall(client, grant, "repay_pay", new { merchantHost = "127.0.0.1", checkoutUrl = merchantAddress + "/pay", amountMinor = 24900, currency = "SAR", cardId, number = Pan }))
@@ -303,7 +304,10 @@ internal static class WalletCardVaultChecks
 
         using (var replay = WalletPost("/api/wallet/approvals/" + requestId + "/decision", session, csrf, new { merchantId, amountMinor = 24900, currency = "SAR", quoteVersion, decision = "approve" }))
         using (var response = await client.SendAsync(replay))
-            check(response.StatusCode == HttpStatusCode.Conflict, "Approval is single-use");
+        {
+            var body = await response.Content.ReadAsStringAsync();
+            check(response.IsSuccessStatusCode && body.Contains("filled") && merchant.Submits == 1, "Retrying a completed approval returns the same fill and does not submit again");
+        }
 
         using (var statusPay = await McpCall(client, grant, "get_payment_status", new { requestId }))
         {
@@ -326,6 +330,30 @@ internal static class WalletCardVaultChecks
         {
             var body = await response.Content.ReadAsStringAsync();
             check(response.IsSuccessStatusCode && body.Contains("denied"), "Deny does not require a passkey assertion");
+        }
+        using (var deniedStatus = await McpCall(client, grant, "get_payment_status", new { requestId = denyPayId }))
+        {
+            var body = await deniedStatus.Content.ReadAsStringAsync();
+            check(body.Contains("\"status\":\"denied\"") && body.Contains("customer_denied"), "Customer denial is stored and returned as customer_denied");
+        }
+
+        string emptyPayId, emptyVersion, emptyMerchant;
+        using (var pay = await McpCall(client, grant, "repay_pay", new { merchantHost = "127.0.0.1", checkoutUrl = merchantAddress + "/empty", amountMinor = 100, currency = "SAR", cardId, merchantName = "Example Domain" }))
+            emptyPayId = JsonDocument.Parse(await pay.Content.ReadAsStringAsync()).RootElement.GetProperty("result").GetProperty("structuredContent").GetProperty("requestId").GetString()!;
+        using (var quote = WalletGet("/api/wallet/approvals/" + emptyPayId, session))
+        using (var response = await client.SendAsync(quote))
+        {
+            var parsed = JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement;
+            emptyVersion = parsed.GetProperty("quoteVersion").GetString()!;
+            emptyMerchant = parsed.GetProperty("merchantId").GetString()!;
+        }
+        using (var approveEmpty = WalletPost("/api/wallet/approvals/" + emptyPayId + "/decision", session, csrf, new { merchantId = emptyMerchant, amountMinor = 100, currency = "SAR", quoteVersion = emptyVersion, decision = "approve", webauthn = await AssertionFor(client, session, csrf, emptyPayId, authenticator, webOrigin) }))
+        using (var response = await client.SendAsync(approveEmpty))
+            check(response.IsSuccessStatusCode, "Approve against a page with no checkout form returns a payment status");
+        using (var emptyStatus = await McpCall(client, grant, "get_payment_status", new { requestId = emptyPayId }))
+        {
+            var body = await emptyStatus.Content.ReadAsStringAsync();
+            check(body.Contains("\"status\":\"failed\"") && body.Contains("checkout_form_not_found"), "A page with no checkout form fails with checkout_form_not_found");
         }
 
         string deleteCardId;
@@ -452,7 +480,10 @@ internal static class WalletCardVaultChecks
         }
         using (var approve = WalletPost("/api/wallet/approvals/" + pendingId + "/decision", session, csrf, new { merchantId = pendingMerchant, amountMinor = 1500, currency = "SAR", quoteVersion = pendingVersion, decision = "approve" }))
         using (var response = await client.SendAsync(approve))
-            check(response.StatusCode == HttpStatusCode.Conflict, "Pending approval cannot be accepted after its card is deleted");
+        {
+            var body = await response.Content.ReadAsStringAsync();
+            check(response.IsSuccessStatusCode && body.Contains("denied") && body.Contains("card_removed") && !body.Contains("filled"), "Pending approval cannot be accepted after its card is deleted");
+        }
 
         using (var missing = WalletDelete("/api/wallet/vault/cards/" + deleteCardId, session, csrf))
         using (var response = await client.SendAsync(missing))
@@ -727,6 +758,7 @@ internal static class WalletCardVaultChecks
         var builder = WebApplication.CreateBuilder();
         builder.WebHost.UseUrls("http://127.0.0.1:0");
         merchant.App = builder.Build();
+        merchant.App.MapGet("/empty", () => Results.Content("<html><body><p>Example Domain</p></body></html>", "text/html"));
         merchant.App.MapGet("/pay", () => Results.Content("""
             <html><body>
             <form method="post" action="/pay">
@@ -740,6 +772,7 @@ internal static class WalletCardVaultChecks
         merchant.App.MapPost("/pay", async (HttpContext ctx) =>
         {
             var form = await ctx.Request.ReadFormAsync();
+            merchant.Submits++;
             merchant.ReceivedPan = form["cardnumber"].ToString();
             merchant.ReceivedCvv = form["cvv"].ToString();
             merchant.Completed = merchant.ReceivedPan == Pan || merchant.ReceivedPan == PanDelete;
@@ -831,6 +864,7 @@ internal static class WalletCardVaultChecks
         public string ReceivedCvv { get; set; } = "";
         public string ChallengeCode { get; set; } = "";
         public bool Completed { get; set; }
+        public int Submits { get; set; }
     }
 
     private sealed class ListLoggerProvider : ILoggerProvider

@@ -84,7 +84,8 @@ public static class WalletOAuthEndpoints
         }
         var clientUri = OptionalUri(body, "client_uri");
         var logoUri = OptionalUri(body, "logo_uri");
-        await db.SaveWalletOAuthClientAsync(new WalletOAuthClient(clientId, secretHash, name, clientUri, logoUri, redirects, method!), DateTimeOffset.UtcNow, ct);
+        var identity = WalletKnownAgents.Identify(name, redirects);
+        await db.SaveWalletOAuthClientAsync(new WalletOAuthClient(clientId, secretHash, name, clientUri, logoUri, redirects, method!, identity.AgentKey), DateTimeOffset.UtcNow, ct);
         return Results.Json(new
         {
             client_id = clientId,
@@ -133,10 +134,14 @@ public static class WalletOAuthEndpoints
         var client = await db.ReadWalletOAuthClientAsync(request.ClientId, ct);
         if (client is null) return Results.NotFound();
         var host = Uri.TryCreate(request.RedirectUri, UriKind.Absolute, out var uri) ? uri.Host : "";
+        var identity = WalletKnownAgents.Identify(client.ClientName, client.RedirectUris);
         return Results.Ok(new
         {
             requestId = request.Id,
-            clientName = client.ClientName,
+            clientName = identity.DisplayName,
+            registeredName = identity.RegisteredName,
+            verified = identity.Verified,
+            agentKey = identity.AgentKey,
             clientUri = client.ClientUri,
             logoUri = client.LogoUri,
             redirectHost = host,
@@ -221,7 +226,14 @@ public static class WalletOAuthEndpoints
         var owner = await OwnerAsync(ctx, options.Value, db, ct, csrf: false);
         if (owner.Result is not null) return owner.Result;
         var rows = await db.ListWalletAgentConnectionsAsync(owner.UserId!, ct);
-        return Results.Ok(rows.Select(row => new { id = row.Id, clientName = row.ClientName, createdAt = row.CreatedAt, lastUsedAt = row.LastUsedAt }));
+        var view = new List<object>();
+        foreach (var row in rows)
+        {
+            var client = await db.ReadWalletOAuthClientAsync(row.ClientId, ct);
+            var identity = WalletKnownAgents.Identify(client?.ClientName ?? row.ClientName, client?.RedirectUris ?? []);
+            view.Add(new { id = row.Id, clientName = identity.DisplayName, registeredName = identity.RegisteredName, verified = identity.Verified, agentKey = identity.AgentKey, createdAt = row.CreatedAt, lastUsedAt = row.LastUsedAt });
+        }
+        return Results.Ok(view);
     }
 
     private static async Task<IResult> DeleteConnectionAsync(string id, HttpContext ctx, IOptions<RePayOptions> options, ConversationStore db, CancellationToken ct)
@@ -233,7 +245,8 @@ public static class WalletOAuthEndpoints
 
     private static async Task<IResult> IssueAsync(ConversationStore db, string userId, WalletOAuthClient client, string scope, string? resource, DateTimeOffset now, CancellationToken ct, WalletAgentConnection? existing = null)
     {
-        var connection = existing ?? await db.EnsureWalletAgentConnectionAsync(userId, client.ClientId, client.ClientName, now, ct);
+        var identity = WalletKnownAgents.Identify(client.ClientName, client.RedirectUris);
+        var connection = existing ?? await db.EnsureWalletAgentConnectionAsync(userId, client.ClientId, identity.DisplayName, now, ct);
         var access = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32));
         var refresh = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32));
         await db.SaveWalletOAuthTokenAsync(access, "access", connection, scope, resource, now.AddHours(1), ct);

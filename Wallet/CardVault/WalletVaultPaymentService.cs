@@ -12,16 +12,34 @@ public sealed class WalletVaultPaymentService(ConversationStore db, ICheckoutFil
         if (decision.MerchantId != payment.MerchantId || decision.AmountMinor != payment.AmountMinor
             || decision.Currency != payment.Currency || decision.QuoteVersion != payment.QuoteVersion)
             return null;
+        if (IsSettled(payment.Status))
+            return decision.Decision is "approve" or "deny" ? payment : null;
         if (payment.Status == "needs_cvv" && decision.Decision == "approve")
-            return await FillAsync(ownerId, payment, cvv, ct);
-        if (payment.Status != "pending") return null;
+            return await FillClaimedAsync(ownerId, payment, cvv, ct);
+        if (payment.Status != "pending") return await WaitForFillAsync(ownerId, id, ct);
         if (decision.Decision == "deny")
             return await db.DenyWalletVaultPaymentAsync(ownerId, id, decision, now, ct)
-                ? await db.ReadWalletVaultPaymentAsync(ownerId, id, now, ct) : null;
+                ? await db.ReadWalletVaultPaymentAsync(ownerId, id, now, ct) : await WaitForFillAsync(ownerId, id, ct);
         if (decision.Decision != "approve") return null;
         if (!string.IsNullOrWhiteSpace(cvv) && !WalletCardVaultRules.ValidCvv(cvv, payment.Brand)) return null;
-        if (!await db.ConsumeWalletVaultPaymentAsync(ownerId, id, decision, now, ct)) return null;
-        return await FillAsync(ownerId, payment, cvv, ct);
+        if (!await db.ClaimWalletVaultFillAsync(ownerId, id, ct))
+            return await WaitForFillAsync(ownerId, id, ct);
+        if (!await db.ConsumeWalletVaultPaymentAsync(ownerId, id, decision, now, ct))
+        {
+            await db.ReleaseWalletVaultFillAsync(ownerId, id, ct);
+            return await WaitForFillAsync(ownerId, id, ct);
+        }
+        try
+        {
+            var filled = await FillAsync(ownerId, payment, cvv, ct);
+            if (filled is null) await db.ReleaseWalletVaultFillAsync(ownerId, id, ct);
+            return filled;
+        }
+        catch
+        {
+            await db.ReleaseWalletVaultFillAsync(ownerId, id, ct);
+            throw;
+        }
     }
 
     public async Task<BankChallengeLaunch?> TakeBankLaunchAsync(string id, string? token, CancellationToken ct)
@@ -55,7 +73,7 @@ public sealed class WalletVaultPaymentService(ConversationStore db, ICheckoutFil
         var opened = await db.OpenWalletVaultCardAsync(ownerId, payment.CardId, key, ct);
         if (opened is null)
         {
-            await db.MarkWalletVaultPaymentAsync(ownerId, payment.Id, "failed", null, DateTimeOffset.UtcNow, ct);
+            await db.MarkWalletVaultPaymentAsync(ownerId, payment.Id, "failed", null, DateTimeOffset.UtcNow, ct, reason: "fill_error");
             return await db.ReadWalletVaultPaymentAsync(ownerId, payment.Id, DateTimeOffset.UtcNow, ct);
         }
         var secret = cvv;
@@ -90,7 +108,8 @@ public sealed class WalletVaultPaymentService(ConversationStore db, ICheckoutFil
         else
         {
             var reference = fill.Completed ? "pay_" + Guid.NewGuid().ToString("N") : null;
-            await db.MarkWalletVaultPaymentAsync(ownerId, id, fill.Completed ? "filled" : "failed", reference, now, ct);
+            await db.MarkWalletVaultPaymentAsync(ownerId, id, fill.Completed ? "filled" : "failed", reference, now, ct,
+                reason: fill.Completed ? null : FillReason(fill.Status));
             await filler.CloseChallengeAsync(id);
         }
         return await db.ReadWalletVaultPaymentAsync(ownerId, id, DateTimeOffset.UtcNow, ct);
@@ -110,7 +129,7 @@ public sealed class WalletVaultPaymentService(ConversationStore db, ICheckoutFil
                     var polled = await filler.PollChallengeAsync(id, default);
                     if (polled is null)
                     {
-                        await db.MarkWalletVaultPaymentAsync(ownerId, id, "failed", null, DateTimeOffset.UtcNow, default);
+                        await db.MarkWalletVaultPaymentAsync(ownerId, id, "failed", null, DateTimeOffset.UtcNow, default, reason: "expired");
                         return;
                     }
                     if (polled.Status is "filled" or "failed" || polled.Completed)
@@ -137,10 +156,50 @@ public sealed class WalletVaultPaymentService(ConversationStore db, ICheckoutFil
         if (payment?.Status == "needs_customer_action" && payment.ChallengeExpiresAt is { } until && until <= DateTimeOffset.UtcNow)
         {
             await filler.CloseChallengeAsync(id);
-            await db.MarkWalletVaultPaymentAsync(ownerId, id, "failed", null, DateTimeOffset.UtcNow, ct);
+            await db.MarkWalletVaultPaymentAsync(ownerId, id, "failed", null, DateTimeOffset.UtcNow, ct, reason: "expired");
             return await db.ReadWalletVaultPaymentAsync(ownerId, id, DateTimeOffset.UtcNow, ct);
         }
         if (payment?.Status == "failed") await filler.CloseChallengeAsync(id);
         return payment;
     }
+
+    private async Task<WalletVaultPayment?> FillClaimedAsync(string ownerId, WalletVaultPayment payment, string? cvv, CancellationToken ct)
+    {
+        if (!await db.ClaimWalletVaultFillAsync(ownerId, payment.Id, ct))
+            return await WaitForFillAsync(ownerId, payment.Id, ct);
+        try
+        {
+            var filled = await FillAsync(ownerId, payment, cvv, ct);
+            if (filled is null) await db.ReleaseWalletVaultFillAsync(ownerId, payment.Id, ct);
+            return filled;
+        }
+        catch
+        {
+            await db.ReleaseWalletVaultFillAsync(ownerId, payment.Id, ct);
+            throw;
+        }
+    }
+
+    private async Task<WalletVaultPayment?> WaitForFillAsync(string ownerId, string id, CancellationToken ct)
+    {
+        for (var i = 0; i < 40; i++)
+        {
+            var payment = await db.ReadWalletVaultPaymentAsync(ownerId, id, DateTimeOffset.UtcNow, ct);
+            if (payment is null) return null;
+            if (IsSettled(payment.Status) || payment.Status == "needs_cvv") return payment;
+            await Task.Delay(250, ct);
+        }
+        return await db.ReadWalletVaultPaymentAsync(ownerId, id, DateTimeOffset.UtcNow, ct);
+    }
+
+    private static bool IsSettled(string status) =>
+        status is "filled" or "failed" or "denied" or "expired" or "needs_customer_action";
+
+    internal static string FillReason(string? status) => status switch
+    {
+        "checkout_fields_missing" or "checkout_form_rejected" or "checkout_submit_missing" => "checkout_form_not_found",
+        "failed" => "bank_declined",
+        "challenge_expired" => "expired",
+        _ => "fill_error"
+    };
 }

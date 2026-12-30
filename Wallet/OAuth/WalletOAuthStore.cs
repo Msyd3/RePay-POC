@@ -3,7 +3,7 @@ using System.Text.Json;
 
 namespace RePay.WhatsAppPoc.Services;
 
-public sealed record WalletOAuthClient(string ClientId, string? SecretHash, string ClientName, string? ClientUri, string? LogoUri, string[] RedirectUris, string AuthMethod);
+public sealed record WalletOAuthClient(string ClientId, string? SecretHash, string ClientName, string? ClientUri, string? LogoUri, string[] RedirectUris, string AuthMethod, string? AgentKey = null);
 public sealed record WalletOAuthAuthRequest(string Id, string ClientId, string RedirectUri, string? State, string CodeChallenge, string Scope, string? Resource, DateTimeOffset ExpiresAt, string? UserId, string? Decision);
 public sealed record WalletAgentConnection(string Id, string UserId, string ClientId, string ClientName, DateTimeOffset CreatedAt, DateTimeOffset? LastUsedAt);
 public sealed record WalletOAuthAccess(string UserId, string ConnectionId, string ClientName);
@@ -16,10 +16,16 @@ public sealed partial class ConversationStore
         cmd.CommandText = $"""
             CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_wallet_oauth_clients (
                 client_id TEXT PRIMARY KEY, client_secret_hash TEXT, client_name TEXT NOT NULL,
-                client_uri TEXT, logo_uri TEXT, redirect_uris TEXT NOT NULL, auth_method TEXT NOT NULL, created_at TEXT NOT NULL
+                client_uri TEXT, logo_uri TEXT, redirect_uris TEXT NOT NULL, auth_method TEXT NOT NULL, created_at TEXT NOT NULL, agent_key TEXT
             )
             """;
         await cmd.ExecuteNonQueryAsync();
+        try
+        {
+            cmd.CommandText = $"ALTER TABLE {SchemaPrefix}repay_wallet_oauth_clients ADD COLUMN IF NOT EXISTS agent_key TEXT";
+            await cmd.ExecuteNonQueryAsync();
+        }
+        catch (DbException) { }
         cmd.CommandText = $"""
             CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_wallet_oauth_auth_requests (
                 id TEXT PRIMARY KEY, client_id TEXT NOT NULL, redirect_uri TEXT NOT NULL, state TEXT,
@@ -48,25 +54,28 @@ public sealed partial class ConversationStore
     {
         await using var db = CreateConnection(); await db.OpenAsync(ct); await using var cmd = db.CreateCommand();
         cmd.CommandText = $"""
-            INSERT INTO {SchemaPrefix}repay_wallet_oauth_clients(client_id,client_secret_hash,client_name,client_uri,logo_uri,redirect_uris,auth_method,created_at)
-            VALUES (@id,@secret,@name,@uri,@logo,@redirects,@method,@now)
+            INSERT INTO {SchemaPrefix}repay_wallet_oauth_clients(client_id,client_secret_hash,client_name,client_uri,logo_uri,redirect_uris,auth_method,created_at,agent_key)
+            VALUES (@id,@secret,@name,@uri,@logo,@redirects,@method,@now,@agent)
             """;
         Add(cmd, "id", client.ClientId); AddNullable(cmd, "secret", client.SecretHash); Add(cmd, "name", client.ClientName);
         AddNullable(cmd, "uri", client.ClientUri); AddNullable(cmd, "logo", client.LogoUri);
         Add(cmd, "redirects", JsonSerializer.Serialize(client.RedirectUris)); Add(cmd, "method", client.AuthMethod); Add(cmd, "now", WalletTime(now));
+        AddNullable(cmd, "agent", client.AgentKey);
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
     public async Task<WalletOAuthClient?> ReadWalletOAuthClientAsync(string clientId, CancellationToken ct)
     {
         await using var db = CreateConnection(); await db.OpenAsync(ct); await using var cmd = db.CreateCommand();
-        cmd.CommandText = $"SELECT client_id,client_secret_hash,client_name,client_uri,logo_uri,redirect_uris,auth_method FROM {SchemaPrefix}repay_wallet_oauth_clients WHERE client_id=@id";
+        cmd.CommandText = $"SELECT client_id,client_secret_hash,client_name,client_uri,logo_uri,redirect_uris,auth_method,agent_key FROM {SchemaPrefix}repay_wallet_oauth_clients WHERE client_id=@id";
         Add(cmd, "id", clientId);
         await using var r = await cmd.ExecuteReaderAsync(ct);
         if (!await r.ReadAsync(ct)) return null;
+        var redirects = JsonSerializer.Deserialize<string[]>(r.GetString(5)) ?? [];
+        var identity = WalletKnownAgents.Identify(r.GetString(2), redirects);
         return new WalletOAuthClient(r.GetString(0), r.IsDBNull(1) ? null : r.GetString(1), r.GetString(2),
             r.IsDBNull(3) ? null : r.GetString(3), r.IsDBNull(4) ? null : r.GetString(4),
-            JsonSerializer.Deserialize<string[]>(r.GetString(5)) ?? [], r.GetString(6));
+            redirects, r.GetString(6), identity.AgentKey);
     }
 
     public async Task SaveWalletOAuthAuthRequestAsync(WalletOAuthAuthRequest request, CancellationToken ct)
@@ -193,6 +202,10 @@ public sealed partial class ConversationStore
         if (!await r.ReadAsync(ct)) return null;
         var access = new WalletOAuthAccess(r.GetString(0), r.GetString(1), r.GetString(2));
         await r.DisposeAsync();
+        var clientId = await ReadConnectionClientIdAsync(access.ConnectionId, ct);
+        var client = clientId is null ? null : await ReadWalletOAuthClientAsync(clientId, ct);
+        if (client is not null)
+            access = access with { ClientName = WalletKnownAgents.Identify(client.ClientName, client.RedirectUris).DisplayName };
         cmd.Parameters.Clear();
         cmd.CommandText = $"UPDATE {SchemaPrefix}repay_wallet_agent_connections SET last_used_at=@now WHERE id=@id";
         Add(cmd, "now", WalletTime(now)); Add(cmd, "id", access.ConnectionId);
@@ -253,6 +266,14 @@ public sealed partial class ConversationStore
             rows.Add(new WalletAgentConnection(r.GetString(0), r.GetString(1), r.GetString(2), r.GetString(3), DateTimeOffset.Parse(r.GetString(4)),
                 r.IsDBNull(5) ? null : DateTimeOffset.Parse(r.GetString(5))));
         return rows;
+    }
+
+    private async Task<string?> ReadConnectionClientIdAsync(string connectionId, CancellationToken ct)
+    {
+        await using var db = CreateConnection(); await db.OpenAsync(ct); await using var cmd = db.CreateCommand();
+        cmd.CommandText = $"SELECT client_id FROM {SchemaPrefix}repay_wallet_agent_connections WHERE id=@id";
+        Add(cmd, "id", connectionId);
+        return await cmd.ExecuteScalarAsync(ct) as string;
     }
 
     public async Task<bool> RevokeWalletAgentConnectionAsync(string userId, string connectionId, DateTimeOffset now, CancellationToken ct)

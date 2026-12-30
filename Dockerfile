@@ -24,14 +24,21 @@ RUN apt-get update \
   && rm -rf /var/lib/apt/lists/* \
   && test -x /usr/bin/google-chrome-stable \
   && google-chrome-stable --version
-ENV CHROME_PATH=/usr/bin/google-chrome-stable
+ENV CHROME_PATH=/opt/google/chrome/chrome
+ENV HOME=/tmp
+ENV XDG_CONFIG_HOME=/tmp/.config
+ENV XDG_CACHE_HOME=/tmp/.cache
 COPY --from=build /app/publish ./
 COPY --from=build /app/migration ./migration
 COPY --from=build /src/Wallet/public ./wallet
+RUN if [ -d /app/.playwright ]; then find /app/.playwright -type f -exec chmod a+rx {} +; fi \
+  && mkdir -p /tmp/.config /tmp/.cache /tmp/repay-chrome \
+  && chmod 1777 /tmp /tmp/.config /tmp/.cache /tmp/repay-chrome
 
 ENV ASPNETCORE_URLS=http://0.0.0.0:10000
 ENV RePay__DataDirectory=/tmp/repay
 USER $APP_UID
+RUN HOME=/tmp /opt/google/chrome/chrome --headless --no-sandbox --disable-setuid-sandbox --disable-dev-shm-usage --disable-gpu --user-data-dir=/tmp/repay-chrome --dump-dom about:blank >/dev/null
 EXPOSE 10000
 
 ENTRYPOINT ["dotnet", "RePay.WhatsAppPoc.dll"]
