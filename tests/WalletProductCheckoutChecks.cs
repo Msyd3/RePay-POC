@@ -1,5 +1,6 @@
 using System.Net;
 using System.Text.Json;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
@@ -38,6 +39,40 @@ internal static class WalletProductCheckoutChecks
         check(MerchantCheckoutAdapters.HostAllowed("https://checkout.shop.example/pay", "shop.example"), "Handoff allows the merchant host and its subdomains");
         check(MerchantCheckoutAdapters.NeedsUnfilledCheckoutDetails("<form><input name=\"street\" /><input name=\"city\" value=\"\" /></form>"), "Empty store checkout details require the customer handoff");
         check(!MerchantCheckoutAdapters.NeedsUnfilledCheckoutDetails("<form><input name=\"street\" value=\"Tahlia\" /><input name=\"city\" value=\"Riyadh\" /></form>"), "A store account with saved checkout details does not require the handoff");
+        const string sallaOption = """
+            <html><body class="salla">
+            <label>اللون</label>
+            <select name="options[12]" required>
+              <option value="">اختر</option>
+              <option value="black">أسود</option>
+              <option value="white">أبيض</option>
+            </select>
+            <button>أضف إلى السلة</button>
+            <script>var shipping = "عنوان الشحن"; var otp = "رمز التحقق";</script>
+            </body></html>
+            """;
+        var required = MerchantCheckoutAdapters.RequiredOptions(sallaOption);
+        check(required.Length == 1 && required[0].Values.Contains("أسود") && required[0].Values.Contains("أبيض"), "A required Salla colour option is detected");
+        check(MerchantCheckoutAdapters.MatchVariant(required, null) is null && MerchantCheckoutAdapters.MatchVariant(required, "أسود") == "أسود", "A colour variant maps to the Salla option value");
+        check(!MerchantCheckoutAdapters.NeedsShipping(sallaOption) && !MerchantCheckoutAdapters.LooksLikeVerificationWall(sallaOption), "Script text is ignored by shipping and verification checks");
+        check(MerchantCheckoutAdapters.LooksBlocked(403, "<html><body>Coming Soon</body></html>"), "A blocked store page is detected");
+
+        var filler = new CompositeCheckoutFiller(Options.Create(new RePayOptions { WalletCheckoutAllowLoopback = true }), Microsoft.Extensions.Logging.Abstractions.NullLogger<CompositeCheckoutFiller>.Instance);
+        await using var store = await StartSallaFixtureAsync();
+        var missingId = Guid.NewGuid().ToString("N");
+        var missing = await filler.PrepareProductAsync(new CheckoutPrepareRequest(missingId, "owner", store.Address + "/product", "127.0.0.1", 1, null, null, 10000, 7500, null), default);
+        check(missing.Status == "variant_required" && missing.Options is { Length: 1 } && missing.Options[0].Values.Contains("أسود"), "A required Salla option without a variant returns variant_required");
+        await filler.CloseChallengeAsync(missingId);
+        var chosenId = Guid.NewGuid().ToString("N");
+        var chosen = await filler.PrepareProductAsync(new CheckoutPrepareRequest(chosenId, "owner", store.Address + "/product", "127.0.0.1", 1, "أسود", null, 10000, 7500, null), default);
+        check(chosen.Status is "ready" or "merchant_details_required" && store.CartCount > 0, "Choosing أسود adds the Salla product to the cart");
+        await filler.CloseChallengeAsync(chosenId);
+        store.CartCount = 0;
+        var emptyId = Guid.NewGuid().ToString("N");
+        var empty = await filler.PrepareProductAsync(new CheckoutPrepareRequest(emptyId, "owner", store.Address + "/empty-checkout", "127.0.0.1", 1, "أسود", null, 10000, 7500, null), default);
+        check(empty.Status == "cart_failed", "Landing on an empty cart returns cart_failed");
+        await filler.CloseChallengeAsync(emptyId);
+        await filler.DisposeAsync();
 
         var phone = "966500000277";
         await using (var account = await db.OpenSessionAsync(phone, default))
@@ -88,10 +123,67 @@ internal static class WalletProductCheckoutChecks
             using var response = await client.SendAsync(anonymous);
             check(response.StatusCode == HttpStatusCode.Unauthorized, "Handoff view requires a wallet session");
         }
-        using (var missing = WalletGet("/api/wallet/handoff/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", session))
-        using (var response = await client.SendAsync(missing))
+        using (var missingHandoff = WalletGet("/api/wallet/handoff/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", session))
+        using (var response = await client.SendAsync(missingHandoff))
             check(response.StatusCode == HttpStatusCode.NotFound, "Handoff view returns 404 when the session is not the owner's live checkout");
         await app.StopAsync();
+    }
+
+    private static async Task<SallaFixture> StartSallaFixtureAsync()
+    {
+        var fixture = new SallaFixture();
+        var builder = WebApplication.CreateBuilder();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        fixture.App = builder.Build();
+        fixture.App.MapGet("/product", () => Results.Content("""
+            <html><body class="salla">
+            <h1>Salla shirt</h1>
+            <p>100.00 SAR</p>
+            <label>اللون</label>
+            <select name="options[12]" required>
+              <option value="">اختر</option>
+              <option value="أسود">أسود</option>
+              <option value="أبيض">أبيض</option>
+            </select>
+            <form method="post" action="/cart/add">
+              <input type="hidden" name="options[12]" id="colour" />
+              <button type="submit">أضف إلى السلة</button>
+            </form>
+            <span class="cart-count">0</span>
+            <script>
+              document.querySelector('select').addEventListener('change', function () {
+                document.getElementById('colour').value = this.value;
+              });
+            </script>
+            </body></html>
+            """, "text/html; charset=utf-8"));
+        fixture.App.MapPost("/cart/add", async (HttpContext ctx) =>
+        {
+            var form = await ctx.Request.ReadFormAsync();
+            if (string.IsNullOrWhiteSpace(form["options[12]"]))
+                return Results.Content("<html><body class=\"salla\"><p>Please select an item</p><span class=\"cart-count\">0</span><select name=\"options[12]\" required><option value=\"\">اختر</option><option>أسود</option><option>أبيض</option></select></body></html>", "text/html; charset=utf-8");
+            fixture.CartCount = 1;
+            return Results.Redirect("/cart");
+        });
+        fixture.App.MapGet("/cart", () => fixture.CartCount > 0
+            ? Results.Content("<html><body class=\"salla\"><span class=\"cart-count\">1</span><p>Salla shirt أسود</p><a href=\"/checkout\">إتمام الطلب</a><p>Total 100.00 SAR</p></body></html>", "text/html; charset=utf-8")
+            : Results.Content("<html><body class=\"salla\"><span class=\"cart-count\">0</span><p>السلة فارغة</p></body></html>", "text/html; charset=utf-8"));
+        fixture.App.MapGet("/checkout", () => fixture.CartCount > 0
+            ? Results.Content("<html><body class=\"salla\"><span class=\"cart-count\">1</span><p>Total 100.00 SAR</p><input name=\"street\" value=\"Tahlia\" /><input name=\"city\" value=\"Riyadh\" /></body></html>", "text/html; charset=utf-8")
+            : Results.Redirect("/ar/cart"));
+        fixture.App.MapGet("/ar/cart", () => Results.Content("<html><body class=\"salla\"><span class=\"cart-count\">0</span><p>السلة فارغة</p></body></html>", "text/html; charset=utf-8"));
+        fixture.App.MapGet("/empty-checkout", () => Results.Redirect("/checkout"));
+        await fixture.App.StartAsync();
+        fixture.Address = fixture.App.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single().TrimEnd('/');
+        return fixture;
+    }
+
+    private sealed class SallaFixture : IAsyncDisposable
+    {
+        public WebApplication App { get; set; } = null!;
+        public string Address { get; set; } = "";
+        public int CartCount { get; set; }
+        public async ValueTask DisposeAsync() => await App.StopAsync();
     }
 
     private static HttpRequestMessage WalletGet(string path, string session)

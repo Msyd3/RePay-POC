@@ -10,14 +10,14 @@ public sealed class WalletPasskeyService(ConversationStore db, IOptions<RePayOpt
 {
     private static readonly TimeSpan ChallengeLifetime = TimeSpan.FromMinutes(5);
 
-    public async Task<string?> CreateRegistrationOptionsAsync(string userId, string displayName, CancellationToken ct)
+    public async Task<string?> CreateRegistrationOptionsAsync(string userId, string userName, string displayName, CancellationToken ct)
     {
         var fido = CreateFido();
         if (fido is null) return null;
         var existing = await db.ListWalletPasskeysAsync(userId, ct);
         var created = fido.RequestNewCredential(new RequestNewCredentialParams
         {
-            User = new Fido2User { Id = Encoding.UTF8.GetBytes(userId), Name = userId, DisplayName = displayName },
+            User = new Fido2User { Id = Encoding.UTF8.GetBytes(userId), Name = userName, DisplayName = displayName },
             ExcludeCredentials = existing.Select(Descriptor).ToList(),
             AuthenticatorSelection = new AuthenticatorSelection
             {

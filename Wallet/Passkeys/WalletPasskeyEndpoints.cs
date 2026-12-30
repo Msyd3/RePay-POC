@@ -14,7 +14,11 @@ public static class WalletPasskeyEndpoints
             if (owner.Result is not null) return owner.Result;
             var passkeys = ctx.RequestServices.GetService<WalletPasskeyService>();
             if (passkeys is null) return Results.StatusCode(503);
-            var json = await passkeys.CreateRegistrationOptionsAsync(owner.UserId!, owner.UserId!, ct);
+            var token = WalletSecurity.ReadWalletToken(ctx, options.Value);
+            var sessionOwner = token is null ? null : await db.ReadWalletSessionAsync(token, DateTimeOffset.UtcNow, ct);
+            var profile = sessionOwner is null ? null : await db.ReadWalletProfileAsync(sessionOwner, ct);
+            var userName = !string.IsNullOrWhiteSpace(profile?.Phone) ? profile!.Phone! : profile is { EmailVerified: true, Email: { Length: > 0 } } ? profile.Email! : owner.UserId!;
+            var json = await passkeys.CreateRegistrationOptionsAsync(owner.UserId!, userName, "RePay", ct);
             return json is null ? Results.StatusCode(503) : Results.Content(json, "application/json");
         }).RequireRateLimiting("wallet-auth");
 

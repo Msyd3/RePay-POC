@@ -53,12 +53,111 @@ public static class MerchantCheckoutAdapters
         || Regex.IsMatch(html, "إنشاء حساب|create account|sign up|register", RegexOptions.IgnoreCase)
            && Regex.IsMatch(html, "type=[\"']password[\"']", RegexOptions.IgnoreCase);
 
-    public static bool LooksLikeVerificationWall(string html) =>
-        Regex.IsMatch(html, "captcha|recaptcha|hcaptcha|رمز التحقق|one-time|otp", RegexOptions.IgnoreCase)
-        && !Regex.IsMatch(html, "autocomplete=[\"']cc-number[\"']|name=[\"']cardnumber[\"']", RegexOptions.IgnoreCase);
+    public static bool LooksLikeVerificationWall(string html)
+    {
+        var visible = VisibleText(html);
+        return Regex.IsMatch(visible, "captcha|recaptcha|hcaptcha|رمز التحقق|one-time|otp", RegexOptions.IgnoreCase)
+            && !Regex.IsMatch(html, "autocomplete=[\"']cc-number[\"']|name=[\"']cardnumber[\"']", RegexOptions.IgnoreCase);
+    }
 
-    public static bool NeedsShipping(string html) =>
-        Regex.IsMatch(html, "shipping address|عنوان الشحن|عنوان التوصيل|name=[\"'](address|street|city|district)[\"']|autocomplete=[\"'](street-address|address-line1|postal-code)[\"']", RegexOptions.IgnoreCase);
+    public static bool NeedsShipping(string html)
+    {
+        var clean = StripScripts(html);
+        return Regex.IsMatch(VisibleText(html), "shipping address|عنوان الشحن|عنوان التوصيل", RegexOptions.IgnoreCase)
+            || Regex.IsMatch(clean, "name=[\"'](address|street|city|district)[\"']|autocomplete=[\"'](street-address|address-line1|postal-code)[\"']", RegexOptions.IgnoreCase);
+    }
+
+    public static string VisibleText(string html)
+    {
+        var stripped = StripScripts(html);
+        stripped = Regex.Replace(stripped, "<[^>]+>", " ");
+        return Regex.Replace(stripped, "\\s+", " ").Trim();
+    }
+
+    public static string StripScripts(string html) =>
+        Regex.Replace(html, "<(script|style)\\b[^>]*>.*?</\\1>", " ", RegexOptions.IgnoreCase | RegexOptions.Singleline);
+
+    public static bool LooksBlocked(int? status, string html)
+    {
+        if (status is 401 or 403 or 429 or 503) return true;
+        var text = VisibleText(html);
+        return Regex.IsMatch(text, "coming soon|access denied|forbidden|غير متاح حاليا|قريبا", RegexOptions.IgnoreCase)
+            && !Regex.IsMatch(StripScripts(html), "add to cart|أضف إلى السلة|options\\[", RegexOptions.IgnoreCase);
+    }
+
+    public static bool LooksEmptyCart(string url, string html)
+    {
+        var text = VisibleText(html);
+        return Regex.IsMatch(text, "cart is empty|empty cart|السلة فارغة|سلة التسوق فارغة|your cart is empty", RegexOptions.IgnoreCase)
+            || (Regex.IsMatch(url, "/cart", RegexOptions.IgnoreCase) && CartCount(html) == 0 && !Regex.IsMatch(StripScripts(html), "cart-item|product-name|اسم المنتج", RegexOptions.IgnoreCase));
+    }
+
+    public static int? CartCount(string html)
+    {
+        var match = Regex.Match(StripScripts(html), "(?:cart-count|cart_count|data-cart-count|سلة)[^0-9]{0,24}([0-9]+)", RegexOptions.IgnoreCase);
+        if (match.Success && int.TryParse(match.Groups[1].Value, out var count)) return count;
+        match = Regex.Match(StripScripts(html), "([0-9]+)\\s*(?:items?|منتجات|قطع)", RegexOptions.IgnoreCase);
+        return match.Success && int.TryParse(match.Groups[1].Value, out count) ? count : null;
+    }
+
+    public static CheckoutOption[] RequiredOptions(string html)
+    {
+        var options = new List<CheckoutOption>();
+        var clean = StripScripts(html);
+        foreach (Match select in Regex.Matches(clean, "<select\\b[^>]*>.*?</select>", RegexOptions.IgnoreCase | RegexOptions.Singleline))
+        {
+            var tag = select.Value;
+            if (!Regex.IsMatch(tag, "required|options\\[", RegexOptions.IgnoreCase)) continue;
+            var name = Attr(tag, "name") ?? Attr(tag, "aria-label") ?? "option";
+            var label = OptionLabel(clean, select.Index, name);
+            var values = Regex.Matches(tag, "<option\\b[^>]*>(.*?)</option>", RegexOptions.IgnoreCase | RegexOptions.Singleline)
+                .Select(m => Regex.Replace(m.Groups[1].Value, "<[^>]+>", "").Trim())
+                .Where(v => v.Length > 0 && !Regex.IsMatch(v, "اختر|select|choose", RegexOptions.IgnoreCase))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+            if (values.Length > 0) options.Add(new CheckoutOption(label, values));
+        }
+        foreach (var group in Regex.Matches(clean, "name=[\"'](options\\[[^\"']+\\])[\"']", RegexOptions.IgnoreCase).Select(m => m.Groups[1].Value).Distinct())
+        {
+            if (options.Any(o => o.Name == group)) continue;
+            var values = Regex.Matches(clean, "<input\\b[^>]*name=[\"']" + Regex.Escape(group) + "[\"'][^>]*>", RegexOptions.IgnoreCase)
+                .Select(m => Attr(m.Value, "value") ?? "")
+                .Where(v => v.Length > 0)
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToArray();
+            var labels = Regex.Matches(clean, "<label\\b[^>]*>\\s*([^<]{1,40})\\s*</label>", RegexOptions.IgnoreCase)
+                .Select(m => m.Groups[1].Value.Trim())
+                .Where(v => values.Contains(v, StringComparer.OrdinalIgnoreCase) || v is "أسود" or "أبيض" or "Black" or "White")
+                .ToArray();
+            var shown = labels.Length > 0 ? labels : values;
+            if (shown.Length > 0) options.Add(new CheckoutOption(OptionLabel(clean, clean.IndexOf(group, StringComparison.Ordinal), group), shown));
+        }
+        return options.ToArray();
+    }
+
+    public static string? MatchVariant(CheckoutOption[] options, string? variant)
+    {
+        if (string.IsNullOrWhiteSpace(variant) || options.Length == 0) return null;
+        var wanted = variant.Trim();
+        var hits = options.SelectMany(o => o.Values.Select(v => (o.Name, Value: v)))
+            .Where(v => v.Value.Equals(wanted, StringComparison.OrdinalIgnoreCase) || v.Value.Contains(wanted, StringComparison.OrdinalIgnoreCase) || wanted.Contains(v.Value, StringComparison.OrdinalIgnoreCase))
+            .ToArray();
+        return hits.Length == 1 ? hits[0].Value : null;
+    }
+
+    private static string OptionLabel(string html, int index, string fallback)
+    {
+        var start = Math.Max(0, index - 180);
+        var window = html.Substring(start, index - start);
+        var label = Regex.Match(window, "(?:اللون|المقاس|الخيار|color|size|option)[^<]{0,20}", RegexOptions.IgnoreCase);
+        return label.Success ? label.Value.Trim() : fallback;
+    }
+
+    private static string? Attr(string tag, string name)
+    {
+        var match = Regex.Match(tag, name + "\\s*=\\s*['\"]([^'\"]*)['\"]", RegexOptions.IgnoreCase);
+        return match.Success ? match.Groups[1].Value : null;
+    }
 
     public static bool NeedsUnfilledCheckoutDetails(string html)
     {

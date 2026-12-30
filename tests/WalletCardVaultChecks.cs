@@ -221,13 +221,12 @@ internal static class WalletCardVaultChecks
         using (var hidden = await McpCall(client, grant, "list_saved_cards", new { }))
         {
             var body = await hidden.Content.ReadAsStringAsync();
-            var listedCards = JsonDocument.Parse(body).RootElement.GetProperty("result").GetProperty("structuredContent").GetProperty("cards");
-            check(listedCards.GetArrayLength() == 0 && body.Contains("/cards/") && !body.Contains(Pan), "MCP list_saved_cards hides cards until agent purchase is enabled");
+            check(body.Contains("agent_purchase_disabled") && body.Contains("/cards/") && !body.Contains("addCardUrl") && !body.Contains(Pan), "MCP list_saved_cards hides cards until agent purchase is enabled");
         }
         using (var blocked = await McpCall(client, grant, "repay_pay", new { merchantHost = "127.0.0.1", checkoutUrl = merchantAddress + "/pay", amountMinor = 24900, currency = "SAR", cardId, merchantName = "Test Shop" }))
         {
             var body = await blocked.Content.ReadAsStringAsync();
-            check(body.Contains("agent_purchase_disabled") && body.Contains("الشراء عبر الوكيل") && body.Contains("https://wallet.repay.sa/cards/") && !body.Contains("pending"), "repay_pay refuses a card until the customer enables agent purchase");
+            check(body.Contains("agent_purchase_disabled") && body.Contains("الشراء عبر الوكيل") && body.Contains("https://wallet.repay.sa/cards/") && !body.Contains("addCardUrl") && !body.Contains("pending"), "repay_pay refuses a card until the customer enables agent purchase");
         }
         using (var enable = WalletPatch("/api/wallet/vault/cards/" + cardId, session, csrf, new { agentEnabled = true }))
         using (var response = await client.SendAsync(enable))
@@ -240,7 +239,7 @@ internal static class WalletCardVaultChecks
         {
             var body = await cards.Content.ReadAsStringAsync();
             var listedCards = JsonDocument.Parse(body).RootElement.GetProperty("result").GetProperty("structuredContent").GetProperty("cards");
-            check(body.Contains("0002") && !body.Contains(Pan) && !body.Contains("expiry") && !body.Contains("12/30") && listedCards[0].EnumerateObject().All(p => p.Name is "id" or "brand" or "last4"), "MCP list_saved_cards returns id, brand, and last4 only");
+            check(body.Contains("0002") && !body.Contains(Pan) && !body.Contains("expiry") && !body.Contains("12/30") && !body.Contains("addCardUrl") && listedCards[0].EnumerateObject().All(p => p.Name is "id" or "brand" or "last4"), "MCP list_saved_cards returns id, brand, and last4 only");
         }
 
         using (var leak = await McpCall(client, grant, "repay_pay", new { merchantHost = "127.0.0.1", checkoutUrl = merchantAddress + "/pay", amountMinor = 24900, currency = "SAR", cardId, number = Pan }))
