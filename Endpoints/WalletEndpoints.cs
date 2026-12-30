@@ -176,8 +176,7 @@ public static partial class WalletEndpoints
                 if(!EmailAvailable(options.Value))return Reason("service_unavailable",503);
                 // Explicit signup flag wins. Backward compatibility: old
                 // clients send {phone,email} for signup and {email} for
-                // login; new clients send {email,signup:true,phone} —
-                // the phone is required at signup.
+                // login; new clients send {email,signup:true}.
                 var signup=request.Signup??!string.IsNullOrWhiteSpace(request.Phone);
                 if(!signup)
                 {
@@ -190,17 +189,14 @@ public static partial class WalletEndpoints
                         ?Reason("email_reverification_required",403,field:"email"):Reason("not_registered",field:"email");
                     return await EmailChallenge(ConversationStore.EmailChallengeKey(email),email,token!,db,mail,options.Value,ct,request.Language,registered:true);
                 }
-                // Signup: email is the identity being proven; the phone is
-                // required, format/duplicate-checked only, and stays
-                // unclaimed until SMS-verified via phone linking. Existing
-                // email-only accounts are unaffected (login/profile add).
-                if(string.IsNullOrWhiteSpace(request.Phone))return Reason("phone_required",400,field:"phone");
-                var typedPhone=NormalizeE164(request.Phone);
-                if(typedPhone is null)return Reason("invalid_format",400,field:"phone");
+                // Signup proves email only. Retain the optional phone contract
+                // for older clients, but new clients link Saudi mobile in Profile.
+                var hasTypedPhone=!string.IsNullOrWhiteSpace(request.Phone);
+                var typedPhone=hasTypedPhone?NormalizeE164(request.Phone):null;
+                if(hasTypedPhone&&typedPhone is null)return Reason("invalid_format",400,field:"phone");
                 if(await db.WalletEmailReservedAsync(email,null,ct))return Reason("already_registered",field:"email");
-                if(await db.HasWalletIdentityAsync(typedPhone,ct)||await db.FindPendingWalletPhoneOwnerAsync(typedPhone,ct) is not null)return Reason("already_registered",field:"phone");
-                var phoneVerificationRequired=true;
-                return await EmailChallenge(ConversationStore.EmailChallengeKey(email),email,token!,db,mail,options.Value,ct,request.Language,registered:false,phoneVerificationRequired:phoneVerificationRequired,signupPhone:typedPhone);
+                if(typedPhone is not null&&(await db.HasWalletIdentityAsync(typedPhone,ct)||await db.FindPendingWalletPhoneOwnerAsync(typedPhone,ct) is not null))return Reason("already_registered",field:"phone");
+                return await EmailChallenge(ConversationStore.EmailChallengeKey(email),email,token!,db,mail,options.Value,ct,request.Language,registered:false,phoneVerificationRequired:typedPhone is not null,signupPhone:typedPhone);
             }
             if(request.Signup==true)return Reason("invalid_format",400,field:"email");
             var p=Normalize(request.Phone);
@@ -310,14 +306,13 @@ public static partial class WalletEndpoints
         // belonging to another account in any state — verified, legacy, or
         // pending/unactivated — is rejected and nothing is sent. Saudi
         // numbers are saved pending then sent an SMS code (Bevatel) whose
-        // verification links them; other countries are saved pending with
-        // no SMS and verification reported unavailable.
+        // verification links them. Reject other countries before any write.
         routes.MapPost("/profile/phone/request",async (WalletPhoneLink request,HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db,MetaWhatsAppClient channel,BevatelOtpClient sms,CancellationToken ct)=>{
             ctx.Response.Headers.CacheControl="no-store";var token=Token(ctx,options.Value);
             if(!Enabled(ctx,options.Value,db))return Results.StatusCode(503);
             if(!Csrf(ctx,options.Value,token))return Results.StatusCode(403);
             var owner=await db.ReadWalletSessionAsync(token!,DateTimeOffset.UtcNow,ct);if(owner is null)return Reason("session_expired",401);
-            var e164=NormalizeE164(request.Phone);
+            var e164=Normalize(request.Phone);
             if(e164 is null)return Reason("invalid_format",400,field:"phone");
             var phoneOwner=await db.FindWalletPhoneOwnerAsync(e164,ct);
             if(phoneOwner is not null&&phoneOwner!=owner.UserId)return Reason("already_registered",field:"phone");
@@ -327,9 +322,7 @@ public static partial class WalletEndpoints
             var pendingOwner=await db.FindPendingWalletPhoneOwnerAsync(e164,ct);
             if(pendingOwner is not null&&pendingOwner!=owner.UserId)return Reason("already_registered",field:"phone");
             if(!await db.SavePendingWalletPhoneAsync(owner.UserId,e164,ct))return Reason("already_registered",field:"phone");
-            var phone=Normalize(request.Phone);
-            if(phone is null)return Results.Ok(new{status="pending_saved",phoneVerificationRequired=false,reason="phone_verification_unavailable"});
-            return await Challenge(phone,token!,db,channel,sms,options.Value,ct,forceSend:true,registeredOverride:true);
+            return await Challenge(e164,token!,db,channel,sms,options.Value,ct,forceSend:true,registeredOverride:true);
         }).RequireRateLimiting("wallet-otp-send");
         routes.MapPost("/profile/phone/verify",async (WalletVerification request,HttpContext ctx,IOptions<RePayOptions> options,ConversationStore db,CancellationToken ct)=>{
             ctx.Response.Headers.CacheControl="no-store";var token=Token(ctx,options.Value);
