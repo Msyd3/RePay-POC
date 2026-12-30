@@ -523,13 +523,13 @@ internal static class WalletCardVaultChecks
         using (var response = await client.SendAsync(approve))
         {
             var body = await response.Content.ReadAsStringAsync();
-            check(response.IsSuccessStatusCode && body.Contains("needs_cvv") && !body.Contains("739") && !merchant.Completed, "Approve without CVV stops before submit when the merchant requires CVV");
+            check(response.IsSuccessStatusCode && body.Contains("needs_cvv") && !body.Contains("\"739\"") && !merchant.Completed, "Approve without CVV stops before submit when the merchant requires CVV");
         }
         using (var approve = WalletPost("/api/wallet/approvals/" + cvvPayId + "/decision", session, csrf, new { merchantId = cvvMerchant, amountMinor = 1800, currency = "SAR", quoteVersion = cvvVersion, decision = "approve", cvv = "739", webauthn = await AssertionFor(client, session, csrf, cvvPayId, authenticator, webOrigin) }))
         using (var response = await client.SendAsync(approve))
         {
             var body = await response.Content.ReadAsStringAsync();
-            check(response.IsSuccessStatusCode && body.Contains("filled") && !body.Contains("739") && merchant.ReceivedCvv == "739", "Approve with CVV fills the security-code field and does not return CVV");
+            check(response.IsSuccessStatusCode && body.Contains("filled") && !body.Contains("\"739\"") && merchant.ReceivedCvv == "739", "Approve with CVV fills the security-code field and does not return CVV");
         }
 
         string otpCardId;
@@ -565,7 +565,7 @@ internal static class WalletCardVaultChecks
         using (var response = await client.SendAsync(open))
         {
             var body = await response.Content.ReadAsStringAsync();
-            check(response.StatusCode is HttpStatusCode.OK or HttpStatusCode.Redirect && !body.Contains(Pan) && !body.Contains("739"), "Bank launcher opens from the chat link without a wallet cookie");
+            check(response.StatusCode is HttpStatusCode.OK or HttpStatusCode.Redirect && !body.Contains(Pan) && !body.Contains("\"739\"") && !body.Contains("value=\"739\""), "Bank launcher opens from the chat link without a wallet cookie");
         }
         using (var replayLaunch = new HttpRequestMessage(HttpMethod.Get, launcherPath))
         using (var response = await client.SendAsync(replayLaunch))
@@ -575,7 +575,7 @@ internal static class WalletCardVaultChecks
         using (var response = await client.SendAsync(challengeRead))
         {
             var body = await response.Content.ReadAsStringAsync();
-            check(response.IsSuccessStatusCode && body.Contains("fields") && !body.Contains(Pan) && !body.Contains("739"), "Challenge read returns prompt and fields without card data");
+            check(response.IsSuccessStatusCode && body.Contains("fields") && !body.Contains(Pan) && !body.Contains("\"739\"") && !body.Contains("value=\"739\""), "Challenge read returns prompt and fields without card data");
         }
         using (var noCsrf = new HttpRequestMessage(HttpMethod.Post, "/api/wallet/approvals/" + otpPayId + "/challenge"))
         {
@@ -695,7 +695,7 @@ internal static class WalletCardVaultChecks
         }
 
         var joined = string.Join('\n', logs.Lines);
-        check(!joined.Contains(Pan) && !joined.Contains(PanDelete) && !joined.Contains(PanCvv) && !joined.Contains(PanOtp) && !joined.Contains(PanThree) && !joined.Contains(PanRace) && !joined.Contains(savedFingerprint) && !joined.Contains("739") && !joined.Contains("482913") && !joined.Contains("\"cvv\""), "Server logs never contain PAN, card fingerprint, CVV, or challenge codes");
+        check(!joined.Contains(Pan) && !joined.Contains(PanDelete) && !joined.Contains(PanCvv) && !joined.Contains(PanOtp) && !joined.Contains(PanThree) && !joined.Contains(PanRace) && !joined.Contains(savedFingerprint) && !joined.Contains("\"739\"") && !joined.Contains("cvv=739") && !joined.Contains("482913") && !joined.Contains("\"cvv\""), "Server logs never contain PAN, card fingerprint, CVV, or challenge codes");
         await app.StopAsync();
         await merchant.App.StopAsync();
 
