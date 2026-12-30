@@ -93,7 +93,7 @@ public sealed class CompositeCheckoutFiller(IOptions<RePayOptions> options, ILog
             using var response = await session.Http.GetAsync(session.HtmlAction, ct);
             var body = await response.Content.ReadAsStringAsync(ct);
             session.Html = body;
-            return HtmlFormCheckoutFiller.Classify(body, paymentId);
+            return HtmlFormCheckoutFiller.Classify(body, paymentId, response.RequestMessage?.RequestUri?.ToString());
         }
         return null;
     }
@@ -166,7 +166,7 @@ internal sealed class LiveChallenge : IAsyncDisposable
         using var posted = await Http.PostAsync(HtmlAction, new FormUrlEncodedContent(form), ct);
         var body = await posted.Content.ReadAsStringAsync(ct);
         Html = body;
-        return HtmlFormCheckoutFiller.Classify(body, PaymentId);
+        return HtmlFormCheckoutFiller.Classify(body, PaymentId, posted.RequestMessage?.RequestUri?.ToString());
     }
 
     public async ValueTask DisposeAsync()
@@ -319,27 +319,31 @@ internal static class ChromeCheckoutFiller
                 await browser.CloseAsync(); playwright.Dispose();
                 return new CheckoutFillResult(false, "checkout_host_mismatch");
             }
-            var cvvField = await FindCvvAsync(page);
-            if (cvvField.Present && cvvField.Required && string.IsNullOrWhiteSpace(request.Cvv))
+            var paymentForm = await FindPaymentFormAsync(page);
+            if (paymentForm is null)
+            {
+                await browser.CloseAsync(); playwright.Dispose();
+                return new CheckoutFillResult(false, "checkout_form_not_found");
+            }
+            if (paymentForm.Cvv is not null && paymentForm.CvvRequired && string.IsNullOrWhiteSpace(request.Cvv))
             {
                 await browser.CloseAsync(); playwright.Dispose();
                 return new CheckoutFillResult(false, "needs_cvv");
             }
-            await FillIfPresent(page, ["input[autocomplete='cc-number']", "input[name='cardnumber']", "input[name='cardNumber']", "input[name='card_number']", "#card-number", "#repay-checkout-number"], request.Pan);
-            await FillIfPresent(page, ["input[autocomplete='cc-name']", "input[name='ccname']", "input[name='cardholder']", "input[name='cardholderName']", "#cardholder-name"], request.CardholderName);
+            await paymentForm.Number.FillAsync(request.Pan);
+            if (paymentForm.Name is not null) await paymentForm.Name.FillAsync(request.CardholderName);
             var expiry = $"{request.ExpiryMonth:00}/{request.ExpiryYear % 100:00}";
-            await FillIfPresent(page, ["input[autocomplete='cc-exp']", "input[name='exp']", "input[name='expiry']", "#card-expiry"], expiry);
-            await FillIfPresent(page, ["input[autocomplete='cc-exp-month']", "input[name='exp_month']", "input[name='expiryMonth']"], request.ExpiryMonth.ToString("00"));
-            await FillIfPresent(page, ["input[autocomplete='cc-exp-year']", "input[name='exp_year']", "input[name='expiryYear']"], request.ExpiryYear.ToString());
-            if (!string.IsNullOrWhiteSpace(request.Cvv))
-                await FillIfPresent(page, CvvSelectors, request.Cvv);
-            var submit = page.Locator("button[type='submit'], input[type='submit'], button:has-text('Pay'), button:has-text('ادفع')").First;
-            if (await submit.CountAsync() == 0)
+            if (paymentForm.Expiry is not null) await paymentForm.Expiry.FillAsync(expiry);
+            if (paymentForm.ExpiryMonth is not null) await paymentForm.ExpiryMonth.FillAsync(request.ExpiryMonth.ToString("00"));
+            if (paymentForm.ExpiryYear is not null) await paymentForm.ExpiryYear.FillAsync(request.ExpiryYear.ToString());
+            if (paymentForm.Cvv is not null && !string.IsNullOrWhiteSpace(request.Cvv))
+                await paymentForm.Cvv.FillAsync(request.Cvv);
+            if (paymentForm.Submit is null)
             {
                 await browser.CloseAsync(); playwright.Dispose();
                 return new CheckoutFillResult(false, "checkout_submit_missing");
             }
-            await submit.ClickAsync();
+            await paymentForm.Submit.ClickAsync();
             await page.WaitForLoadStateAsync(LoadState.DOMContentLoaded);
             var classified = await ClassifyAsync(page, request.PaymentId, request.Pan);
             if (classified.Status == "needs_customer_action")
@@ -373,12 +377,7 @@ internal static class ChromeCheckoutFiller
         var body = await page.ContentAsync();
         if (pan is not null && body.Contains(pan, StringComparison.Ordinal))
             return new CheckoutFillResult(false, "checkout_echoed_card");
-        var completed = body.Contains("paid", StringComparison.OrdinalIgnoreCase)
-            || body.Contains("success", StringComparison.OrdinalIgnoreCase)
-            || body.Contains("تم الدفع", StringComparison.Ordinal)
-            || page.Url.Contains("success", StringComparison.OrdinalIgnoreCase)
-            || page.Url.Contains("receipt", StringComparison.OrdinalIgnoreCase);
-        if (completed) return new CheckoutFillResult(true, "filled");
+        if (await ConfirmedAsync(page, body)) return new CheckoutFillResult(true, "filled");
         if (body.Contains("declined", StringComparison.OrdinalIgnoreCase) || body.Contains("failed", StringComparison.OrdinalIgnoreCase))
             return new CheckoutFillResult(false, "failed");
         if (ChallengeDetector.LooksLikeChallenge(page.Url, body) || await HasChallengeFrameAsync(page))
@@ -403,17 +402,118 @@ internal static class ChromeCheckoutFiller
         "input[name='securityCode']", "input[name='security_code']", "#card-cvv"
     ];
 
-    private static async Task<(bool Present, bool Required)> FindCvvAsync(IPage page)
+    private static readonly string[] NumberSelectors =
+    [
+        "input[autocomplete='cc-number']", "input[name='cardnumber']", "input[name='cardNumber']", "input[name='card_number']", "#card-number", "#repay-checkout-number"
+    ];
+    private static readonly string[] NameSelectors =
+    [
+        "input[autocomplete='cc-name']", "input[name='ccname']", "input[name='cardholder']", "input[name='cardholderName']", "#cardholder-name"
+    ];
+    private static readonly string[] ExpirySelectors =
+    [
+        "input[autocomplete='cc-exp']", "input[name='exp']", "input[name='expiry']", "#card-expiry"
+    ];
+    private static readonly string[] ExpiryMonthSelectors =
+    [
+        "input[autocomplete='cc-exp-month']", "input[name='exp_month']", "input[name='expiryMonth']"
+    ];
+    private static readonly string[] ExpiryYearSelectors =
+    [
+        "input[autocomplete='cc-exp-year']", "input[name='exp_year']", "input[name='expiryYear']"
+    ];
+    private static readonly string[] ConfirmationSelectors =
+    [
+        "[data-payment-confirmation]", "[data-order-status='paid']", ".order-received", "#order-received", "#payment-confirmation"
+    ];
+
+    private sealed record PaymentForm(ILocator Number, ILocator? Name, ILocator? Expiry, ILocator? ExpiryMonth, ILocator? ExpiryYear, ILocator? Cvv, bool CvvRequired, ILocator? Submit);
+
+    private static async Task<PaymentForm?> FindPaymentFormAsync(IPage page)
     {
-        foreach (var selector in CvvSelectors)
+        foreach (var frame in page.Frames)
         {
-            var field = page.Locator(selector).First;
-            if (await field.CountAsync() == 0) continue;
-            var required = await field.GetAttributeAsync("required") is not null
-                || string.Equals(await field.GetAttributeAsync("aria-required"), "true", StringComparison.OrdinalIgnoreCase);
-            return (true, required);
+            var number = await VisibleFieldAsync(frame, NumberSelectors);
+            if (number is null) continue;
+            var scope = await FormScopeAsync(number, frame);
+            var expiry = await VisibleFieldAsync(scope, ExpirySelectors);
+            var month = await VisibleFieldAsync(scope, ExpiryMonthSelectors);
+            var year = await VisibleFieldAsync(scope, ExpiryYearSelectors);
+            if (expiry is null && (month is null || year is null)) continue;
+            var cvv = await VisibleFieldAsync(scope, CvvSelectors);
+            var required = cvv is not null && (await cvv.GetAttributeAsync("required") is not null
+                || string.Equals(await cvv.GetAttributeAsync("aria-required"), "true", StringComparison.OrdinalIgnoreCase));
+            var submit = scope.Locator("button[type='submit'], input[type='submit'], button:has-text('Pay'), button:has-text('ادفع')").First;
+            return new PaymentForm(number, await VisibleFieldAsync(scope, NameSelectors), expiry, month, year, cvv, required,
+                await submit.CountAsync() > 0 ? submit : null);
         }
-        return (false, false);
+        return null;
+    }
+
+    private static async Task<ILocator> FormScopeAsync(ILocator field, IFrame frame)
+    {
+        var form = field.Locator("xpath=ancestor::form[1]");
+        return await form.CountAsync() > 0 ? form : frame.Locator("body");
+    }
+
+    private static async Task<ILocator?> VisibleFieldAsync(ILocator scope, string[] selectors)
+    {
+        foreach (var selector in selectors)
+        {
+            var field = scope.Locator(selector).First;
+            if (await field.CountAsync() == 0) continue;
+            if (!await field.IsVisibleAsync()) continue;
+            return field;
+        }
+        return null;
+    }
+
+    private static async Task<ILocator?> VisibleFieldAsync(IFrame frame, string[] selectors) =>
+        await VisibleFieldAsync(frame.Locator("body"), selectors);
+
+    private static async Task<bool> ConfirmedAsync(IPage page, string body)
+    {
+        if (PathConfirmed(page.Url)) return true;
+        foreach (var selector in ConfirmationSelectors)
+        {
+            var marker = page.Locator(selector).First;
+            if (await marker.CountAsync() > 0 && await marker.IsVisibleAsync()) return true;
+        }
+        return GatewayConfirmed(body);
+    }
+
+    internal static bool PathConfirmed(string? url)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)) return false;
+        foreach (var segment in uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (segment.Equals("order-received", StringComparison.OrdinalIgnoreCase)
+                || segment.Equals("thank-you", StringComparison.OrdinalIgnoreCase)
+                || segment.Equals("thankyou", StringComparison.OrdinalIgnoreCase)
+                || segment.Equals("receipt", StringComparison.OrdinalIgnoreCase)
+                || segment.Equals("order-confirmation", StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return false;
+    }
+
+    internal static bool GatewayConfirmed(string body)
+    {
+        var trimmed = body.Trim();
+        if (trimmed.Length == 0 || trimmed[0] is not ('{' or '[')) return false;
+        try
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(trimmed);
+            if (doc.RootElement.ValueKind != System.Text.Json.JsonValueKind.Object) return false;
+            foreach (var name in new[] { "status", "result", "paymentStatus" })
+            {
+                if (!doc.RootElement.TryGetProperty(name, out var value) || value.ValueKind != System.Text.Json.JsonValueKind.String) continue;
+                var status = value.GetString();
+                if (status is "paid" or "succeeded" or "captured" or "approved") return true;
+            }
+        }
+        catch (System.Text.Json.JsonException) { }
+        return false;
     }
 
     private static async Task<bool> HasChallengeFrameAsync(IPage page)
@@ -561,6 +661,9 @@ internal static class HtmlFormCheckoutFiller
         using var get = await http.GetAsync(request.CheckoutUrl, ct);
         if (!get.IsSuccessStatusCode) { http.Dispose(); return new CheckoutFillResult(false, "checkout_unreachable"); }
         var html = await get.Content.ReadAsStringAsync(ct);
+        var paymentHtml = PaymentFormHtml(html);
+        if (paymentHtml is null) { http.Dispose(); return new CheckoutFillResult(false, "checkout_form_not_found"); }
+        html = paymentHtml;
         var cvv = FindCvv(html);
         if (cvv.Present && cvv.Required && string.IsNullOrWhiteSpace(request.Cvv))
         {
@@ -592,7 +695,7 @@ internal static class HtmlFormCheckoutFiller
         using var posted = await http.PostAsync(postUrl, new FormUrlEncodedContent(fields), ct);
         var body = await posted.Content.ReadAsStringAsync(ct);
         if (body.Contains(request.Pan, StringComparison.Ordinal)) { http.Dispose(); return new CheckoutFillResult(false, "checkout_echoed_card"); }
-        var classified = Classify(body, request.PaymentId);
+        var classified = Classify(body, request.PaymentId, posted.RequestMessage?.RequestUri?.ToString());
         if (classified.Status == "needs_customer_action")
         {
             var next = FormAction(body, postUrl);
@@ -614,14 +717,27 @@ internal static class HtmlFormCheckoutFiller
         return classified;
     }
 
-    public static CheckoutFillResult Classify(string body, string paymentId)
+    public static CheckoutFillResult Classify(string body, string paymentId, string? url = null)
     {
-        if (ChallengeDetector.LooksLikeChallenge("", body))
+        if (ChallengeDetector.LooksLikeChallenge(url ?? "", body))
             return new CheckoutFillResult(false, "needs_customer_action");
-        var completed = body.Contains("paid", StringComparison.OrdinalIgnoreCase)
-            || body.Contains("success", StringComparison.OrdinalIgnoreCase)
-            || body.Contains("تم الدفع", StringComparison.Ordinal);
+        var completed = ChromeCheckoutFiller.PathConfirmed(url)
+            || ChromeCheckoutFiller.GatewayConfirmed(body)
+            || Regex.IsMatch(body, "data-payment-confirmation|data-order-status=['\"]paid['\"]|class=['\"][^'\"]*order-received|id=['\"]order-received['\"]|id=['\"]payment-confirmation['\"]", RegexOptions.IgnoreCase);
         return new CheckoutFillResult(completed, completed ? "filled" : "checkout_not_confirmed");
+    }
+
+    private static string? PaymentFormHtml(string html)
+    {
+        foreach (Match form in Regex.Matches(html, "<form\\b[^>]*>.*?</form>", RegexOptions.IgnoreCase | RegexOptions.Singleline))
+        {
+            var hasNumber = Regex.IsMatch(form.Value, "autocomplete=['\"]cc-number['\"]|name=['\"](?:cardnumber|cardNumber|card_number|pan)['\"]|id=['\"](?:card-number|repay-checkout-number)['\"]", RegexOptions.IgnoreCase);
+            var hasExpiry = Regex.IsMatch(form.Value, "autocomplete=['\"]cc-exp['\"]|name=['\"](?:exp|expiry)['\"]|id=['\"]card-expiry['\"]", RegexOptions.IgnoreCase)
+                || (Regex.IsMatch(form.Value, "autocomplete=['\"]cc-exp-month['\"]|name=['\"](?:exp_month|expiryMonth)['\"]", RegexOptions.IgnoreCase)
+                    && Regex.IsMatch(form.Value, "autocomplete=['\"]cc-exp-year['\"]|name=['\"](?:exp_year|expiryYear)['\"]", RegexOptions.IgnoreCase));
+            if (hasNumber && hasExpiry) return form.Value;
+        }
+        return null;
     }
 
     private static (bool Present, bool Required) FindCvv(string html)

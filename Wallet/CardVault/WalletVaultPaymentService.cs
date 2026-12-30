@@ -15,13 +15,16 @@ public sealed class WalletVaultPaymentService(ConversationStore db, ICheckoutFil
         if (IsSettled(payment.Status))
             return decision.Decision is "approve" or "deny" ? payment : null;
         if (payment.Status == "needs_cvv" && decision.Decision == "approve")
+        {
+            if (!WalletCardVaultRules.ValidCvv(cvv, payment.Brand)) return null;
             return await FillClaimedAsync(ownerId, payment, cvv, ct);
+        }
         if (payment.Status != "pending") return await WaitForFillAsync(ownerId, id, ct);
         if (decision.Decision == "deny")
             return await db.DenyWalletVaultPaymentAsync(ownerId, id, decision, now, ct)
                 ? await db.ReadWalletVaultPaymentAsync(ownerId, id, now, ct) : await WaitForFillAsync(ownerId, id, ct);
         if (decision.Decision != "approve") return null;
-        if (!string.IsNullOrWhiteSpace(cvv) && !WalletCardVaultRules.ValidCvv(cvv, payment.Brand)) return null;
+        if (!WalletCardVaultRules.ValidCvv(cvv, payment.Brand)) return null;
         if (!await db.ClaimWalletVaultFillAsync(ownerId, id, ct))
             return await WaitForFillAsync(ownerId, id, ct);
         if (!await db.ConsumeWalletVaultPaymentAsync(ownerId, id, decision, now, ct))
@@ -69,7 +72,7 @@ public sealed class WalletVaultPaymentService(ConversationStore db, ICheckoutFil
     {
         var key = VaultCardCrypto.ParseKey(options.Value.WalletCardVaultKey);
         if (key is null) return null;
-        if (!string.IsNullOrWhiteSpace(cvv) && !WalletCardVaultRules.ValidCvv(cvv, payment.Brand)) return null;
+        if (!WalletCardVaultRules.ValidCvv(cvv, payment.Brand)) return null;
         var opened = await db.OpenWalletVaultCardAsync(ownerId, payment.CardId, key, ct);
         if (opened is null)
         {
@@ -197,7 +200,7 @@ public sealed class WalletVaultPaymentService(ConversationStore db, ICheckoutFil
 
     internal static string FillReason(string? status) => status switch
     {
-        "checkout_fields_missing" or "checkout_form_rejected" or "checkout_submit_missing" => "checkout_form_not_found",
+        "checkout_form_not_found" or "checkout_fields_missing" or "checkout_form_rejected" or "checkout_submit_missing" => "checkout_form_not_found",
         "failed" => "bank_declined",
         "challenge_expired" => "expired",
         _ => "fill_error"
