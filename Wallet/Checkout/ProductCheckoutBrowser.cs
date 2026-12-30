@@ -94,9 +94,11 @@ internal static class ProductCheckoutBrowser
         session.CardFillActive = true;
         try
         {
+            if (!MerchantCheckoutAdapters.HostAllowed(session.Page.Url, session.MerchantHost))
+                return new CheckoutFillResult(false, "checkout_host_mismatch");
             var html = await session.Page.ContentAsync();
-            var total = MerchantCheckoutAdapters.ReadTotalMinor(html);
-            if (total is { } amount && !MerchantCheckoutAdapters.AmountAllowed(request.AmountMinor, amount, request.OverageCapMinor))
+            var total = MerchantCheckoutAdapters.ReadVerifiedCheckoutTotalMinor(html);
+            if (total is null || total.Value != request.AmountMinor)
                 return new CheckoutFillResult(false, "amount_mismatch");
             var paymentForm = await FindPaymentFormOnAsync(session.Page);
             if (paymentForm is null) return new CheckoutFillResult(false, "checkout_form_not_found");
@@ -211,7 +213,16 @@ internal static class ProductCheckoutBrowser
             return Fail(session, platform, "merchant_unsupported", null);
         var wall = Wall(page.Url, html);
         if (wall is not null) return await HandoffAsync(session, wall);
-        if (!MerchantCheckoutAdapters.AlreadyInCheckout(page.Url, html))
+        if (MerchantCheckoutAdapters.IsCartPage(page.Url) && !MerchantCheckoutAdapters.HasCardFields(html))
+        {
+            if (MerchantCheckoutAdapters.LooksEmptyCart(page.Url, html))
+                return Fail(session, platform, "cart_failed", 0);
+            await OpenCheckoutAsync(page, request.MerchantHost);
+            html = await page.ContentAsync();
+            wall = Wall(page.Url, html);
+            if (wall is not null) return await HandoffAsync(session, wall);
+        }
+        else if (!MerchantCheckoutAdapters.AlreadyInCheckout(page.Url, html))
         {
             if (MerchantCheckoutAdapters.LooksOutOfStock(html)) return Fail(session, platform, "out_of_stock", null);
             var options = MerchantCheckoutAdapters.RequiredOptions(html);
@@ -234,11 +245,14 @@ internal static class ProductCheckoutBrowser
             var after = MerchantCheckoutAdapters.CartCount(html);
             if (after is not null && after <= before)
                 return Fail(session, platform, "cart_failed", after);
-            await OpenCheckoutAsync(page, request.MerchantHost);
+            if (!MerchantCheckoutAdapters.AlreadyInCheckout(page.Url, html))
+                await OpenCheckoutAsync(page, request.MerchantHost);
             html = await page.ContentAsync();
             wall = Wall(page.Url, html);
             if (wall is not null) return await HandoffAsync(session, wall);
         }
+        if (!MerchantCheckoutAdapters.HostAllowed(page.Url, request.MerchantHost))
+            return Fail(session, platform, "cart_failed", null);
         if (MerchantCheckoutAdapters.LooksBlocked(session.LastStatus, html))
             return Fail(session, platform, "merchant_unsupported", null);
         if (MerchantCheckoutAdapters.LooksEmptyCart(page.Url, html) || !MerchantCheckoutAdapters.AlreadyInCheckout(page.Url, html))
@@ -247,7 +261,12 @@ internal static class ProductCheckoutBrowser
         if (MerchantCheckoutAdapters.NeedsUnfilledCheckoutDetails(html))
             return await HandoffAsync(session, "merchant_details_required");
         html = await page.ContentAsync();
-        var total = MerchantCheckoutAdapters.ReadTotalMinor(MerchantCheckoutAdapters.StripScripts(html));
+        var form = await FindPaymentFormOnAsync(page);
+        if (form is null || form.Value.Submit is null)
+            return Fail(session, platform, "checkout_form_not_found", null);
+        var total = MerchantCheckoutAdapters.ReadVerifiedCheckoutTotalMinor(html);
+        if (total is null or <= 0)
+            return Fail(session, platform, "amount_unavailable", null);
         if (total is { } amount && !MerchantCheckoutAdapters.AmountAllowed(request.AmountMinor, amount, request.OverageCapMinor))
             return new CheckoutPrepareResult("amount_mismatch", amount, await ExportCookiesAsync(session), needsShipping);
         var cookies = await ExportCookiesAsync(session);
@@ -293,8 +312,8 @@ internal static class ProductCheckoutBrowser
             await page.GotoAsync(woo, new PageGotoOptions { WaitUntil = WaitUntilState.DOMContentLoaded });
             return true;
         }
-        var add = page.Locator("button:has-text('Add to cart'), button:has-text('أضف إلى السلة'), button:has-text('اضافة للسلة'), button[name='add'], input[name='add-to-cart'], salla-add-product-button, [data-add-to-cart]").First;
-        if (await add.CountAsync() == 0 || !await add.IsVisibleAsync()) return false;
+        var add = await FirstVisibleAsync(page.Locator("button:has-text('Add to cart'), button:has-text('Add to bag'), button:has-text('Add to basket'), button:has-text('أضف إلى السلة'), button:has-text('إضافة إلى السلة'), button:has-text('اضافة للسلة'), button:has-text('أضف للسلة'), input[value='Add to cart' i], button[name='add'], input[name='add-to-cart'], salla-add-product-button, [data-add-to-cart], a:has-text('Add to cart'), [role='button']:has-text('Add to bag')"));
+        if (add is null) return false;
         await add.ClickAsync();
         await page.WaitForLoadStateAsync(LoadState.DOMContentLoaded);
         return true;
@@ -302,8 +321,8 @@ internal static class ProductCheckoutBrowser
 
     private static async Task OpenCheckoutAsync(IPage page, string merchantHost)
     {
-        var checkout = page.Locator("a[href*='checkout'], button:has-text('Checkout'), button:has-text('إتمام الطلب'), a:has-text('إتمام الطلب'), a:has-text('Checkout')").First;
-        if (await checkout.CountAsync() > 0 && await checkout.IsVisibleAsync())
+        var checkout = await FirstVisibleAsync(page.Locator("a[href*='checkout'], button:has-text('Checkout'), button:has-text('Proceed to checkout'), button:has-text('إتمام الطلب'), button:has-text('إكمال الطلب'), button:has-text('متابعة الدفع'), a:has-text('إتمام الطلب'), a:has-text('إكمال الطلب'), a:has-text('Checkout'), [role='button']:has-text('Checkout')"));
+        if (checkout is not null)
         {
             await checkout.ClickAsync();
             await page.WaitForLoadStateAsync(LoadState.DOMContentLoaded);
@@ -361,29 +380,35 @@ internal static class ProductCheckoutBrowser
             await session.Page.GotoAsync(session.Request.ProductUrl, new PageGotoOptions { WaitUntil = WaitUntilState.DOMContentLoaded });
     }
 
+    private static async Task<ILocator?> FirstVisibleAsync(ILocator candidates)
+    {
+        foreach (var field in await candidates.AllAsync())
+            if (await field.IsVisibleAsync() && await field.IsEnabledAsync()) return field;
+        return null;
+    }
+
     private static async Task<(ILocator Number, ILocator? Name, ILocator? Expiry, ILocator? ExpiryMonth, ILocator? ExpiryYear, ILocator? Cvv, ILocator? Submit)?> FindPaymentFormOnAsync(IPage page)
     {
-        // Reuse the strict payment-form rule by asking the existing filler classifier path:
-        // a visible card number and expiry must exist before any card value is typed.
-        var number = page.Locator("input[autocomplete='cc-number'], input[name='cardnumber'], input[name='cardNumber'], input[name='card_number']").First;
-        if (await number.CountAsync() == 0 || !await number.IsVisibleAsync()) return null;
-        var expiry = page.Locator("input[autocomplete='cc-exp'], input[name='expiry'], input[name='exp']").First;
-        var month = page.Locator("input[autocomplete='cc-exp-month'], input[name='expiryMonth']").First;
-        var year = page.Locator("input[autocomplete='cc-exp-year'], input[name='expiryYear']").First;
-        var hasExpiry = await expiry.CountAsync() > 0 && await expiry.IsVisibleAsync();
-        var hasSplit = await month.CountAsync() > 0 && await year.CountAsync() > 0;
-        if (!hasExpiry && !hasSplit) return null;
+        // Detect a real enabled card-number/expiry pair on the merchant page.
+        // Never guess at a generic text input or fill an unrelated cross-origin iframe.
+        var number = await FirstVisibleAsync(page.Locator("input[autocomplete='cc-number'], input[name='cardnumber' i], input[name='card_number' i], input[name='pan' i], input[id='card-number' i]"));
+        if (number is null) return null;
         var form = number.Locator("xpath=ancestor::form[1]");
         var scope = await form.CountAsync() > 0 ? form : page.Locator("body");
-        var submit = scope.Locator("button[type='submit'], input[type='submit'], button:has-text('Pay'), button:has-text('ادفع')").First;
-        var cvv = scope.Locator("input[autocomplete='cc-csc'], input[name='cvv'], input[name='cvc']").First;
-        var name = scope.Locator("input[autocomplete='cc-name'], input[name='cardholder']").First;
-        return (number,
-            await name.CountAsync() > 0 ? name : null,
-            hasExpiry ? expiry : null,
-            hasSplit ? month : null,
-            hasSplit ? year : null,
-            await cvv.CountAsync() > 0 ? cvv : null,
-            await submit.CountAsync() > 0 ? submit : null);
+        var pageUri = new Uri(page.Url);
+        if (await form.CountAsync() > 0 && await form.GetAttributeAsync("action") is { Length: > 0 } action
+            && (!Uri.TryCreate(pageUri, action, out var target) || !MerchantCheckoutAdapters.HostAllowed(target.AbsoluteUri, pageUri.IdnHost)))
+            return null;
+        var expiry = await FirstVisibleAsync(scope.Locator("input[autocomplete='cc-exp'], input[name='expiry' i], input[name='exp' i], input[name='expiration' i], input[name='cardExpiry' i], input[id='card-expiry' i]"));
+        var month = await FirstVisibleAsync(scope.Locator("input[autocomplete='cc-exp-month'], input[name='expiryMonth' i], input[name='exp_month' i], input[name='expiry_month' i]"));
+        var year = await FirstVisibleAsync(scope.Locator("input[autocomplete='cc-exp-year'], input[name='expiryYear' i], input[name='exp_year' i], input[name='expiry_year' i]"));
+        if (expiry is null && (month is null || year is null)) return null;
+        var submit = await FirstVisibleAsync(scope.Locator("button[type='submit'], input[type='submit'], button:has-text('Pay'), button:has-text('ادفع'), button:has-text('إتمام الدفع'), button:has-text('دفع الآن')"));
+        if (submit is not null && await submit.GetAttributeAsync("formaction") is { Length: > 0 } submitAction
+            && (!Uri.TryCreate(pageUri, submitAction, out var submitTarget) || !MerchantCheckoutAdapters.HostAllowed(submitTarget.AbsoluteUri, pageUri.IdnHost)))
+            return null;
+        var cvv = await FirstVisibleAsync(scope.Locator("input[autocomplete='cc-csc'], input[name='cvv' i], input[name='cvc' i], input[name='securityCode' i], input[name='security_code' i]"));
+        var name = await FirstVisibleAsync(scope.Locator("input[autocomplete='cc-name'], input[name='cardholder' i], input[name='ccname' i], input[name='cardholderName' i]"));
+        return (number, name, expiry, month, year, cvv, submit);
     }
 }

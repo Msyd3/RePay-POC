@@ -82,7 +82,8 @@ public static class MerchantCheckoutAdapters
         if (status is 401 or 403 or 429 or 503) return true;
         var text = VisibleText(html);
         return Regex.IsMatch(text, "coming soon|access denied|forbidden|غير متاح حاليا|قريبا", RegexOptions.IgnoreCase)
-            && !Regex.IsMatch(StripScripts(html), "add to cart|أضف إلى السلة|options\\[", RegexOptions.IgnoreCase);
+            && !HasCardFields(html)
+            && !Regex.IsMatch(StripScripts(html), "add to (?:cart|bag|basket)|أضف إلى السلة|إضافة إلى السلة|options\\[", RegexOptions.IgnoreCase);
     }
 
     public static bool LooksEmptyCart(string url, string html)
@@ -175,10 +176,24 @@ public static class MerchantCheckoutAdapters
         return false;
     }
 
+    public static bool HasCardFields(string html)
+    {
+        var clean = StripScripts(html);
+        var number = Regex.IsMatch(clean, "<input\\b[^>]*(?:autocomplete=['\"]cc-number['\"]|(?:name|id)=['\"](?:cardnumber|card_number|card-number|cardNumber|pan)['\"])[^>]*>", RegexOptions.IgnoreCase);
+        var expiry = Regex.IsMatch(clean, "<input\\b[^>]*(?:autocomplete=['\"]cc-exp['\"]|(?:name|id)=['\"](?:expiry|exp|expiration|card-expiry|cardExpiry)['\"])[^>]*>", RegexOptions.IgnoreCase);
+        var month = Regex.IsMatch(clean, "<(?:input|select)\\b[^>]*(?:autocomplete=['\"]cc-exp-month['\"]|(?:name|id)=['\"](?:exp_month|expiryMonth|expiry_month)['\"])[^>]*>", RegexOptions.IgnoreCase);
+        var year = Regex.IsMatch(clean, "<(?:input|select)\\b[^>]*(?:autocomplete=['\"]cc-exp-year['\"]|(?:name|id)=['\"](?:exp_year|expiryYear|expiry_year)['\"])[^>]*>", RegexOptions.IgnoreCase);
+        return number && (expiry || month && year);
+    }
+
+    public static bool IsCartPage(string url) =>
+        Uri.TryCreate(url, UriKind.Absolute, out var uri)
+        && Regex.IsMatch(uri.AbsolutePath, "/(?:cart|basket|bag)/?$", RegexOptions.IgnoreCase);
+
     public static bool AlreadyInCheckout(string url, string html) =>
-        Regex.IsMatch(url, "/checkout|/cart", RegexOptions.IgnoreCase)
+        (Uri.TryCreate(url, UriKind.Absolute, out var uri) && Regex.IsMatch(uri.AbsolutePath, "/(?:checkout|payment|pay|billing)(?:/|$)", RegexOptions.IgnoreCase))
         || NeedsShipping(html)
-        || Regex.IsMatch(html, "autocomplete=[\"']cc-number[\"']|name=[\"']cardnumber[\"']", RegexOptions.IgnoreCase);
+        || HasCardFields(html);
 
     public static bool VariantMissing(string html, string? variant)
     {
@@ -197,6 +212,18 @@ public static class MerchantCheckoutAdapters
         return (long)Math.Round(amount * 100m, MidpointRounding.AwayFromZero);
     }
 
+    // Unlike product-price discovery, an approval must use an explicitly labeled
+    // final SAR checkout total, not a subtotal or an arbitrary product price.
+    public static long? ReadVerifiedCheckoutTotalMinor(string html)
+    {
+        var visible = VisibleText(html);
+        var labeled = Regex.Matches(visible, @"(?:\b(?:grand total|order total|total due|amount due|total payable|total)\b|الإجمالي(?: النهائي)?|المجموع الكلي|المبلغ المستحق)\s*[:：]?\s*(?:(?:SAR|ر\.?س|﷼)\s*(?<amount>[0-9]+(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)|(?<amount>[0-9]+(?:,[0-9]{3})*(?:\.[0-9]{1,2})?)\s*(?:SAR|ر\.?س|﷼))", RegexOptions.IgnoreCase);
+        if (labeled.Count == 0) return null;
+        var totals = labeled.Select(m => decimal.TryParse(m.Groups["amount"].Value.Replace(",", ""), NumberStyles.Number, CultureInfo.InvariantCulture, out var n) && n > 0 && n <= 90071992547409m
+            ? (long?)Math.Round(n * 100m, MidpointRounding.AwayFromZero) : null).Distinct().ToArray();
+        return totals.Length == 1 ? totals[0] : null;
+    }
+
     public static bool AmountAllowed(long approvedMinor, long totalMinor, long capMinor) =>
         totalMinor > 0 && totalMinor <= approvedMinor + Math.Max(0, capMinor);
 
@@ -204,9 +231,9 @@ public static class MerchantCheckoutAdapters
     {
         if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)) return false;
         var host = uri.IdnHost;
-        return host.Equals(merchantHost, StringComparison.OrdinalIgnoreCase)
-            || host.EndsWith("." + merchantHost, StringComparison.OrdinalIgnoreCase)
-            || uri.IsLoopback;
+        return (uri.Scheme == Uri.UriSchemeHttps || (uri.IsLoopback && uri.Scheme == Uri.UriSchemeHttp))
+            && (host.Equals(merchantHost, StringComparison.OrdinalIgnoreCase)
+                || host.EndsWith("." + merchantHost, StringComparison.OrdinalIgnoreCase));
     }
 
     public static IReadOnlyList<ProductSearchHit> ParseStoreResults(string html, string storeBase, string merchantName)

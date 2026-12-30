@@ -71,7 +71,7 @@ public static class WalletMcpEndpoints
                         }
                     },
                     serverInfo = new { name = "repay-wallet", version = "1.0.0" },
-                    instructions = "Find the product, then call repay_pay with productUrl. Do not ask the customer to prepare a cart. Send approvalUrl to the customer. Poll get_payment_status. If status is needs_customer_action, send actionUrl to the customer. Use search_products only if you cannot search the web yourself."
+                    instructions = "Find the product, then call repay_pay with productUrl; do not ask the customer to prepare a cart or list cards first. The server selects the enabled primary card automatically. Only ask to add a card when status is no_saved_card and addCardUrl is returned. Only present approvalUrl for pending or needs_cvv with a positive amount. For needs_customer_action present actionUrl and poll get_payment_status. If preparation fails, explain the precise reason. Use search_products only if you cannot search the web yourself."
                 });
             }
             if (method is "notifications/initialized" or "initialized")
@@ -108,11 +108,11 @@ public static class WalletMcpEndpoints
 
     private static object[] Tools() =>
     [
-        Tool("list_saved_cards", "List the customer's saved cards as brand and last4 only. If cards are returned, use them; never ask the customer to add a card when a card is listed. addCardUrl is included only when the customer has no saved cards.", WalletMcpUi.AddCardUri,
+        Tool("list_saved_cards", "Optional: get masked cards when the customer asks to change cards. Do not call before every payment. defaultCardId is the enabled primary card or the only enabled card. Never show the card list or ask to add a card unless the customer requests it or no_saved_card is returned.", WalletMcpUi.AddCardUri,
             new { type = "object", properties = new { }, additionalProperties = false }),
         Tool("search_products", "Use only if you cannot search the web yourself. Search configured stores and return real product pages. Never invent a product.", null,
             new { type = "object", required = new[] { "query" }, properties = new { query = new { type = "string" }, maxPrice = new { type = "number" }, currency = new { type = "string" }, country = new { type = "string" } }, additionalProperties = false }),
-        Tool("repay_pay", "Give us the product page URL; RePay adds it to cart, completes checkout and fills the card after the customer approves. Do not ask the customer to prepare a cart. checkoutUrl remains accepted for an already prepared checkout. amountMinor is the product price in halalas. Returns approvalUrl. Never returns card data or a full address. The customer confirms on wallet.repay.sa. Keep polling get_payment_status. If status becomes needs_customer_action, send actionUrl to the customer.", WalletMcpUi.ConfirmUri,
+        Tool("repay_pay", "Give us the product page URL; RePay adds it to cart, completes checkout and fills the card after the customer approves. Do not ask the customer to prepare a cart. checkoutUrl remains accepted for an already prepared checkout. amountMinor is the product price in halalas. Returns approvalUrl only for a pending approval, or an explicit error or required customer action. Never returns card data or a full address. The customer confirms on wallet.repay.sa. Keep polling get_payment_status. If status becomes needs_customer_action, send actionUrl to the customer.", WalletMcpUi.ConfirmUri,
             new { type = "object", required = new[] { "amountMinor", "currency" }, properties = new { productUrl = new { type = "string" }, quantity = new { type = "integer" }, variant = new { type = "string" }, notes = new { type = "string" }, merchantId = new { type = "string" }, merchantName = new { type = "string" }, merchantHost = new { type = "string" }, checkoutUrl = new { type = "string" }, amountMinor = new { type = "integer" }, currency = new { type = "string" }, cardId = new { type = "string" }, productName = new { type = "string", maxLength = 200 } }, additionalProperties = false }),
         Tool("get_payment_status", "Read payment status, reason, masked card metadata, payment reference, actionUrl, and fallbackUrl. status stays pending, filled, failed, denied, expired, needs_cvv, or needs_customer_action. denied means the customer rejected the approval. reason is customer_rejected, expired, merchant_error, fill_failed, or card_removed when the payment did not complete. If status is needs_customer_action, send actionUrl to the customer in the chat so they can complete their bank's verification. Never returns card data or challenge codes.", WalletMcpUi.StatusUri,
             new { type = "object", required = new[] { "requestId" }, properties = new { requestId = new { type = "string" } }, additionalProperties = false })
@@ -136,8 +136,9 @@ public static class WalletMcpEndpoints
         var cards = saved.Where(c => c.AgentEnabled).ToList();
         if (saved.Count > 0 && cards.Count == 0) return AgentPurchaseDisabled(id, cfg);
         if (saved.Count == 0)
-            return ToolOk(id, new { cards = Array.Empty<AgentCardView>(), addCardUrl = cfg.WalletBaseUrl.TrimEnd('/') + "/cards/add/" });
-        return ToolOk(id, new { cards = cards.Select(c => new AgentCardView(c.Id, c.Brand, c.Last4)) });
+            return NoSavedCard(id, cfg);
+        var primary = WalletCardSelection.Select(saved, null);
+        return ToolOk(id, new { status = "cards_available", cards = cards.Select(c => new AgentCardView(c.Id, c.Brand, c.Last4)), defaultCardId = primary?.Id });
     }
 
     private static async Task<IResult> SearchProducts(JsonElement? id, HttpContext ctx, JsonElement args, CancellationToken ct)
@@ -180,10 +181,15 @@ public static class WalletMcpEndpoints
         var cards = await db.ListWalletVaultCardsAsync(ownerId, ct);
         var enabled = cards.Where(c => c.AgentEnabled).ToList();
         var requested = string.IsNullOrWhiteSpace(cardId) ? null : cards.FirstOrDefault(c => c.Id == cardId);
+        if (cards.Count == 0) return NoSavedCard(id, cfg);
         if (enabled.Count == 0 || requested is { AgentEnabled: false })
             return AgentPurchaseDisabled(id, cfg);
         if (!string.IsNullOrWhiteSpace(cardId) && requested is null)
             return ToolError(id, "payment_not_created");
+        var selected = WalletCardSelection.Select(cards, cardId);
+        if (selected is null)
+            return ToolError(id, "card_selection_required", new { error = "card_selection_required", cards = enabled.Select(c => new AgentCardView(c.Id, c.Brand, c.Last4)), message = "Choose one enabled card; do not add another card." });
+        cardId = selected.Id;
         if (string.IsNullOrWhiteSpace(productUrl))
         {
             var direct = await db.CreateWalletVaultPaymentAsync(ownerId, cardId, merchantId, merchantName, host, checkout, amount, currency ?? "", DateTimeOffset.UtcNow, ct, agentName, productName, agentVerified, agentKey);
@@ -207,7 +213,13 @@ public static class WalletMcpEndpoints
             await filler.CloseChallengeAsync(prepareId);
             return PrepareFailure(id, prepared);
         }
-        var payment = await db.CreateWalletVaultPaymentAsync(ownerId, cardId, merchantId, merchantName, host, checkout, amount, currency ?? "", DateTimeOffset.UtcNow, ct, agentName, productName, agentVerified, agentKey);
+        if (!handoff && prepared.TotalMinor is not > 0)
+        {
+            await filler.CloseChallengeAsync(prepareId);
+            return PrepareFailure(id, new CheckoutPrepareResult("amount_unavailable"));
+        }
+        var quoteAmount = handoff ? amount : prepared.TotalMinor!.Value;
+        var payment = await db.CreateWalletVaultPaymentAsync(ownerId, cardId, merchantId, merchantName, host, checkout, quoteAmount, currency ?? "", DateTimeOffset.UtcNow, ct, agentName, productName, agentVerified, agentKey);
         if (payment is null)
         {
             await filler.CloseChallengeAsync(prepareId);
@@ -233,7 +245,7 @@ public static class WalletMcpEndpoints
     }
 
     private static AgentPaymentView View(RePayOptions cfg, WalletVaultPayment payment) => new(
-        payment.Id, payment.Status, cfg.WalletBaseUrl.TrimEnd('/') + "/approval/" + payment.Id + "/",
+        payment.Id, payment.Status, payment.Status is "pending" or "needs_cvv" ? cfg.WalletBaseUrl.TrimEnd('/') + "/approval/" + payment.Id + "/" : null,
         payment.Id, payment.MerchantName, payment.AmountMinor, payment.Currency, payment.Brand, payment.Last4, payment.PaymentReference,
         payment.Status == "needs_customer_action" ? payment.ActionUrl : null,
         payment.Status == "needs_customer_action" ? payment.FallbackUrl : null,
@@ -327,6 +339,9 @@ public static class WalletMcpEndpoints
     private static IResult ToolOk(JsonElement? id, object payload) =>
         RpcOk(id, new { content = new[] { new { type = "text", text = JsonSerializer.Serialize(payload, Json) } }, structuredContent = payload, isError = false });
 
+    private static IResult NoSavedCard(JsonElement? id, RePayOptions cfg) =>
+        ToolOk(id, new { status = "no_saved_card", cards = Array.Empty<AgentCardView>(), addCardUrl = cfg.WalletBaseUrl.TrimEnd('/') + "/cards/add/" });
+
     private static IResult AgentPurchaseDisabled(JsonElement? id, RePayOptions cfg)
     {
         var cardsUrl = cfg.WalletBaseUrl.TrimEnd('/') + "/cards/";
@@ -345,8 +360,10 @@ public static class WalletMcpEndpoints
         var (ar, en, next) = prepared.Status switch
         {
             "variant_required" => ("يلزم اختيار خيار المنتج قبل الدفع.", "A product option must be selected before payment.", "Ask the customer to choose one of the listed options, then call repay_pay again with variant."),
-            "merchant_unsupported" => ("صفحة هذا المتجر غير مدعومة أو محجوبة.", "This store page is blocked or not supported.", "Try another store link, or a Salla, Zid, Shopify, or WooCommerce store."),
-            "cart_failed" => ("تعذر تجهيز صفحة المتجر أو السلة.", "The store page or cart could not be prepared.", "Try another store link, or a Salla, Zid, Shopify, or WooCommerce store."),
+            "merchant_unsupported" => ("تعذر الوصول إلى صفحة المتجر.", "The merchant page could not be accessed.", "Try another accessible product link; do not claim that the merchant is categorically unsupported."),
+            "cart_failed" => ("تعذر تجهيز صفحة المتجر أو السلة.", "The store page or cart could not be prepared.", "Try another product URL or an accessible checkout page as productUrl."),
+            "checkout_form_not_found" => ("لم نجد نموذج دفع بالبطاقة في الصفحة.", "No usable card payment form was found.", "Do not request approval. Try an accessible checkout URL with card payment selected."),
+            "amount_unavailable" => ("تعذر التحقق من إجمالي الدفع.", "The checkout total could not be verified.", "Do not request approval until the total is available."),
             "amount_mismatch" => ("المبلغ النهائي أعلى من المبلغ المعتمد.", "The checkout total is higher than the approved amount.", "Call repay_pay again with the new total."),
             "out_of_stock" => ("المنتج غير متوفر.", "The product is out of stock.", "Ask the customer for another product."),
             "variant_not_found" => ("الخيار المطلوب غير موجود.", "The requested option was not found.", "Ask the customer to choose an available option."),

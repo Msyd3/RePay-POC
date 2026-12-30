@@ -41,8 +41,21 @@ public sealed record WalletVaultCardInput(string? CardholderName, string? Number
 
 public sealed record AgentCardView(string Id, string Brand, string Last4);
 
+public static class WalletCardSelection
+{
+    // The current wallet displays the first saved card (created_at order) as primary.
+    // Do not silently select a disabled card or an ambiguous alternative.
+    public static WalletVaultCard? Select(IReadOnlyList<WalletVaultCard> saved, string? requestedId)
+    {
+        if (!string.IsNullOrWhiteSpace(requestedId)) return saved.FirstOrDefault(c => c.Id == requestedId && c.AgentEnabled);
+        if (saved.FirstOrDefault() is { AgentEnabled: true } primary) return primary;
+        var enabled = saved.Where(c => c.AgentEnabled).Take(2).ToArray();
+        return enabled.Length == 1 ? enabled[0] : null;
+    }
+}
+
 public sealed record AgentPaymentView(
-    string RequestId, string Status, string ApprovalUrl, string ApprovalId, string MerchantName,
+    string RequestId, string Status, string? ApprovalUrl, string ApprovalId, string MerchantName,
     long AmountMinor, string Currency, string? Brand, string? Last4, string? PaymentReference, string? ActionUrl, string? FallbackUrl, string? CustomerInstruction,
     string? ProductName, string? Reason);
 

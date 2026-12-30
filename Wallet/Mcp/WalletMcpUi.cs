@@ -125,7 +125,13 @@ const copy = {
       fill_error: "السبب: تعذر تعبئة بيانات الدفع",
       merchant_error: "السبب: تعذر إكمال الدفع لدى التاجر",
       fill_failed: "السبب: تعذر تعبئة بيانات الدفع",
-      card_removed: "السبب: حُذفت البطاقة"
+      card_removed: "السبب: حُذفت البطاقة",
+      merchant_unsupported: "السبب: تعذر الوصول إلى صفحة المتجر",
+      cart_failed: "السبب: تعذر تجهيز السلة",
+      amount_mismatch: "السبب: تغيّر المبلغ النهائي",
+      amount_unavailable: "السبب: تعذر التحقق من الإجمالي",
+      out_of_stock: "السبب: المنتج غير متوفر",
+      variant_not_found: "السبب: خيار المنتج غير متوفر"
     }
   },
   en: {
@@ -149,7 +155,13 @@ const copy = {
       fill_error: "Reason: Card details could not be filled",
       merchant_error: "Reason: The merchant checkout could not be completed",
       fill_failed: "Reason: Card details could not be filled",
-      card_removed: "Reason: The card was removed"
+      card_removed: "Reason: The card was removed",
+      merchant_unsupported: "Reason: The merchant page could not be reached",
+      cart_failed: "Reason: The cart could not be prepared",
+      amount_mismatch: "Reason: The final amount changed",
+      amount_unavailable: "Reason: The checkout total could not be verified",
+      out_of_stock: "Reason: The product is out of stock",
+      variant_not_found: "Reason: The product option is unavailable"
     }
   }
 };
@@ -184,51 +196,73 @@ function reasonText(reason){
   const table = lang().reasons;
   return table[reason] || table.fill_error;
 }
+function safeWalletUrl(raw, path) {
+  if (typeof raw !== "string") return null;
+  try {
+    const url = new URL(raw);
+    return url.origin === "https://wallet.repay.sa" && !url.username && !url.password && url.pathname.startsWith(path) ? url.href : null;
+  } catch { return null; }
+}
+function validAmount(value) { return Number.isSafeInteger(value) && value > 0; }
 function render(){
   applyDir();
   const root = document.getElementById("root");
   const t = lang();
-  const data = output || {};
-  if (KIND === "add-card") {
-    const cards = Array.isArray(data.cards) ? data.cards : [];
-    if (cards.length) {
-      root.innerHTML = `<div class="cards"><strong>${t.saved}</strong>${cards.map(c => `<div>${c.brand || ""} •••• ${c.last4 || ""}</div>`).join("")}</div>`;
-    } else {
-      const url = data.addCardUrl || "https://wallet.repay.sa/cards/add/";
-      root.innerHTML = `<div class="bubble">${t.addBubble}</div><button class="card preview" type="button"><div class="preview-top"><div class="preview-icons">${MARK}${LOCK}</div><h1>${t.vault}</h1><p>${t.vaultNote}</p></div><div class="preview-foot"><strong>${t.addCard}</strong><span>${hostOf(url)}</span></div></button>`;
-      root.querySelector("button").onclick = () => openLink(url);
-    }
-  } else if (KIND === "confirm") {
-    const url = data.approvalUrl;
-    root.innerHTML = `<button class="card row" type="button"><div class="copy"><strong>${t.confirm}</strong><span>${hostOf(url || "https://wallet.repay.sa")}</span></div>${amount(data.amountMinor, SAR)}</button>`;
+  const data = output && typeof output === "object" ? output : null;
+  root.innerHTML = "";
+  const card = (title, url, showAmount) => {
+    if (!url) return;
+    root.innerHTML = `<button class="card row" type="button"><div class="copy"><strong>${title}</strong><span>${hostOf(url)}</span></div>${showAmount ? amount(data.amountMinor, SAR) : ""}</button>`;
     root.querySelector("button").onclick = () => openLink(url);
-  } else {
+  };
+  if (data) {
     const status = data.status;
-    if (status === "filled") {
-      root.innerHTML = `<div class="card success row"><div class="lead">${CHECK}<strong>${t.success}</strong></div>${amount(data.amountMinor, SAR_OK)}</div>`;
-    } else if (status === "denied" || status === "rejected" || status === "declined" || status === "failed" || status === "expired") {
-      const rejected = status === "denied" || status === "rejected" || status === "declined" || data.reason === "customer_denied" || data.reason === "customer_rejected";
-      const title = rejected ? t.rejected : t.failed;
-      const reason = data.reason || (rejected ? "customer_denied" : status === "expired" ? "expired" : "fill_error");
-      root.innerHTML = `<div class="card reject"><div class="row"><div class="lead">${CROSS}<strong>${title}</strong></div>${amount(data.amountMinor, SAR_NO)}</div><p class="reason">${reasonText(reason)}</p></div>`;
-    } else if (status === "needs_customer_action") {
-      const url = data.fallbackUrl || data.actionUrl || data.approvalUrl;
-      root.innerHTML = `<button class="card row" type="button"><div class="copy"><strong>${t.bank}</strong><span>${hostOf(url || "https://wallet.repay.sa")}</span></div>${amount(data.amountMinor, SAR)}</button>`;
-      root.querySelector("button").onclick = () => openLink(url);
-    } else {
-      const url = data.approvalUrl;
-      const title = status === "needs_cvv" ? t.cvv : t.confirm;
-      root.innerHTML = `<button class="card row" type="button"><div class="copy"><strong>${title}</strong><span>${hostOf(url || "https://wallet.repay.sa")}</span></div>${amount(data.amountMinor, SAR)}</button>`;
-      root.querySelector("button").onclick = () => openLink(url);
+    const addUrl = safeWalletUrl(data.addCardUrl, "/cards/add/");
+    const needsCard = status === "no_saved_card" || (KIND === "add-card" && Array.isArray(data.cards) && data.cards.length === 0);
+    const enableUrl = safeWalletUrl(data.cardsUrl, "/cards/");
+    const approvalUrl = safeWalletUrl(data.approvalUrl, "/approval/");
+    const actionUrl = safeWalletUrl(data.actionUrl, "/handoff/") || safeWalletUrl(data.fallbackUrl, "/approval/") || safeWalletUrl(data.actionUrl, "/approval/");
+    const hasAmount = validAmount(data.amountMinor) && data.currency === "SAR";
+    if (needsCard && addUrl) {
+      root.innerHTML = `<div class="bubble">${t.addBubble}</div><button class="card preview" type="button"><div class="preview-top"><div class="preview-icons">${MARK}${LOCK}</div><h1>${t.vault}</h1><p>${t.vaultNote}</p></div><div class="preview-foot"><strong>${t.addCard}</strong><span>${hostOf(addUrl)}</span></div></button>`;
+      root.querySelector("button").onclick = () => openLink(addUrl);
+    } else if (data.error === "agent_purchase_disabled" && enableUrl) {
+      card(locale === "ar" ? "فعّل الشراء عبر الوكيل" : "Enable agent purchases", enableUrl, false);
+    } else if (KIND !== "add-card") {
+      if (status === "pending" && approvalUrl && hasAmount) {
+        card(t.confirm, approvalUrl, true);
+      } else if (status === "needs_cvv" && approvalUrl && hasAmount) {
+        card(t.cvv, approvalUrl, true);
+      } else if (status === "needs_customer_action" && actionUrl) {
+        const merchantAction = /^merchant_/.test(data.reason || "");
+        card(merchantAction ? (locale === "ar" ? "أكمل بيانات المتجر" : "Complete store checkout") : t.bank, actionUrl, !merchantAction && hasAmount);
+      } else if (status === "filled" && hasAmount) {
+        root.innerHTML = `<div class="card success row"><div class="lead">${CHECK}<strong>${t.success}</strong></div>${amount(data.amountMinor, SAR_OK)}</div>`;
+      } else if (["denied","rejected","declined","failed","expired","merchant_unsupported","cart_failed","checkout_form_not_found","amount_mismatch","amount_unavailable","out_of_stock","variant_not_found"].includes(status)) {
+        const rejected = ["denied","rejected","declined"].includes(status);
+        const title = rejected ? t.rejected : t.failed;
+        const reason = data.reason || (rejected ? "customer_denied" : status);
+        root.innerHTML = `<div class="card reject"><div class="row"><div class="lead">${CROSS}<strong>${title}</strong></div>${hasAmount ? amount(data.amountMinor, SAR_NO) : ""}</div><p class="reason">${reasonText(reason)}</p></div>`;
+      }
     }
   }
   const height = Math.ceil(document.body.getBoundingClientRect().height);
   parent.postMessage({ jsonrpc: "2.0", method: "ui/notifications/size-changed", params: { width: 320, height } }, "*");
 }
 function takeOutput(result){
-  if (!result) return;
-  output = result.structuredContent || result.toolOutput || result;
-  if (typeof output === "string") { try { output = JSON.parse(output); } catch {} }
+  // MCP hosts can deliver structuredContent directly or wrap a JSON text result.
+  let value = result;
+  for (let i = 0; i < 4 && value; i++) {
+    if (typeof value === "string") {
+      try { value = JSON.parse(value); } catch { value = null; }
+    } else if (value.structuredContent) value = value.structuredContent;
+    else if (value.toolOutput) value = value.toolOutput;
+    else if (value.result) value = value.result;
+    else if (Array.isArray(value.content)) {
+      value = value.content.find(c => c.type === "text")?.text || null;
+    } else break;
+  }
+  output = value && typeof value === "object" ? value : null;
   render();
 }
 window.addEventListener("message", (event) => {
@@ -378,7 +412,13 @@ const copy = {
       fill_error: "السبب: تعذر تعبئة بيانات الدفع",
       merchant_error: "السبب: تعذر إكمال الدفع لدى التاجر",
       fill_failed: "السبب: تعذر تعبئة بيانات الدفع",
-      card_removed: "السبب: حُذفت البطاقة"
+      card_removed: "السبب: حُذفت البطاقة",
+      merchant_unsupported: "السبب: تعذر الوصول إلى صفحة المتجر",
+      cart_failed: "السبب: تعذر تجهيز السلة",
+      amount_mismatch: "السبب: تغيّر المبلغ النهائي",
+      amount_unavailable: "السبب: تعذر التحقق من الإجمالي",
+      out_of_stock: "السبب: المنتج غير متوفر",
+      variant_not_found: "السبب: خيار المنتج غير متوفر"
     }
   },
   en: {
@@ -402,7 +442,13 @@ const copy = {
       fill_error: "Reason: Card details could not be filled",
       merchant_error: "Reason: The merchant checkout could not be completed",
       fill_failed: "Reason: Card details could not be filled",
-      card_removed: "Reason: The card was removed"
+      card_removed: "Reason: The card was removed",
+      merchant_unsupported: "Reason: The merchant page could not be reached",
+      cart_failed: "Reason: The cart could not be prepared",
+      amount_mismatch: "Reason: The final amount changed",
+      amount_unavailable: "Reason: The checkout total could not be verified",
+      out_of_stock: "Reason: The product is out of stock",
+      variant_not_found: "Reason: The product option is unavailable"
     }
   }
 };
@@ -437,51 +483,73 @@ function reasonText(reason){
   const table = lang().reasons;
   return table[reason] || table.fill_error;
 }
+function safeWalletUrl(raw, path) {
+  if (typeof raw !== "string") return null;
+  try {
+    const url = new URL(raw);
+    return url.origin === "https://wallet.repay.sa" && !url.username && !url.password && url.pathname.startsWith(path) ? url.href : null;
+  } catch { return null; }
+}
+function validAmount(value) { return Number.isSafeInteger(value) && value > 0; }
 function render(){
   applyDir();
   const root = document.getElementById("root");
   const t = lang();
-  const data = output || {};
-  if (KIND === "add-card") {
-    const cards = Array.isArray(data.cards) ? data.cards : [];
-    if (cards.length) {
-      root.innerHTML = `<div class="cards"><strong>${t.saved}</strong>${cards.map(c => `<div>${c.brand || ""} •••• ${c.last4 || ""}</div>`).join("")}</div>`;
-    } else {
-      const url = data.addCardUrl || "https://wallet.repay.sa/cards/add/";
-      root.innerHTML = `<div class="bubble">${t.addBubble}</div><button class="card preview" type="button"><div class="preview-top"><div class="preview-icons">${MARK}${LOCK}</div><h1>${t.vault}</h1><p>${t.vaultNote}</p></div><div class="preview-foot"><strong>${t.addCard}</strong><span>${hostOf(url)}</span></div></button>`;
-      root.querySelector("button").onclick = () => openLink(url);
-    }
-  } else if (KIND === "confirm") {
-    const url = data.approvalUrl;
-    root.innerHTML = `<button class="card row" type="button"><div class="copy"><strong>${t.confirm}</strong><span>${hostOf(url || "https://wallet.repay.sa")}</span></div>${amount(data.amountMinor, SAR)}</button>`;
+  const data = output && typeof output === "object" ? output : null;
+  root.innerHTML = "";
+  const card = (title, url, showAmount) => {
+    if (!url) return;
+    root.innerHTML = `<button class="card row" type="button"><div class="copy"><strong>${title}</strong><span>${hostOf(url)}</span></div>${showAmount ? amount(data.amountMinor, SAR) : ""}</button>`;
     root.querySelector("button").onclick = () => openLink(url);
-  } else {
+  };
+  if (data) {
     const status = data.status;
-    if (status === "filled") {
-      root.innerHTML = `<div class="card success row"><div class="lead">${CHECK}<strong>${t.success}</strong></div>${amount(data.amountMinor, SAR_OK)}</div>`;
-    } else if (status === "denied" || status === "rejected" || status === "declined" || status === "failed" || status === "expired") {
-      const rejected = status === "denied" || status === "rejected" || status === "declined" || data.reason === "customer_denied" || data.reason === "customer_rejected";
-      const title = rejected ? t.rejected : t.failed;
-      const reason = data.reason || (rejected ? "customer_denied" : status === "expired" ? "expired" : "fill_error");
-      root.innerHTML = `<div class="card reject"><div class="row"><div class="lead">${CROSS}<strong>${title}</strong></div>${amount(data.amountMinor, SAR_NO)}</div><p class="reason">${reasonText(reason)}</p></div>`;
-    } else if (status === "needs_customer_action") {
-      const url = data.fallbackUrl || data.actionUrl || data.approvalUrl;
-      root.innerHTML = `<button class="card row" type="button"><div class="copy"><strong>${t.bank}</strong><span>${hostOf(url || "https://wallet.repay.sa")}</span></div>${amount(data.amountMinor, SAR)}</button>`;
-      root.querySelector("button").onclick = () => openLink(url);
-    } else {
-      const url = data.approvalUrl;
-      const title = status === "needs_cvv" ? t.cvv : t.confirm;
-      root.innerHTML = `<button class="card row" type="button"><div class="copy"><strong>${title}</strong><span>${hostOf(url || "https://wallet.repay.sa")}</span></div>${amount(data.amountMinor, SAR)}</button>`;
-      root.querySelector("button").onclick = () => openLink(url);
+    const addUrl = safeWalletUrl(data.addCardUrl, "/cards/add/");
+    const needsCard = status === "no_saved_card" || (KIND === "add-card" && Array.isArray(data.cards) && data.cards.length === 0);
+    const enableUrl = safeWalletUrl(data.cardsUrl, "/cards/");
+    const approvalUrl = safeWalletUrl(data.approvalUrl, "/approval/");
+    const actionUrl = safeWalletUrl(data.actionUrl, "/handoff/") || safeWalletUrl(data.fallbackUrl, "/approval/") || safeWalletUrl(data.actionUrl, "/approval/");
+    const hasAmount = validAmount(data.amountMinor) && data.currency === "SAR";
+    if (needsCard && addUrl) {
+      root.innerHTML = `<div class="bubble">${t.addBubble}</div><button class="card preview" type="button"><div class="preview-top"><div class="preview-icons">${MARK}${LOCK}</div><h1>${t.vault}</h1><p>${t.vaultNote}</p></div><div class="preview-foot"><strong>${t.addCard}</strong><span>${hostOf(addUrl)}</span></div></button>`;
+      root.querySelector("button").onclick = () => openLink(addUrl);
+    } else if (data.error === "agent_purchase_disabled" && enableUrl) {
+      card(locale === "ar" ? "فعّل الشراء عبر الوكيل" : "Enable agent purchases", enableUrl, false);
+    } else if (KIND !== "add-card") {
+      if (status === "pending" && approvalUrl && hasAmount) {
+        card(t.confirm, approvalUrl, true);
+      } else if (status === "needs_cvv" && approvalUrl && hasAmount) {
+        card(t.cvv, approvalUrl, true);
+      } else if (status === "needs_customer_action" && actionUrl) {
+        const merchantAction = /^merchant_/.test(data.reason || "");
+        card(merchantAction ? (locale === "ar" ? "أكمل بيانات المتجر" : "Complete store checkout") : t.bank, actionUrl, !merchantAction && hasAmount);
+      } else if (status === "filled" && hasAmount) {
+        root.innerHTML = `<div class="card success row"><div class="lead">${CHECK}<strong>${t.success}</strong></div>${amount(data.amountMinor, SAR_OK)}</div>`;
+      } else if (["denied","rejected","declined","failed","expired","merchant_unsupported","cart_failed","checkout_form_not_found","amount_mismatch","amount_unavailable","out_of_stock","variant_not_found"].includes(status)) {
+        const rejected = ["denied","rejected","declined"].includes(status);
+        const title = rejected ? t.rejected : t.failed;
+        const reason = data.reason || (rejected ? "customer_denied" : status);
+        root.innerHTML = `<div class="card reject"><div class="row"><div class="lead">${CROSS}<strong>${title}</strong></div>${hasAmount ? amount(data.amountMinor, SAR_NO) : ""}</div><p class="reason">${reasonText(reason)}</p></div>`;
+      }
     }
   }
   const height = Math.ceil(document.body.getBoundingClientRect().height);
   parent.postMessage({ jsonrpc: "2.0", method: "ui/notifications/size-changed", params: { width: 320, height } }, "*");
 }
 function takeOutput(result){
-  if (!result) return;
-  output = result.structuredContent || result.toolOutput || result;
-  if (typeof output === "string") { try { output = JSON.parse(output); } catch {} }
+  // MCP hosts can deliver structuredContent directly or wrap a JSON text result.
+  let value = result;
+  for (let i = 0; i < 4 && value; i++) {
+    if (typeof value === "string") {
+      try { value = JSON.parse(value); } catch { value = null; }
+    } else if (value.structuredContent) value = value.structuredContent;
+    else if (value.toolOutput) value = value.toolOutput;
+    else if (value.result) value = value.result;
+    else if (Array.isArray(value.content)) {
+      value = value.content.find(c => c.type === "text")?.text || null;
+    } else break;
+  }
+  output = value && typeof value === "object" ? value : null;
   render();
 }
 window.addEventListener("message", (event) => {
@@ -631,7 +699,13 @@ const copy = {
       fill_error: "السبب: تعذر تعبئة بيانات الدفع",
       merchant_error: "السبب: تعذر إكمال الدفع لدى التاجر",
       fill_failed: "السبب: تعذر تعبئة بيانات الدفع",
-      card_removed: "السبب: حُذفت البطاقة"
+      card_removed: "السبب: حُذفت البطاقة",
+      merchant_unsupported: "السبب: تعذر الوصول إلى صفحة المتجر",
+      cart_failed: "السبب: تعذر تجهيز السلة",
+      amount_mismatch: "السبب: تغيّر المبلغ النهائي",
+      amount_unavailable: "السبب: تعذر التحقق من الإجمالي",
+      out_of_stock: "السبب: المنتج غير متوفر",
+      variant_not_found: "السبب: خيار المنتج غير متوفر"
     }
   },
   en: {
@@ -655,7 +729,13 @@ const copy = {
       fill_error: "Reason: Card details could not be filled",
       merchant_error: "Reason: The merchant checkout could not be completed",
       fill_failed: "Reason: Card details could not be filled",
-      card_removed: "Reason: The card was removed"
+      card_removed: "Reason: The card was removed",
+      merchant_unsupported: "Reason: The merchant page could not be reached",
+      cart_failed: "Reason: The cart could not be prepared",
+      amount_mismatch: "Reason: The final amount changed",
+      amount_unavailable: "Reason: The checkout total could not be verified",
+      out_of_stock: "Reason: The product is out of stock",
+      variant_not_found: "Reason: The product option is unavailable"
     }
   }
 };
@@ -690,51 +770,73 @@ function reasonText(reason){
   const table = lang().reasons;
   return table[reason] || table.fill_error;
 }
+function safeWalletUrl(raw, path) {
+  if (typeof raw !== "string") return null;
+  try {
+    const url = new URL(raw);
+    return url.origin === "https://wallet.repay.sa" && !url.username && !url.password && url.pathname.startsWith(path) ? url.href : null;
+  } catch { return null; }
+}
+function validAmount(value) { return Number.isSafeInteger(value) && value > 0; }
 function render(){
   applyDir();
   const root = document.getElementById("root");
   const t = lang();
-  const data = output || {};
-  if (KIND === "add-card") {
-    const cards = Array.isArray(data.cards) ? data.cards : [];
-    if (cards.length) {
-      root.innerHTML = `<div class="cards"><strong>${t.saved}</strong>${cards.map(c => `<div>${c.brand || ""} •••• ${c.last4 || ""}</div>`).join("")}</div>`;
-    } else {
-      const url = data.addCardUrl || "https://wallet.repay.sa/cards/add/";
-      root.innerHTML = `<div class="bubble">${t.addBubble}</div><button class="card preview" type="button"><div class="preview-top"><div class="preview-icons">${MARK}${LOCK}</div><h1>${t.vault}</h1><p>${t.vaultNote}</p></div><div class="preview-foot"><strong>${t.addCard}</strong><span>${hostOf(url)}</span></div></button>`;
-      root.querySelector("button").onclick = () => openLink(url);
-    }
-  } else if (KIND === "confirm") {
-    const url = data.approvalUrl;
-    root.innerHTML = `<button class="card row" type="button"><div class="copy"><strong>${t.confirm}</strong><span>${hostOf(url || "https://wallet.repay.sa")}</span></div>${amount(data.amountMinor, SAR)}</button>`;
+  const data = output && typeof output === "object" ? output : null;
+  root.innerHTML = "";
+  const card = (title, url, showAmount) => {
+    if (!url) return;
+    root.innerHTML = `<button class="card row" type="button"><div class="copy"><strong>${title}</strong><span>${hostOf(url)}</span></div>${showAmount ? amount(data.amountMinor, SAR) : ""}</button>`;
     root.querySelector("button").onclick = () => openLink(url);
-  } else {
+  };
+  if (data) {
     const status = data.status;
-    if (status === "filled") {
-      root.innerHTML = `<div class="card success row"><div class="lead">${CHECK}<strong>${t.success}</strong></div>${amount(data.amountMinor, SAR_OK)}</div>`;
-    } else if (status === "denied" || status === "rejected" || status === "declined" || status === "failed" || status === "expired") {
-      const rejected = status === "denied" || status === "rejected" || status === "declined" || data.reason === "customer_denied" || data.reason === "customer_rejected";
-      const title = rejected ? t.rejected : t.failed;
-      const reason = data.reason || (rejected ? "customer_denied" : status === "expired" ? "expired" : "fill_error");
-      root.innerHTML = `<div class="card reject"><div class="row"><div class="lead">${CROSS}<strong>${title}</strong></div>${amount(data.amountMinor, SAR_NO)}</div><p class="reason">${reasonText(reason)}</p></div>`;
-    } else if (status === "needs_customer_action") {
-      const url = data.fallbackUrl || data.actionUrl || data.approvalUrl;
-      root.innerHTML = `<button class="card row" type="button"><div class="copy"><strong>${t.bank}</strong><span>${hostOf(url || "https://wallet.repay.sa")}</span></div>${amount(data.amountMinor, SAR)}</button>`;
-      root.querySelector("button").onclick = () => openLink(url);
-    } else {
-      const url = data.approvalUrl;
-      const title = status === "needs_cvv" ? t.cvv : t.confirm;
-      root.innerHTML = `<button class="card row" type="button"><div class="copy"><strong>${title}</strong><span>${hostOf(url || "https://wallet.repay.sa")}</span></div>${amount(data.amountMinor, SAR)}</button>`;
-      root.querySelector("button").onclick = () => openLink(url);
+    const addUrl = safeWalletUrl(data.addCardUrl, "/cards/add/");
+    const needsCard = status === "no_saved_card" || (KIND === "add-card" && Array.isArray(data.cards) && data.cards.length === 0);
+    const enableUrl = safeWalletUrl(data.cardsUrl, "/cards/");
+    const approvalUrl = safeWalletUrl(data.approvalUrl, "/approval/");
+    const actionUrl = safeWalletUrl(data.actionUrl, "/handoff/") || safeWalletUrl(data.fallbackUrl, "/approval/") || safeWalletUrl(data.actionUrl, "/approval/");
+    const hasAmount = validAmount(data.amountMinor) && data.currency === "SAR";
+    if (needsCard && addUrl) {
+      root.innerHTML = `<div class="bubble">${t.addBubble}</div><button class="card preview" type="button"><div class="preview-top"><div class="preview-icons">${MARK}${LOCK}</div><h1>${t.vault}</h1><p>${t.vaultNote}</p></div><div class="preview-foot"><strong>${t.addCard}</strong><span>${hostOf(addUrl)}</span></div></button>`;
+      root.querySelector("button").onclick = () => openLink(addUrl);
+    } else if (data.error === "agent_purchase_disabled" && enableUrl) {
+      card(locale === "ar" ? "فعّل الشراء عبر الوكيل" : "Enable agent purchases", enableUrl, false);
+    } else if (KIND !== "add-card") {
+      if (status === "pending" && approvalUrl && hasAmount) {
+        card(t.confirm, approvalUrl, true);
+      } else if (status === "needs_cvv" && approvalUrl && hasAmount) {
+        card(t.cvv, approvalUrl, true);
+      } else if (status === "needs_customer_action" && actionUrl) {
+        const merchantAction = /^merchant_/.test(data.reason || "");
+        card(merchantAction ? (locale === "ar" ? "أكمل بيانات المتجر" : "Complete store checkout") : t.bank, actionUrl, !merchantAction && hasAmount);
+      } else if (status === "filled" && hasAmount) {
+        root.innerHTML = `<div class="card success row"><div class="lead">${CHECK}<strong>${t.success}</strong></div>${amount(data.amountMinor, SAR_OK)}</div>`;
+      } else if (["denied","rejected","declined","failed","expired","merchant_unsupported","cart_failed","checkout_form_not_found","amount_mismatch","amount_unavailable","out_of_stock","variant_not_found"].includes(status)) {
+        const rejected = ["denied","rejected","declined"].includes(status);
+        const title = rejected ? t.rejected : t.failed;
+        const reason = data.reason || (rejected ? "customer_denied" : status);
+        root.innerHTML = `<div class="card reject"><div class="row"><div class="lead">${CROSS}<strong>${title}</strong></div>${hasAmount ? amount(data.amountMinor, SAR_NO) : ""}</div><p class="reason">${reasonText(reason)}</p></div>`;
+      }
     }
   }
   const height = Math.ceil(document.body.getBoundingClientRect().height);
   parent.postMessage({ jsonrpc: "2.0", method: "ui/notifications/size-changed", params: { width: 320, height } }, "*");
 }
 function takeOutput(result){
-  if (!result) return;
-  output = result.structuredContent || result.toolOutput || result;
-  if (typeof output === "string") { try { output = JSON.parse(output); } catch {} }
+  // MCP hosts can deliver structuredContent directly or wrap a JSON text result.
+  let value = result;
+  for (let i = 0; i < 4 && value; i++) {
+    if (typeof value === "string") {
+      try { value = JSON.parse(value); } catch { value = null; }
+    } else if (value.structuredContent) value = value.structuredContent;
+    else if (value.toolOutput) value = value.toolOutput;
+    else if (value.result) value = value.result;
+    else if (Array.isArray(value.content)) {
+      value = value.content.find(c => c.type === "text")?.text || null;
+    } else break;
+  }
+  output = value && typeof value === "object" ? value : null;
   render();
 }
 window.addEventListener("message", (event) => {
