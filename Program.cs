@@ -57,6 +57,7 @@ app.Use(async (context, next) =>
     if (WalletSecurity.IsWalletRequest(context, repay)) WalletSecurity.ApplyHeaders(context, repay);
     await next();
 });
+app.UseWebSockets();
 app.UseRouting();
 app.UseCors("wallet-summary");
 app.UseRateLimiter();
@@ -65,6 +66,7 @@ app.MapWalletPages(repay);
 app.MapWalletApi();
 app.MapWalletCardVaultApi();
 app.MapWalletPasskeyApi();
+app.MapWalletHandoffApi();
 app.MapWalletMcp();
 app.MapWalletOAuth();
 app.MapGet("/analytics", () => Results.Redirect("/analytics.html"));

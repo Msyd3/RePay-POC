@@ -70,7 +70,8 @@ public static class WalletMcpEndpoints
                             ["io.modelcontextprotocol/ui"] = new { mimeTypes = new[] { WalletMcpUi.MimeType } }
                         }
                     },
-                    serverInfo = new { name = "repay-wallet", version = "1.0.0" }
+                    serverInfo = new { name = "repay-wallet", version = "1.0.0" },
+                    instructions = "Find the product, then call repay_pay with productUrl. Do not ask the customer to prepare a cart. Send approvalUrl to the customer. Poll get_payment_status. If status is needs_customer_action, send actionUrl to the customer. Use search_products only if you cannot search the web yourself."
                 });
             }
             if (method is "notifications/initialized" or "initialized")
@@ -97,7 +98,8 @@ public static class WalletMcpEndpoints
             return name switch
             {
                 "list_saved_cards" => await ListCards(id, db, cfg, ownerId, ct),
-                "repay_pay" => await Pay(id, db, cfg, ownerId, args, agentName, agentVerified, agentKey, ct),
+                "search_products" => await SearchProducts(id, ctx, args, ct),
+                "repay_pay" => await Pay(id, ctx, db, cfg, ownerId, args, agentName, agentVerified, agentKey, ct),
                 "get_payment_status" => await Status(id, db, cfg, ownerId, args, ct),
                 _ => ToolError(id, "unknown_tool")
             };
@@ -108,8 +110,10 @@ public static class WalletMcpEndpoints
     [
         Tool("list_saved_cards", "List the customer's saved cards as brand and last4 only. When no card is saved, the result includes addCardUrl for the wallet add-card page.", WalletMcpUi.AddCardUri,
             new { type = "object", properties = new { }, additionalProperties = false }),
-        Tool("repay_pay", "Start a payment with a saved card. Optional productName is shown on the approval page. Returns approval URL and status. Never returns card data. The customer confirms on wallet.repay.sa; do not ask them to approve inside the chat card. Keep polling get_payment_status after approval, and if status becomes needs_customer_action send actionUrl to the customer in the chat so they can complete their bank's verification.", WalletMcpUi.ConfirmUri,
-            new { type = "object", required = new[] { "merchantHost", "checkoutUrl", "amountMinor", "currency" }, properties = new { merchantId = new { type = "string" }, merchantName = new { type = "string" }, merchantHost = new { type = "string" }, checkoutUrl = new { type = "string" }, amountMinor = new { type = "integer" }, currency = new { type = "string" }, cardId = new { type = "string" }, productName = new { type = "string", maxLength = 200 } }, additionalProperties = false }),
+        Tool("search_products", "Use only if you cannot search the web yourself. Search configured stores and return real product pages. Never invent a product.", WalletMcpUi.AddCardUri,
+            new { type = "object", required = new[] { "query" }, properties = new { query = new { type = "string" }, maxPrice = new { type = "number" }, currency = new { type = "string" }, country = new { type = "string" } }, additionalProperties = false }),
+        Tool("repay_pay", "Give us the product page URL; RePay adds it to cart, completes checkout and fills the card after the customer approves. Do not ask the customer to prepare a cart. checkoutUrl remains accepted for an already prepared checkout. amountMinor is the product price in halalas. Returns approvalUrl. Never returns card data or a full address. The customer confirms on wallet.repay.sa. Keep polling get_payment_status. If status becomes needs_customer_action, send actionUrl to the customer.", WalletMcpUi.ConfirmUri,
+            new { type = "object", required = new[] { "amountMinor", "currency" }, properties = new { productUrl = new { type = "string" }, quantity = new { type = "integer" }, variant = new { type = "string" }, notes = new { type = "string" }, merchantId = new { type = "string" }, merchantName = new { type = "string" }, merchantHost = new { type = "string" }, checkoutUrl = new { type = "string" }, amountMinor = new { type = "integer" }, currency = new { type = "string" }, cardId = new { type = "string" }, productName = new { type = "string", maxLength = 200 } }, additionalProperties = false }),
         Tool("get_payment_status", "Read payment status, reason, masked card metadata, payment reference, actionUrl, and fallbackUrl. status stays pending, filled, failed, denied, expired, needs_cvv, or needs_customer_action. denied means the customer rejected the approval. reason is customer_rejected, expired, merchant_error, fill_failed, or card_removed when the payment did not complete. If status is needs_customer_action, send actionUrl to the customer in the chat so they can complete their bank's verification. Never returns card data or challenge codes.", WalletMcpUi.StatusUri,
             new { type = "object", required = new[] { "requestId" }, properties = new { requestId = new { type = "string" } }, additionalProperties = false })
     ];
@@ -133,11 +137,27 @@ public static class WalletMcpEndpoints
         });
     }
 
-    private static async Task<IResult> Pay(JsonElement? id, ConversationStore db, RePayOptions cfg, string ownerId, JsonElement args, string? agentName, bool agentVerified, string? agentKey, CancellationToken ct)
+    private static async Task<IResult> SearchProducts(JsonElement? id, HttpContext ctx, JsonElement args, CancellationToken ct)
+    {
+        var search = ctx.RequestServices.GetService<WalletProductSearch>();
+        if (search is null) return ToolError(id, "search_unavailable");
+        var query = args.ValueKind == JsonValueKind.Object && args.TryGetProperty("query", out var queryEl) ? queryEl.GetString() : null;
+        if (string.IsNullOrWhiteSpace(query)) return ToolError(id, "invalid_query");
+        decimal? maxPrice = args.TryGetProperty("maxPrice", out var priceEl) && priceEl.TryGetDecimal(out var price) ? price : null;
+        var currency = args.TryGetProperty("currency", out var curEl) ? curEl.GetString() ?? "SAR" : "SAR";
+        var country = args.TryGetProperty("country", out var countryEl) ? countryEl.GetString() ?? "SA" : "SA";
+        var results = await search.SearchAsync(query, maxPrice, currency, country, ct);
+        return ToolOk(id, new { results });
+    }
+
+    private static async Task<IResult> Pay(JsonElement? id, HttpContext ctx, ConversationStore db, RePayOptions cfg, string ownerId, JsonElement args, string? agentName, bool agentVerified, string? agentKey, CancellationToken ct)
     {
         if (args.ValueKind != JsonValueKind.Object) return ToolError(id, "invalid_params");
+        var productUrl = args.TryGetProperty("productUrl", out var productUrlEl) ? productUrlEl.GetString() : null;
         var merchantHost = args.TryGetProperty("merchantHost", out var hostEl) ? hostEl.GetString() : null;
-        var checkoutUrl = args.TryGetProperty("checkoutUrl", out var urlEl) ? urlEl.GetString() : null;
+        if (string.IsNullOrWhiteSpace(merchantHost) && Uri.TryCreate(productUrl, UriKind.Absolute, out var productUri))
+            merchantHost = productUri.IdnHost;
+        var checkoutUrl = args.TryGetProperty("checkoutUrl", out var urlEl) ? urlEl.GetString() : productUrl;
         var merchantId = args.TryGetProperty("merchantId", out var idEl) ? idEl.GetString() : null;
         var merchantName = args.TryGetProperty("merchantName", out var nameEl) ? nameEl.GetString() : null;
         var currency = args.TryGetProperty("currency", out var curEl) ? curEl.GetString() : null;
@@ -162,7 +182,34 @@ public static class WalletMcpEndpoints
         if (!string.IsNullOrWhiteSpace(cardId) && requested is null)
             return ToolError(id, "payment_not_created");
         var payment = await db.CreateWalletVaultPaymentAsync(ownerId, cardId, merchantId, merchantName, host, checkout, amount, currency ?? "", DateTimeOffset.UtcNow, ct, agentName, productName, agentVerified, agentKey);
-        return payment is null ? ToolError(id, "payment_not_created") : ToolOk(id, View(cfg, payment));
+        if (payment is null) return ToolError(id, "payment_not_created");
+        if (string.IsNullOrWhiteSpace(productUrl)) return ToolOk(id, View(cfg, payment));
+        var quantity = args.TryGetProperty("quantity", out var qtyEl) && qtyEl.TryGetInt32(out var qty) && qty > 0 ? qty : 1;
+        var variant = args.TryGetProperty("variant", out var variantEl) ? variantEl.GetString() : null;
+        var notes = args.TryGetProperty("notes", out var notesEl) ? notesEl.GetString() : null;
+        var filler = ctx.RequestServices.GetService<ICheckoutFiller>();
+        if (filler is null) return ToolError(id, "payment_not_created");
+        var key = VaultCardCrypto.ParseKey(cfg.WalletCardVaultKey);
+        var cookies = key is null ? null : await db.ReadWalletMerchantSessionAsync(ownerId, host, key, ct);
+        var prepared = await filler.PrepareProductAsync(new CheckoutPrepareRequest(
+            payment.Id, ownerId, checkout, host, quantity, variant, notes, amount, cfg.WalletCheckoutOverageCapMinor, cookies), ct);
+        if (prepared.CookiesJson is not null && key is not null)
+            await db.SaveWalletMerchantSessionAsync(ownerId, host, key, prepared.CookiesJson, DateTimeOffset.UtcNow, ct);
+        if (prepared.Status is "merchant_login_required" or "merchant_signup_required" or "merchant_verification_required" or "merchant_details_required")
+        {
+            var handoff = cfg.WalletBaseUrl.TrimEnd('/') + "/handoff/" + payment.Id + "/";
+            await db.SetWalletPaymentHandoffAsync(ownerId, payment.Id, prepared.Status, handoff, DateTimeOffset.UtcNow.AddMinutes(10), ct);
+            payment = await db.ReadWalletVaultPaymentAsync(ownerId, payment.Id, DateTimeOffset.UtcNow, ct) ?? payment;
+            return ToolOk(id, View(cfg, payment));
+        }
+        if (prepared.Status == "amount_mismatch")
+            return ToolError(id, "amount_mismatch", new { error = "amount_mismatch", approvedAmountMinor = amount, newAmountMinor = prepared.TotalMinor, message = "Ask the customer to approve the new total." });
+        if (prepared.Status != "ready")
+        {
+            await db.MarkWalletVaultPaymentAsync(ownerId, payment.Id, "failed", null, DateTimeOffset.UtcNow, ct, reason: prepared.Status);
+            return ToolError(id, prepared.Status);
+        }
+        return ToolOk(id, View(cfg, payment));
     }
 
     private static async Task<IResult> Status(JsonElement? id, ConversationStore db, RePayOptions cfg, string ownerId, JsonElement args, CancellationToken ct)
@@ -178,7 +225,11 @@ public static class WalletMcpEndpoints
         payment.Id, payment.MerchantName, payment.AmountMinor, payment.Currency, payment.Brand, payment.Last4, payment.PaymentReference,
         payment.Status == "needs_customer_action" ? payment.ActionUrl : null,
         payment.Status == "needs_customer_action" ? payment.FallbackUrl : null,
-        payment.Status == "needs_customer_action" ? "send actionUrl to the customer in the chat so they can complete their bank's verification" : null,
+        payment.Status == "needs_customer_action"
+            ? payment.FailureReason is "merchant_login_required" or "merchant_signup_required" or "merchant_verification_required" or "merchant_details_required"
+                ? "send actionUrl to the customer so they can sign in or enter the store checkout details, then keep polling"
+                : "send actionUrl to the customer in the chat so they can complete their bank's verification"
+            : null,
         payment.ProductName,
         payment.FailureReason ?? (payment.Status == "denied" ? "customer_denied" : payment.Status == "expired" ? "expired" : payment.Status == "failed" ? "fill_error" : null));
 

@@ -27,6 +27,8 @@ public static class WalletRoutes
             app.MapGet(route, (HttpContext ctx) => Page(ctx));
         app.MapGet("/add-card", (HttpContext ctx) =>
             Results.Redirect(ctx.Request.Query["preview"] == "1" ? "/cards/add/?preview=1" : "/cards/add/"));
+        app.MapGet("/handoff/{id}", (string id, HttpContext ctx) =>
+            WalletSecurity.IsOpaqueReviewId(id) ? Page(ctx) : Results.NotFound());
         app.MapGet("/approval/{id}", (string id, HttpContext ctx) =>
             WalletSecurity.IsOpaqueReviewId(id) ? Page(ctx) : Results.NotFound());
         app.MapGet("/approval/{id}/verify", (string id, HttpContext ctx) =>

@@ -67,6 +67,22 @@ Consumer agents connect with OAuth 2.1 and PKCE. The issuer is `RePay__WalletOAu
 
 `POST /mcp` accepts `Authorization: Bearer <oauth access token>` alone. The legacy sandbox token plus `X-RePay-Agent-Grant` still works. A 401 includes `WWW-Authenticate: Bearer resource_metadata="{issuer}/.well-known/oauth-protected-resource"`.
 
+## Merchant handoff
+
+RePay does not store delivery addresses. `DELETE /api/wallet/merchant-sessions/{host}` clears the encrypted store cookies saved for that owner and merchant. Those cookies let the next purchase reuse the address already saved in the customer's store account.
+
+When a store asks the customer to sign in, create an account, finish a captcha, or enter checkout contact and shipping details that are not already filled, payment status is `needs_customer_action` and `actionUrl` is `https://wallet.repay.sa/handoff/{id}/`. The reason is `merchant_login_required`, `merchant_signup_required`, `merchant_verification_required`, or `merchant_details_required`.
+
+- `GET /api/wallet/handoff/{id}` returns status, reason, merchantHost, expiresAt, and viewport.
+- `GET /api/wallet/handoff/{id}/events` is an SSE stream of `{ type: "frame", mime, data }` or `{ type: "paused", reason: "card_entry" }`.
+- `GET /api/wallet/handoff/{id}/stream` is a WebSocket with the same frames. The wallet sends `{ type: "tap", x, y }`, `{ type: "scroll", deltaY }`, or `{ type: "text", text }`.
+- `POST /api/wallet/handoff/{id}/input` accepts the same input object and needs CSRF.
+- `POST /api/wallet/handoff/{id}/complete` resumes checkout in the same browser session. Success returns `{ status: "pending", approvalUrl }`.
+
+Handoff requires the owner session. Another account gets `404`. Navigation stays on the merchant host. Card fields are not shown.
+
+Product search uses `RePay__WalletProductSearchProvider=brave` and `RePay__WalletProductSearchApiKey` when a search API is configured. Otherwise it reads `RePay__WalletProductSearchStores`, a comma-separated list of store origins. `RePay__WalletCheckoutOverageCapMinor` defaults to `7500`.
+
 ## MCP
 
 `POST /mcp` JSON-RPC 2.0.

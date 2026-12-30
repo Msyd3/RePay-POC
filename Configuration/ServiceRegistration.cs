@@ -47,6 +47,8 @@ public static class ServiceRegistration
         services.AddScoped<IAgentProvider>(sp => sp.GetRequiredService<StudioAgentClient>());
         services.AddScoped<AgentRouter>();
         services.AddSingleton<ConversationStore>();
+        services.AddHttpClient();
+        services.AddSingleton<WalletProductSearch>();
         services.AddSingleton<ICheckoutFiller, CompositeCheckoutFiller>();
         services.AddSingleton<WalletVaultPaymentService>();
         services.AddSingleton<WalletPasskeyService>();
