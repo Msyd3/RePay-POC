@@ -79,6 +79,22 @@ public sealed partial class ConversationStore
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
+    public async Task SaveWalletPaymentProductAsync(string ownerId, string id, string productUrl, int quantity, string? variant, long? totalMinor, CancellationToken ct)
+    {
+        await using var db = CreateConnection(); await db.OpenAsync(ct); await using var cmd = db.CreateCommand();
+        cmd.CommandText = $"""
+            UPDATE {SchemaPrefix}repay_wallet_vault_payments
+            SET product_url=@url, quantity=@qty, variant_text=@variant, checkout_total_minor=@total, updated_at=@now
+            WHERE id=@id AND owner_id=@owner
+            """;
+        Add(cmd, "url", productUrl); Add(cmd, "owner", ownerId); Add(cmd, "id", id);
+        AddNullable(cmd, "variant", variant);
+        Add(cmd, "now", WalletTime(DateTimeOffset.UtcNow));
+        var qty = cmd.CreateParameter(); qty.ParameterName = "qty"; qty.Value = quantity; cmd.Parameters.Add(qty);
+        var total = cmd.CreateParameter(); total.ParameterName = "total"; total.Value = totalMinor is null ? DBNull.Value : totalMinor.Value; cmd.Parameters.Add(total);
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
     public async Task SetWalletPaymentPendingAsync(string ownerId, string id, CancellationToken ct)
     {
         await using var db = CreateConnection(); await db.OpenAsync(ct); await using var cmd = db.CreateCommand();

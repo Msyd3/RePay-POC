@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Microsoft.Playwright;
 
 namespace RePay.WhatsAppPoc.Services;
@@ -18,6 +19,7 @@ internal sealed class PreparedCheckout : IAsyncDisposable
     public string? LatestFrame { get; set; }
     public bool CardFillActive { get; set; }
     public ICDPSession? Cdp { get; set; }
+    public int? LastStatus { get; set; }
 
     public async ValueTask DisposeAsync()
     {
@@ -59,6 +61,11 @@ internal static class ProductCheckoutBrowser
             Context = context,
             Page = page,
             Request = request
+        };
+        page.Response += (_, response) =>
+        {
+            if (response.Request.IsNavigationRequest && response.Frame == page.MainFrame)
+                session.LastStatus = response.Status;
         };
         Sessions[request.PaymentId] = session;
         try
@@ -137,6 +144,12 @@ internal static class ProductCheckoutBrowser
         return JsonSerializer.Serialize(kept);
     }
 
+    public static void Bind(string fromId, string toId)
+    {
+        if (!Sessions.TryRemove(fromId, out var session)) return;
+        Sessions[toId] = session;
+    }
+
     public static async Task CloseAsync(string paymentId)
     {
         if (Sessions.TryRemove(paymentId, out var session))
@@ -191,33 +204,65 @@ internal static class ProductCheckoutBrowser
         if (!page.Url.StartsWith("http", StringComparison.OrdinalIgnoreCase) || page.Url == "about:blank")
             await page.GotoAsync(request.ProductUrl, new PageGotoOptions { WaitUntil = WaitUntilState.DOMContentLoaded });
         if (!MerchantCheckoutAdapters.HostAllowed(page.Url, request.MerchantHost))
-            return new CheckoutPrepareResult("cart_failed");
+            return Fail(session, "generic", "cart_failed", null);
         var html = await page.ContentAsync();
+        var platform = MerchantCheckoutAdapters.DetectPlatform(page.Url, html);
+        if (MerchantCheckoutAdapters.LooksBlocked(session.LastStatus, html))
+            return Fail(session, platform, "merchant_unsupported", null);
         var wall = Wall(page.Url, html);
         if (wall is not null) return await HandoffAsync(session, wall);
         if (!MerchantCheckoutAdapters.AlreadyInCheckout(page.Url, html))
         {
-            if (MerchantCheckoutAdapters.LooksOutOfStock(html)) return new CheckoutPrepareResult("out_of_stock");
-            if (MerchantCheckoutAdapters.VariantMissing(html, request.Variant)) return new CheckoutPrepareResult("variant_not_found");
-            if (!string.IsNullOrWhiteSpace(request.Variant))
-                await SelectVariantAsync(page, request.Variant);
+            if (MerchantCheckoutAdapters.LooksOutOfStock(html)) return Fail(session, platform, "out_of_stock", null);
+            var options = MerchantCheckoutAdapters.RequiredOptions(html);
+            if (options.Length > 0)
+            {
+                var matched = MerchantCheckoutAdapters.MatchVariant(options, request.Variant);
+                if (matched is null)
+                    return new CheckoutPrepareResult("variant_required", Options: options);
+                await SelectVariantAsync(page, matched);
+            }
+            else if (MerchantCheckoutAdapters.VariantMissing(html, request.Variant))
+                return Fail(session, platform, "variant_not_found", null);
+            var before = MerchantCheckoutAdapters.CartCount(html) ?? 0;
             if (!await AddToCartAsync(page, request))
-                return new CheckoutPrepareResult("cart_failed");
+                return Fail(session, platform, "cart_failed", before);
+            html = await page.ContentAsync();
+            if (Regex.IsMatch(MerchantCheckoutAdapters.VisibleText(html), "please select|يرجى اختيار|اختر", RegexOptions.IgnoreCase)
+                && MerchantCheckoutAdapters.RequiredOptions(html).Length > 0)
+                return new CheckoutPrepareResult("variant_required", Options: MerchantCheckoutAdapters.RequiredOptions(html));
+            var after = MerchantCheckoutAdapters.CartCount(html);
+            if (after is not null && after <= before)
+                return Fail(session, platform, "cart_failed", after);
             await OpenCheckoutAsync(page, request.MerchantHost);
             html = await page.ContentAsync();
             wall = Wall(page.Url, html);
             if (wall is not null) return await HandoffAsync(session, wall);
         }
+        if (MerchantCheckoutAdapters.LooksBlocked(session.LastStatus, html))
+            return Fail(session, platform, "merchant_unsupported", null);
+        if (MerchantCheckoutAdapters.LooksEmptyCart(page.Url, html) || !MerchantCheckoutAdapters.AlreadyInCheckout(page.Url, html))
+            return Fail(session, platform, "cart_failed", MerchantCheckoutAdapters.CartCount(html));
         var needsShipping = MerchantCheckoutAdapters.NeedsShipping(html);
         if (MerchantCheckoutAdapters.NeedsUnfilledCheckoutDetails(html))
             return await HandoffAsync(session, "merchant_details_required");
         html = await page.ContentAsync();
-        var total = MerchantCheckoutAdapters.ReadTotalMinor(html);
+        var total = MerchantCheckoutAdapters.ReadTotalMinor(MerchantCheckoutAdapters.StripScripts(html));
         if (total is { } amount && !MerchantCheckoutAdapters.AmountAllowed(request.AmountMinor, amount, request.OverageCapMinor))
             return new CheckoutPrepareResult("amount_mismatch", amount, await ExportCookiesAsync(session), needsShipping);
         var cookies = await ExportCookiesAsync(session);
+        Log(session, platform, MerchantCheckoutAdapters.CartCount(html), "ready");
         return new CheckoutPrepareResult("ready", total, cookies, needsShipping);
     }
+
+    private static CheckoutPrepareResult Fail(PreparedCheckout session, string platform, string status, int? cart)
+    {
+        Log(session, platform, cart, status);
+        return new CheckoutPrepareResult(status);
+    }
+
+    private static void Log(PreparedCheckout session, string platform, int? cart, string result) =>
+        Console.WriteLine($"checkout-step platform={platform} url={session.Page.Url} cart={cart?.ToString() ?? "unknown"} result={result}");
 
     private static async Task<CheckoutPrepareResult> HandoffAsync(PreparedCheckout session, string reason)
     {
@@ -249,7 +294,7 @@ internal static class ProductCheckoutBrowser
             return true;
         }
         var add = page.Locator("button:has-text('Add to cart'), button:has-text('أضف إلى السلة'), button:has-text('اضافة للسلة'), button[name='add'], input[name='add-to-cart'], salla-add-product-button, [data-add-to-cart]").First;
-        if (await add.CountAsync() == 0) return false;
+        if (await add.CountAsync() == 0 || !await add.IsVisibleAsync()) return false;
         await add.ClickAsync();
         await page.WaitForLoadStateAsync(LoadState.DOMContentLoaded);
         return true;
@@ -258,7 +303,7 @@ internal static class ProductCheckoutBrowser
     private static async Task OpenCheckoutAsync(IPage page, string merchantHost)
     {
         var checkout = page.Locator("a[href*='checkout'], button:has-text('Checkout'), button:has-text('إتمام الطلب'), a:has-text('إتمام الطلب'), a:has-text('Checkout')").First;
-        if (await checkout.CountAsync() > 0)
+        if (await checkout.CountAsync() > 0 && await checkout.IsVisibleAsync())
         {
             await checkout.ClickAsync();
             await page.WaitForLoadStateAsync(LoadState.DOMContentLoaded);
@@ -272,8 +317,15 @@ internal static class ProductCheckoutBrowser
 
     private static async Task SelectVariantAsync(IPage page, string variant)
     {
-        var option = page.Locator($"button:has-text('{variant.Replace("'", "")}'), label:has-text('{variant.Replace("'", "")}'), option:has-text('{variant.Replace("'", "")}')").First;
-        if (await option.CountAsync() > 0) await option.ClickAsync();
+        var safe = variant.Replace("'", "");
+        var select = page.Locator("select[required], select[name^='options']").First;
+        if (await select.CountAsync() > 0)
+        {
+            await select.SelectOptionAsync(new SelectOptionValue { Label = safe });
+            return;
+        }
+        var option = page.Locator($"button:has-text('{safe}'), label:has-text('{safe}'), input[value='{safe}']").First;
+        if (await option.CountAsync() > 0 && await option.IsVisibleAsync()) await option.ClickAsync();
     }
 
     private static async Task RestoreCookiesAsync(IBrowserContext context, string? cookiesJson, string merchantHost)

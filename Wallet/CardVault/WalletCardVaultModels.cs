@@ -30,6 +30,8 @@ public static class WalletPaymentReasons
         "out_of_stock" => ("المنتج غير متوفر", "The product is out of stock"),
         "variant_not_found" => ("الخيار المطلوب غير موجود", "The requested option was not found"),
         "cart_failed" => ("تعذر إضافة المنتج إلى السلة", "The product could not be added to the cart"),
+        "variant_required" => ("يلزم اختيار خيار المنتج", "A product option must be selected"),
+        "merchant_unsupported" => ("صفحة المتجر غير مدعومة", "This store page is not supported"),
         _ => null
     };
 }
@@ -50,7 +52,9 @@ public sealed record CheckoutFillRequest(string PaymentId, string CheckoutUrl, s
 public sealed record CheckoutPrepareRequest(string PaymentId, string OwnerId, string ProductUrl, string MerchantHost, int Quantity,
     string? Variant, string? Notes, long AmountMinor, long OverageCapMinor, string? CookiesJson);
 
-public sealed record CheckoutPrepareResult(string Status, long? TotalMinor = null, string? CookiesJson = null, bool NeedsShipping = false);
+public sealed record CheckoutOption(string Name, string[] Values);
+
+public sealed record CheckoutPrepareResult(string Status, long? TotalMinor = null, string? CookiesJson = null, bool NeedsShipping = false, CheckoutOption[]? Options = null);
 
 public sealed class ProductHandoffSession
 {

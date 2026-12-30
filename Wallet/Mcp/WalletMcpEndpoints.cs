@@ -108,9 +108,9 @@ public static class WalletMcpEndpoints
 
     private static object[] Tools() =>
     [
-        Tool("list_saved_cards", "List the customer's saved cards as brand and last4 only. When no card is saved, the result includes addCardUrl for the wallet add-card page.", WalletMcpUi.AddCardUri,
+        Tool("list_saved_cards", "List the customer's saved cards as brand and last4 only. If cards are returned, use them; never ask the customer to add a card when a card is listed. addCardUrl is included only when the customer has no saved cards.", WalletMcpUi.AddCardUri,
             new { type = "object", properties = new { }, additionalProperties = false }),
-        Tool("search_products", "Use only if you cannot search the web yourself. Search configured stores and return real product pages. Never invent a product.", WalletMcpUi.AddCardUri,
+        Tool("search_products", "Use only if you cannot search the web yourself. Search configured stores and return real product pages. Never invent a product.", null,
             new { type = "object", required = new[] { "query" }, properties = new { query = new { type = "string" }, maxPrice = new { type = "number" }, currency = new { type = "string" }, country = new { type = "string" } }, additionalProperties = false }),
         Tool("repay_pay", "Give us the product page URL; RePay adds it to cart, completes checkout and fills the card after the customer approves. Do not ask the customer to prepare a cart. checkoutUrl remains accepted for an already prepared checkout. amountMinor is the product price in halalas. Returns approvalUrl. Never returns card data or a full address. The customer confirms on wallet.repay.sa. Keep polling get_payment_status. If status becomes needs_customer_action, send actionUrl to the customer.", WalletMcpUi.ConfirmUri,
             new { type = "object", required = new[] { "amountMinor", "currency" }, properties = new { productUrl = new { type = "string" }, quantity = new { type = "integer" }, variant = new { type = "string" }, notes = new { type = "string" }, merchantId = new { type = "string" }, merchantName = new { type = "string" }, merchantHost = new { type = "string" }, checkoutUrl = new { type = "string" }, amountMinor = new { type = "integer" }, currency = new { type = "string" }, cardId = new { type = "string" }, productName = new { type = "string", maxLength = 200 } }, additionalProperties = false }),
@@ -118,23 +118,26 @@ public static class WalletMcpEndpoints
             new { type = "object", required = new[] { "requestId" }, properties = new { requestId = new { type = "string" } }, additionalProperties = false })
     ];
 
-    private static Dictionary<string, object?> Tool(string name, string description, string uri, object schema) => new()
+    private static Dictionary<string, object?> Tool(string name, string description, string? uri, object schema)
     {
-        ["name"] = name,
-        ["description"] = description,
-        ["inputSchema"] = schema,
-        ["_meta"] = WalletMcpUi.ToolMeta(uri)
-    };
+        var tool = new Dictionary<string, object?>
+        {
+            ["name"] = name,
+            ["description"] = description,
+            ["inputSchema"] = schema
+        };
+        if (uri is not null) tool["_meta"] = WalletMcpUi.ToolMeta(uri);
+        return tool;
+    }
 
     private static async Task<IResult> ListCards(JsonElement? id, ConversationStore db, RePayOptions cfg, string ownerId, CancellationToken ct)
     {
-        var cards = (await db.ListWalletVaultCardsAsync(ownerId, ct)).Where(c => c.AgentEnabled).ToList();
-        return ToolOk(id, new
-        {
-            cards = cards.Select(c => new AgentCardView(c.Id, c.Brand, c.Last4)),
-            addCardUrl = cfg.WalletBaseUrl.TrimEnd('/') + "/cards/add/",
-            cardsUrl = cfg.WalletBaseUrl.TrimEnd('/') + "/cards/"
-        });
+        var saved = await db.ListWalletVaultCardsAsync(ownerId, ct);
+        var cards = saved.Where(c => c.AgentEnabled).ToList();
+        if (saved.Count > 0 && cards.Count == 0) return AgentPurchaseDisabled(id, cfg);
+        if (saved.Count == 0)
+            return ToolOk(id, new { cards = Array.Empty<AgentCardView>(), addCardUrl = cfg.WalletBaseUrl.TrimEnd('/') + "/cards/add/" });
+        return ToolOk(id, new { cards = cards.Select(c => new AgentCardView(c.Id, c.Brand, c.Last4)) });
     }
 
     private static async Task<IResult> SearchProducts(JsonElement? id, HttpContext ctx, JsonElement args, CancellationToken ct)
@@ -181,9 +184,11 @@ public static class WalletMcpEndpoints
             return AgentPurchaseDisabled(id, cfg);
         if (!string.IsNullOrWhiteSpace(cardId) && requested is null)
             return ToolError(id, "payment_not_created");
-        var payment = await db.CreateWalletVaultPaymentAsync(ownerId, cardId, merchantId, merchantName, host, checkout, amount, currency ?? "", DateTimeOffset.UtcNow, ct, agentName, productName, agentVerified, agentKey);
-        if (payment is null) return ToolError(id, "payment_not_created");
-        if (string.IsNullOrWhiteSpace(productUrl)) return ToolOk(id, View(cfg, payment));
+        if (string.IsNullOrWhiteSpace(productUrl))
+        {
+            var direct = await db.CreateWalletVaultPaymentAsync(ownerId, cardId, merchantId, merchantName, host, checkout, amount, currency ?? "", DateTimeOffset.UtcNow, ct, agentName, productName, agentVerified, agentKey);
+            return direct is null ? ToolError(id, "payment_not_created") : ToolOk(id, View(cfg, direct));
+        }
         var quantity = args.TryGetProperty("quantity", out var qtyEl) && qtyEl.TryGetInt32(out var qty) && qty > 0 ? qty : 1;
         var variant = args.TryGetProperty("variant", out var variantEl) ? variantEl.GetString() : null;
         var notes = args.TryGetProperty("notes", out var notesEl) ? notesEl.GetString() : null;
@@ -191,23 +196,30 @@ public static class WalletMcpEndpoints
         if (filler is null) return ToolError(id, "payment_not_created");
         var key = VaultCardCrypto.ParseKey(cfg.WalletCardVaultKey);
         var cookies = key is null ? null : await db.ReadWalletMerchantSessionAsync(ownerId, host, key, ct);
+        var prepareId = Guid.NewGuid().ToString("N");
         var prepared = await filler.PrepareProductAsync(new CheckoutPrepareRequest(
-            payment.Id, ownerId, checkout, host, quantity, variant, notes, amount, cfg.WalletCheckoutOverageCapMinor, cookies), ct);
+            prepareId, ownerId, checkout, host, quantity, variant, notes, amount, cfg.WalletCheckoutOverageCapMinor, cookies), ct);
         if (prepared.CookiesJson is not null && key is not null)
             await db.SaveWalletMerchantSessionAsync(ownerId, host, key, prepared.CookiesJson, DateTimeOffset.UtcNow, ct);
-        if (prepared.Status is "merchant_login_required" or "merchant_signup_required" or "merchant_verification_required" or "merchant_details_required")
+        var handoff = prepared.Status is "merchant_login_required" or "merchant_signup_required" or "merchant_verification_required" or "merchant_details_required";
+        if (!handoff && prepared.Status != "ready")
         {
-            var handoff = cfg.WalletBaseUrl.TrimEnd('/') + "/handoff/" + payment.Id + "/";
-            await db.SetWalletPaymentHandoffAsync(ownerId, payment.Id, prepared.Status, handoff, DateTimeOffset.UtcNow.AddMinutes(10), ct);
-            payment = await db.ReadWalletVaultPaymentAsync(ownerId, payment.Id, DateTimeOffset.UtcNow, ct) ?? payment;
-            return ToolOk(id, View(cfg, payment));
+            await filler.CloseChallengeAsync(prepareId);
+            return PrepareFailure(id, prepared);
         }
-        if (prepared.Status == "amount_mismatch")
-            return ToolError(id, "amount_mismatch", new { error = "amount_mismatch", approvedAmountMinor = amount, newAmountMinor = prepared.TotalMinor, message = "Ask the customer to approve the new total." });
-        if (prepared.Status != "ready")
+        var payment = await db.CreateWalletVaultPaymentAsync(ownerId, cardId, merchantId, merchantName, host, checkout, amount, currency ?? "", DateTimeOffset.UtcNow, ct, agentName, productName, agentVerified, agentKey);
+        if (payment is null)
         {
-            await db.MarkWalletVaultPaymentAsync(ownerId, payment.Id, "failed", null, DateTimeOffset.UtcNow, ct, reason: prepared.Status);
-            return ToolError(id, prepared.Status);
+            await filler.CloseChallengeAsync(prepareId);
+            return ToolError(id, "payment_not_created");
+        }
+        ProductCheckoutBrowser.Bind(prepareId, payment.Id);
+        await db.SaveWalletPaymentProductAsync(ownerId, payment.Id, checkout, quantity, variant, prepared.TotalMinor, ct);
+        if (handoff)
+        {
+            var handoffUrl = cfg.WalletBaseUrl.TrimEnd('/') + "/handoff/" + payment.Id + "/";
+            await db.SetWalletPaymentHandoffAsync(ownerId, payment.Id, prepared.Status, handoffUrl, DateTimeOffset.UtcNow.AddMinutes(10), ct);
+            payment = await db.ReadWalletVaultPaymentAsync(ownerId, payment.Id, DateTimeOffset.UtcNow, ct) ?? payment;
         }
         return ToolOk(id, View(cfg, payment));
     }
@@ -324,9 +336,32 @@ public static class WalletMcpEndpoints
             message = "The customer must enable الشراء عبر الوكيل on the card in the wallet.",
             messageAr = "يجب على العميل تفعيل الشراء عبر الوكيل على البطاقة في المحفظة.",
             cardsUrl,
-            addCardUrl = cfg.WalletBaseUrl.TrimEnd('/') + "/cards/add/"
         };
         return ToolError(id, "agent_purchase_disabled", details);
+    }
+
+    private static IResult PrepareFailure(JsonElement? id, CheckoutPrepareResult prepared)
+    {
+        var (ar, en, next) = prepared.Status switch
+        {
+            "variant_required" => ("يلزم اختيار خيار المنتج قبل الدفع.", "A product option must be selected before payment.", "Ask the customer to choose one of the listed options, then call repay_pay again with variant."),
+            "merchant_unsupported" => ("صفحة هذا المتجر غير مدعومة أو محجوبة.", "This store page is blocked or not supported.", "Try another store link, or a Salla, Zid, Shopify, or WooCommerce store."),
+            "cart_failed" => ("تعذر تجهيز صفحة المتجر أو السلة.", "The store page or cart could not be prepared.", "Try another store link, or a Salla, Zid, Shopify, or WooCommerce store."),
+            "amount_mismatch" => ("المبلغ النهائي أعلى من المبلغ المعتمد.", "The checkout total is higher than the approved amount.", "Call repay_pay again with the new total."),
+            "out_of_stock" => ("المنتج غير متوفر.", "The product is out of stock.", "Ask the customer for another product."),
+            "variant_not_found" => ("الخيار المطلوب غير موجود.", "The requested option was not found.", "Ask the customer to choose an available option."),
+            _ => ("تعذر تجهيز الدفع.", "The payment could not be prepared.", "Try another store link.")
+        };
+        return ToolOk(id, new
+        {
+            status = prepared.Status,
+            reason = prepared.Status,
+            message_ar = ar,
+            message_en = en,
+            nextStep = next,
+            options = prepared.Options,
+            newAmountMinor = prepared.TotalMinor
+        });
     }
 
     private static IResult ToolError(JsonElement? id, string code, object? details = null) =>
