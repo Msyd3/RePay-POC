@@ -10,7 +10,7 @@ public sealed class WalletPasskeyService(ConversationStore db, IOptions<RePayOpt
 {
     private static readonly TimeSpan ChallengeLifetime = TimeSpan.FromMinutes(5);
 
-    public async Task<string?> CreateRegistrationOptionsAsync(string userId, string userName, string displayName, CancellationToken ct)
+    public async Task<string?> CreateRegistrationOptionsAsync(string userId, string userName, string displayName, bool replaceExisting, CancellationToken ct)
     {
         var fido = CreateFido();
         if (fido is null) return null;
@@ -28,11 +28,11 @@ public sealed class WalletPasskeyService(ConversationStore db, IOptions<RePayOpt
         });
         var json = created.ToJson();
         await db.SaveWalletWebAuthnChallengeAsync(new WalletWebAuthnChallenge(
-            Guid.NewGuid().ToString("N"), userId, "register", null, null, json, DateTimeOffset.UtcNow + ChallengeLifetime), ct);
+            Guid.NewGuid().ToString("N"), userId, "register", null, null, json, DateTimeOffset.UtcNow + ChallengeLifetime, ReplaceExisting: replaceExisting), ct);
         return json;
     }
 
-    public async Task<bool> VerifyRegistrationAsync(string userId, JsonElement credential, CancellationToken ct)
+    public async Task<bool> VerifyRegistrationAsync(string userId, JsonElement credential, bool replaceExisting, CancellationToken ct)
     {
         var fido = CreateFido();
         if (fido is null) return false;
@@ -50,12 +50,31 @@ public sealed class WalletPasskeyService(ConversationStore db, IOptions<RePayOpt
                     await db.FindWalletPasskeyAsync(Base64Url(args.CredentialId), token) is null
             }, ct);
             var transports = result.Transports is { Length: > 0 } ? string.Join(',', result.Transports) : null;
-            await db.SaveWalletPasskeyAsync(userId, Base64Url(result.Id), result.PublicKey, result.SignCount, transports, DateTimeOffset.UtcNow, ct);
+            var credentialId = Base64Url(result.Id);
+            var aaguid = WalletPasskeyLabels.AaguidFromCredential(credential);
+            var now = DateTimeOffset.UtcNow;
+            await db.SaveWalletPasskeyAsync(userId, credentialId, result.PublicKey, result.SignCount, transports, aaguid, now, ct);
+            if (challenge.ReplaceExisting || replaceExisting)
+                await ReplaceOtherPasskeysAsync(userId, credentialId, aaguid, now, ct);
             return true;
         }
         catch (Exception ex) when (ex is Fido2VerificationException or JsonException or FormatException or InvalidOperationException)
         {
             return false;
+        }
+    }
+
+    // After a successful replaceExisting registration the new credential is kept.
+    // Other credentials on the same AAGUID platform are removed. If the new
+    // credential's platform cannot be determined, every other credential is removed.
+    private async Task ReplaceOtherPasskeysAsync(string userId, string credentialId, string? aaguid, DateTimeOffset now, CancellationToken ct)
+    {
+        var platform = WalletPasskeyLabels.Platform(aaguid);
+        foreach (var existing in await db.ListWalletPasskeyInfoAsync(userId, ct))
+        {
+            if (existing.Id == credentialId) continue;
+            if (platform is not null && WalletPasskeyLabels.Platform(existing.Aaguid) != platform) continue;
+            await db.DeleteWalletPasskeyAsync(userId, existing.Id, protectLast: false, now, ct);
         }
     }
 

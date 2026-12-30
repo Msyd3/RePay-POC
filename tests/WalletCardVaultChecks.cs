@@ -776,6 +776,90 @@ internal static class WalletCardVaultChecks
             check(response.IsSuccessStatusCode, "Payment detail works for the split wallet API host");
         }
 
+        using (var listed = WalletGet("/api/wallet/passkeys", session))
+        using (var response = await client.SendAsync(listed))
+        {
+            var body = await response.Content.ReadAsStringAsync();
+            var keys = JsonDocument.Parse(body).RootElement;
+            check(response.IsSuccessStatusCode && keys.ValueKind == JsonValueKind.Array && keys.GetArrayLength() == 1 && keys[0].GetProperty("id").GetString() == authenticator.CredentialId && keys[0].GetProperty("label").ValueKind == JsonValueKind.Null && keys[0].TryGetProperty("createdAt", out _) && keys[0].TryGetProperty("lastUsedAt", out _), "Passkey list returns the owner's credential with a null label when the AAGUID is unknown");
+        }
+        using (var noCsrf = WalletDelete("/api/wallet/passkeys/" + authenticator.CredentialId, session, csrf: null))
+        using (var response = await client.SendAsync(noCsrf))
+            check(response.StatusCode == HttpStatusCode.Forbidden, "Delete passkey requires CSRF");
+        using (var last = WalletDelete("/api/wallet/passkeys/" + authenticator.CredentialId, session, csrf))
+        using (var response = await client.SendAsync(last))
+        {
+            var body = await response.Content.ReadAsStringAsync();
+            check(response.StatusCode == HttpStatusCode.Conflict && body.Contains("last_passkey"), "The last passkey cannot be deleted while approvals require WebAuthn");
+        }
+        var iphone = new SoftWebAuthn(Guid.Parse("fbfc3007-154e-4ecc-8c0b-6e020557d7bd"));
+        await RegisterPasskey(client, session, csrf, iphone, webOrigin, check);
+        using (var labeled = WalletGet("/api/wallet/passkeys", session))
+        using (var response = await client.SendAsync(labeled))
+        {
+            var keys = JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement;
+            var apple = keys.EnumerateArray().Single(key => key.GetProperty("id").GetString() == iphone.CredentialId);
+            check(keys.GetArrayLength() == 2 && apple.GetProperty("label").GetString() == "iPhone", "A known Apple AAGUID is labeled iPhone");
+        }
+        using (var foreign = WalletDelete("/api/wallet/passkeys/" + iphone.CredentialId, otherSession, otherCsrf))
+        using (var response = await client.SendAsync(foreign))
+            check(response.StatusCode == HttpStatusCode.NotFound, "Delete returns 404 when the passkey is not the signed-in user's");
+        using (var dropApple = WalletDelete("/api/wallet/passkeys/" + iphone.CredentialId, session, csrf))
+        using (var response = await client.SendAsync(dropApple))
+            check(response.StatusCode == HttpStatusCode.NoContent, "A non-final passkey can be deleted");
+        var windows = new SoftWebAuthn(Guid.Parse("08987058-cadc-4b81-b6e1-30de50dcbe96"));
+        await RegisterPasskey(client, session, csrf, windows, webOrigin, check);
+        var replacement = new SoftWebAuthn(Guid.Parse("fbfc3007-154e-4ecc-8c0b-6e020557d7bd"));
+        string replaceOptions;
+        using (var optionsReq = WalletPost("/api/wallet/passkeys/register/options?replaceExisting=true", session, csrf, new { }))
+        using (var response = await client.SendAsync(optionsReq))
+        {
+            replaceOptions = await response.Content.ReadAsStringAsync();
+            var parsed = JsonDocument.Parse(replaceOptions).RootElement;
+            check(response.IsSuccessStatusCode && parsed.GetProperty("user").GetProperty("name").GetString() == "966500000188" && parsed.GetProperty("user").GetProperty("displayName").GetString() == "RePay", "Passkey registration options use the owner phone and RePay display name");
+        }
+        using (var verify = WalletPost("/api/wallet/passkeys/register/verify", session, csrf, new { credential = replacement.CreateCredential(replaceOptions, webOrigin) }))
+        using (var response = await client.SendAsync(verify))
+            check(response.IsSuccessStatusCode, "Replacement passkey registration verifies");
+        using (var afterReplace = WalletGet("/api/wallet/passkeys", session))
+        using (var response = await client.SendAsync(afterReplace))
+        {
+            var ids = JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement.EnumerateArray().Select(key => key.GetProperty("id").GetString()).ToHashSet();
+            check(ids.Contains(replacement.CredentialId) && ids.Contains(windows.CredentialId) && ids.Contains(authenticator.CredentialId) && !ids.Contains(iphone.CredentialId), "replaceExisting removes other credentials on the same known platform and keeps a different platform");
+        }
+        var unknownReplacement = new SoftWebAuthn();
+        string unknownOptions;
+        using (var optionsReq = WalletPost("/api/wallet/passkeys/register/options", session, csrf, new { replaceExisting = true }))
+        using (var response = await client.SendAsync(optionsReq))
+            unknownOptions = await response.Content.ReadAsStringAsync();
+        using (var verify = WalletPost("/api/wallet/passkeys/register/verify", session, csrf, new { credential = unknownReplacement.CreateCredential(unknownOptions, webOrigin) }))
+        using (var response = await client.SendAsync(verify))
+            check(response.IsSuccessStatusCode, "Replacement registration with an unknown platform verifies");
+        using (var afterUnknown = WalletGet("/api/wallet/passkeys", session))
+        using (var response = await client.SendAsync(afterUnknown))
+        {
+            var keys = JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement;
+            check(keys.GetArrayLength() == 1 && keys[0].GetProperty("id").GetString() == unknownReplacement.CredentialId, "replaceExisting deletes every other credential when the new platform cannot be determined");
+        }
+        await using (var audit = new Npgsql.NpgsqlConnection(pg))
+        {
+            await audit.OpenAsync();
+            await using var cmd = audit.CreateCommand();
+            cmd.CommandText = "SELECT COUNT(*) FILTER (WHERE action='passkey.registered'), COUNT(*) FILTER (WHERE action='passkey.deleted') FROM repay_wallet_audit_events WHERE user_id=(SELECT user_id FROM repay_user_identities WHERE phone=@phone)";
+            cmd.Parameters.AddWithValue("phone", "966500000188");
+            await using var reader = await cmd.ExecuteReaderAsync();
+            check(await reader.ReadAsync() && reader.GetInt64(0) >= 4 && reader.GetInt64(1) >= 3, "Passkey registration and deletion write audit events");
+        }
+        using (var preflight = new HttpRequestMessage(HttpMethod.Options, "/api/wallet/passkeys/" + unknownReplacement.CredentialId))
+        {
+            preflight.Headers.Host = "repay-whatsapp-gateway-xtnyng.tarout.app";
+            preflight.Headers.TryAddWithoutValidation("Origin", webOrigin);
+            preflight.Headers.TryAddWithoutValidation("Access-Control-Request-Method", "DELETE");
+            preflight.Headers.TryAddWithoutValidation("Access-Control-Request-Headers", "authorization,x-csrf-token");
+            using var response = await client.SendAsync(preflight);
+            check(response.Headers.TryGetValues("Access-Control-Allow-Methods", out var methods) && methods.Single().Contains("DELETE"), "CORS allows passkey DELETE from the wallet origin");
+        }
+
         var joined = string.Join('\n', logs.Lines);
         check(!joined.Contains(Pan) && !joined.Contains(PanDelete) && !joined.Contains(PanCvv) && !joined.Contains(PanOtp) && !joined.Contains(PanThree) && !joined.Contains(PanRace) && !joined.Contains(savedFingerprint) && !joined.Contains("\"739\"") && !joined.Contains("cvv=739") && !joined.Contains("\"123\"") && !joined.Contains("482913") && !joined.Contains("\"cvv\""), "Server logs never contain PAN, card fingerprint, CVV, or challenge codes");
         await app.StopAsync();

@@ -7,7 +7,10 @@ internal sealed class SoftWebAuthn
 {
     private readonly ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
     private readonly byte[] credentialId = RandomNumberGenerator.GetBytes(32);
+    private readonly byte[] aaguid;
     private uint signCount;
+
+    public SoftWebAuthn(Guid? aaguid = null) => this.aaguid = (aaguid ?? Guid.Empty).ToByteArray(bigEndian: true);
 
     public string CredentialId => Base64Url(credentialId);
 
@@ -83,7 +86,7 @@ internal sealed class SoftWebAuthn
         stream.Write(BitConverter.GetBytes(signCount).Reverse().ToArray());
         if (attested)
         {
-            stream.Write(new byte[16]);
+            stream.Write(aaguid);
             stream.Write([(byte)(credentialId.Length >> 8), (byte)credentialId.Length]);
             stream.Write(credentialId);
             stream.Write(cose!);
