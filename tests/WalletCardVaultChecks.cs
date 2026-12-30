@@ -201,6 +201,18 @@ internal static class WalletCardVaultChecks
         {
             var body = await listed.Content.ReadAsStringAsync();
             check(listed.IsSuccessStatusCode && body.Contains("repay_pay") && body.Contains("list_saved_cards") && body.Contains("get_payment_status"), "MCP registers the payment tools");
+            check(body.Contains("ui://repay/add-card") && body.Contains("ui://repay/confirm-payment") && body.Contains("ui://repay/payment-status") && body.Contains("openai/outputTemplate") && body.Contains("openai/widgetAccessible"), "MCP tools declare UI resource metadata");
+        }
+
+        using (var resources = await Mcp(client, grant, "resources/list", new { }))
+        {
+            var body = await resources.Content.ReadAsStringAsync();
+            check(resources.IsSuccessStatusCode && body.Contains("ui://repay/add-card") && body.Contains("text/html;profile=mcp-app"), "MCP resources/list exposes the payment widgets");
+        }
+        using (var resource = await Mcp(client, grant, "resources/read", new { uri = "ui://repay/confirm-payment" }))
+        {
+            var body = await resource.Content.ReadAsStringAsync();
+            check(resource.IsSuccessStatusCode && body.Contains("text/html;profile=mcp-app") && body.Contains("ui/open-link") && body.Contains("wallet.repay.sa") && body.Contains("تأكيد عملية الدفع"), "MCP resources/read returns the confirm-payment widget");
         }
 
         using (var cards = await McpCall(client, grant, "list_saved_cards", new { }))
@@ -334,7 +346,7 @@ internal static class WalletCardVaultChecks
         using (var deniedStatus = await McpCall(client, grant, "get_payment_status", new { requestId = denyPayId }))
         {
             var body = await deniedStatus.Content.ReadAsStringAsync();
-            check(body.Contains("\"status\":\"denied\"") && body.Contains("customer_denied"), "Customer denial is stored and returned as customer_denied");
+            check(body.Contains("\"status\":\"denied\"") && body.Contains("customer_denied") && !body.Contains("\"status\":\"failed\""), "Customer denial is stored and returned as customer_denied");
         }
 
         string emptyPayId, emptyVersion, emptyMerchant;

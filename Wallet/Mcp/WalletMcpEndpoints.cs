@@ -54,12 +54,34 @@ public static class WalletMcpEndpoints
             {
                 var clientName = ReadClientName(root);
                 if (legacy && clientName is not null) await db.SetWalletAgentGrantClientAsync(grant, clientName, ct);
-                return RpcOk(id, new { protocolVersion = NegotiatedVersion(root), capabilities = new { tools = new { } }, serverInfo = new { name = "repay-wallet", version = "1.0.0" } });
+                return RpcOk(id, new
+                {
+                    protocolVersion = NegotiatedVersion(root),
+                    capabilities = new
+                    {
+                        tools = new { },
+                        resources = new { },
+                        extensions = new Dictionary<string, object?>
+                        {
+                            ["io.modelcontextprotocol/ui"] = new { mimeTypes = new[] { WalletMcpUi.MimeType } }
+                        }
+                    },
+                    serverInfo = new { name = "repay-wallet", version = "1.0.0" }
+                });
             }
             if (method is "notifications/initialized" or "initialized")
                 return Results.NoContent();
             if (method is "tools/list")
                 return RpcOk(id, new { tools = Tools() });
+            if (method is "resources/list")
+                return RpcOk(id, new { resources = WalletMcpUi.Resources() });
+            if (method is "resources/read")
+            {
+                var uri = root.TryGetProperty("params", out var resourceParams) && resourceParams.ValueKind == JsonValueKind.Object
+                    && resourceParams.TryGetProperty("uri", out var uriEl) ? uriEl.GetString() : null;
+                var resource = WalletMcpUi.Read(uri);
+                return resource is null ? RpcError(id, -32002, "resource_not_found") : RpcOk(id, resource);
+            }
             if (method is not "tools/call")
                 return RpcError(id, -32601, "method_not_found");
             if (!root.TryGetProperty("params", out var parms) || parms.ValueKind != JsonValueKind.Object)
@@ -70,7 +92,7 @@ public static class WalletMcpEndpoints
                 return ToolError(id, "card_data_rejected");
             return name switch
             {
-                "list_saved_cards" => await ListCards(id, db, ownerId, ct),
+                "list_saved_cards" => await ListCards(id, db, cfg, ownerId, ct),
                 "repay_pay" => await Pay(id, db, cfg, ownerId, args, agentName, ct),
                 "get_payment_status" => await Status(id, db, cfg, ownerId, args, ct),
                 _ => ToolError(id, "unknown_tool")
@@ -80,17 +102,29 @@ public static class WalletMcpEndpoints
 
     private static object[] Tools() =>
     [
-        new { name = "list_saved_cards", description = "List the customer's saved cards as brand and last4 only.", inputSchema = new { type = "object", properties = new { }, additionalProperties = false } },
-        new { name = "repay_pay", description = "Start a payment with a saved card. Optional productName is shown on the approval page. Returns approval URL and status. Never returns card data. Keep polling get_payment_status after approval, and if status becomes needs_customer_action send actionUrl to the customer in the chat so they can complete their bank's verification.", inputSchema = new { type = "object", required = new[] { "merchantHost", "checkoutUrl", "amountMinor", "currency" }, properties = new { merchantId = new { type = "string" }, merchantName = new { type = "string" }, merchantHost = new { type = "string" }, checkoutUrl = new { type = "string" }, amountMinor = new { type = "integer" }, currency = new { type = "string" }, cardId = new { type = "string" }, productName = new { type = "string", maxLength = 200 } }, additionalProperties = false } },
-        new { name = "get_payment_status", description = "Read payment status, masked card metadata, payment reference, actionUrl, and fallbackUrl. If status is needs_customer_action, send actionUrl to the customer in the chat so they can complete their bank's verification. Never returns card data or challenge codes.", inputSchema = new { type = "object", required = new[] { "requestId" }, properties = new { requestId = new { type = "string" } }, additionalProperties = false } }
+        Tool("list_saved_cards", "List the customer's saved cards as brand and last4 only. When no card is saved, the result includes addCardUrl for the wallet add-card page.", WalletMcpUi.AddCardUri,
+            new { type = "object", properties = new { }, additionalProperties = false }),
+        Tool("repay_pay", "Start a payment with a saved card. Optional productName is shown on the approval page. Returns approval URL and status. Never returns card data. The customer confirms on wallet.repay.sa; do not ask them to approve inside the chat card. Keep polling get_payment_status after approval, and if status becomes needs_customer_action send actionUrl to the customer in the chat so they can complete their bank's verification.", WalletMcpUi.ConfirmUri,
+            new { type = "object", required = new[] { "merchantHost", "checkoutUrl", "amountMinor", "currency" }, properties = new { merchantId = new { type = "string" }, merchantName = new { type = "string" }, merchantHost = new { type = "string" }, checkoutUrl = new { type = "string" }, amountMinor = new { type = "integer" }, currency = new { type = "string" }, cardId = new { type = "string" }, productName = new { type = "string", maxLength = 200 } }, additionalProperties = false }),
+        Tool("get_payment_status", "Read payment status, reason, masked card metadata, payment reference, actionUrl, and fallbackUrl. status stays pending, filled, failed, denied, expired, needs_cvv, or needs_customer_action. denied means the customer rejected the approval. reason is customer_rejected, expired, merchant_error, fill_failed, or card_removed when the payment did not complete. If status is needs_customer_action, send actionUrl to the customer in the chat so they can complete their bank's verification. Never returns card data or challenge codes.", WalletMcpUi.StatusUri,
+            new { type = "object", required = new[] { "requestId" }, properties = new { requestId = new { type = "string" } }, additionalProperties = false })
     ];
 
-    private static async Task<IResult> ListCards(JsonElement? id, ConversationStore db, string ownerId, CancellationToken ct)
+    private static Dictionary<string, object?> Tool(string name, string description, string uri, object schema) => new()
+    {
+        ["name"] = name,
+        ["description"] = description,
+        ["inputSchema"] = schema,
+        ["_meta"] = WalletMcpUi.ToolMeta(uri)
+    };
+
+    private static async Task<IResult> ListCards(JsonElement? id, ConversationStore db, RePayOptions cfg, string ownerId, CancellationToken ct)
     {
         var cards = await db.ListWalletVaultCardsAsync(ownerId, ct);
         return ToolOk(id, new
         {
-            cards = cards.Select(c => new AgentCardView(c.Id, c.Brand, c.Last4))
+            cards = cards.Select(c => new AgentCardView(c.Id, c.Brand, c.Last4)),
+            addCardUrl = cfg.WalletBaseUrl.TrimEnd('/') + "/cards/add/"
         });
     }
 
@@ -133,6 +167,7 @@ public static class WalletMcpEndpoints
         payment.Status == "needs_customer_action" ? payment.ActionUrl : null,
         payment.Status == "needs_customer_action" ? payment.FallbackUrl : null,
         payment.Status == "needs_customer_action" ? "send actionUrl to the customer in the chat so they can complete their bank's verification" : null,
+        payment.ProductName,
         payment.FailureReason ?? (payment.Status == "denied" ? "customer_denied" : payment.Status == "expired" ? "expired" : payment.Status == "failed" ? "fill_error" : null));
 
     private static string? ReadClientName(JsonElement root)
