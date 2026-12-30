@@ -267,10 +267,8 @@ public sealed partial class ConversationStore
             || string.IsNullOrWhiteSpace(checkoutUrl)
             || currency != "SAR" || amountMinor is <= 0 or > 9007199254740991L)
             return null;
-        var cards = (await ListWalletVaultCardsAsync(ownerId, ct)).Where(c => c.AgentEnabled).ToList();
-        var card = string.IsNullOrWhiteSpace(cardId)
-            ? cards.Count == 1 ? cards[0] : null
-            : cards.FirstOrDefault(c => c.Id == cardId);
+        var cards = await ListWalletVaultCardsAsync(ownerId, ct);
+        var card = WalletCardSelection.Select(cards, cardId);
         if (card is null) return null;
         var quote = await CreateWalletApprovalAsync(ownerId, merchantId, merchantName, amountMinor, currency, now,
             WalletCardVaultRules.ApprovalLifetime, ct);

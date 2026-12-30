@@ -238,7 +238,9 @@ internal static class WalletCardVaultChecks
         using (var cards = await McpCall(client, grant, "list_saved_cards", new { }))
         {
             var body = await cards.Content.ReadAsStringAsync();
-            var listedCards = JsonDocument.Parse(body).RootElement.GetProperty("result").GetProperty("structuredContent").GetProperty("cards");
+            var cardList = JsonDocument.Parse(body).RootElement.GetProperty("result").GetProperty("structuredContent");
+            var listedCards = cardList.GetProperty("cards");
+            check(cardList.GetProperty("defaultCardId").GetString() == cardId, "MCP identifies the enabled primary card");
             check(body.Contains("0002") && !body.Contains(Pan) && !body.Contains("expiry") && !body.Contains("12/30") && !body.Contains("addCardUrl") && listedCards[0].EnumerateObject().All(p => p.Name is "id" or "brand" or "last4"), "MCP list_saved_cards returns id, brand, and last4 only");
         }
 
@@ -249,7 +251,7 @@ internal static class WalletCardVaultChecks
         }
 
         string requestId, quoteVersion, merchantId;
-        using (var pay = await McpCall(client, grant, "repay_pay", new { merchantHost = "127.0.0.1", checkoutUrl = merchantAddress + "/pay", amountMinor = 24900, currency = "SAR", cardId, merchantName = "Test Shop", productName = "Blue mug" }))
+        using (var pay = await McpCall(client, grant, "repay_pay", new { merchantHost = "127.0.0.1", checkoutUrl = merchantAddress + "/pay", amountMinor = 24900, currency = "SAR", merchantName = "Test Shop", productName = "Blue mug" }))
         {
             var body = await pay.Content.ReadAsStringAsync();
             check(pay.IsSuccessStatusCode && body.Contains("pending") && body.Contains("/approval/") && !body.Contains(Pan), "MCP repay_pay returns pending approval without card data");

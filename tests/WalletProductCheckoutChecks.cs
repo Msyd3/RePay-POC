@@ -56,6 +56,24 @@ internal static class WalletProductCheckoutChecks
         check(MerchantCheckoutAdapters.MatchVariant(required, null) is null && MerchantCheckoutAdapters.MatchVariant(required, "أسود") == "أسود", "A colour variant maps to the Salla option value");
         check(!MerchantCheckoutAdapters.NeedsShipping(sallaOption) && !MerchantCheckoutAdapters.LooksLikeVerificationWall(sallaOption), "Script text is ignored by shipping and verification checks");
         check(MerchantCheckoutAdapters.LooksBlocked(403, "<html><body>Coming Soon</body></html>"), "A blocked store page is detected");
+        var genericCardForm = """
+             <html><body><form><input id="card-number" /><input name="cardExpiry" /><button type="submit">Pay</button></form><p>Subtotal 80.00 SAR</p><p>Order total 100.00 SAR</p></body></html>
+             """;
+        check(MerchantCheckoutAdapters.DetectPlatform("https://independent.example/order", genericCardForm) == "generic"
+            && MerchantCheckoutAdapters.HasCardFields(genericCardForm)
+            && MerchantCheckoutAdapters.AlreadyInCheckout("https://independent.example/order", genericCardForm), "A non-platform card checkout is detected without a known merchant adapter");
+        check(MerchantCheckoutAdapters.ReadVerifiedCheckoutTotalMinor(genericCardForm) == 10000, "Verified checkout total ignores subtotal");
+        check(MerchantCheckoutAdapters.ReadVerifiedCheckoutTotalMinor("<p>Total SAR 1,234.50</p>") == 123450, "Verified checkout total accepts currency prefixes");
+        check(!MerchantCheckoutAdapters.HostAllowed("http://127.0.0.1/pay", "shop.example"), "Merchant redirects cannot switch to local loopback");
+        check(MerchantCheckoutAdapters.ReadVerifiedCheckoutTotalMinor("<p>Subtotal 80.00 SAR</p>") is null, "Subtotal alone cannot authorize payment");
+        check(MerchantCheckoutAdapters.ReadVerifiedCheckoutTotalMinor("<p>Total 80.00 USD</p>") is null, "Foreign or unknown currency cannot authorize a SAR payment");
+        check(MerchantCheckoutAdapters.IsCartPage("https://independent.example/basket") && !MerchantCheckoutAdapters.AlreadyInCheckout("https://independent.example/basket", "<p>Basket</p>"), "Basket pages proceed to checkout instead of pretending payment is ready");
+        var primary = new WalletVaultCard("primary", "Visa", "4242", 12, 2030, true);
+        var secondary = new WalletVaultCard("secondary", "Mastercard", "4444", 12, 2030, true);
+        check(WalletCardSelection.Select([primary, secondary], null)?.Id == "primary", "Primary enabled card is selected automatically");
+        check(WalletCardSelection.Select([primary, secondary], "secondary")?.Id == "secondary", "Explicit enabled card overrides primary");
+        check(WalletCardSelection.Select([primary with { AgentEnabled = false }, secondary], null)?.Id == "secondary", "Only enabled card is selected when primary is disabled");
+        check(WalletCardSelection.Select([primary with { AgentEnabled = false }], null) is null, "Disabled card is never selected");
 
         var filler = new CompositeCheckoutFiller(Options.Create(new RePayOptions { WalletCheckoutAllowLoopback = true }), Microsoft.Extensions.Logging.Abstractions.NullLogger<CompositeCheckoutFiller>.Instance);
         await using var store = await StartSallaFixtureAsync();
@@ -72,6 +90,14 @@ internal static class WalletProductCheckoutChecks
         var empty = await filler.PrepareProductAsync(new CheckoutPrepareRequest(emptyId, "owner", store.Address + "/empty-checkout", "127.0.0.1", 1, "أسود", null, 10000, 7500, null), default);
         check(empty.Status == "cart_failed", "Landing on an empty cart returns cart_failed");
         await filler.CloseChallengeAsync(emptyId);
+        var independentId = Guid.NewGuid().ToString("N");
+        var independent = await filler.PrepareProductAsync(new CheckoutPrepareRequest(independentId, "owner", store.Address + "/independent-product", "127.0.0.1", 1, null, null, 9950, 0, null), default);
+        check(independent.Status == "ready" && independent.TotalMinor == 9950, "Independent generic product uses Add to bag and reaches a verified card checkout");
+        await filler.CloseChallengeAsync(independentId);
+        var missingFormId = Guid.NewGuid().ToString("N");
+        var missingForm = await filler.PrepareProductAsync(new CheckoutPrepareRequest(missingFormId, "owner", store.Address + "/payment/no-form", "127.0.0.1", 1, null, null, 9950, 0, null), default);
+        check(missingForm.Status == "checkout_form_not_found", "A payment-like URL with no card form cannot become ready");
+        await filler.CloseChallengeAsync(missingFormId);
         await filler.DisposeAsync();
 
         var phone = "966500000277";
@@ -169,10 +195,21 @@ internal static class WalletProductCheckoutChecks
             ? Results.Content("<html><body class=\"salla\"><span class=\"cart-count\">1</span><p>Salla shirt أسود</p><a href=\"/checkout\">إتمام الطلب</a><p>Total 100.00 SAR</p></body></html>", "text/html; charset=utf-8")
             : Results.Content("<html><body class=\"salla\"><span class=\"cart-count\">0</span><p>السلة فارغة</p></body></html>", "text/html; charset=utf-8"));
         fixture.App.MapGet("/checkout", () => fixture.CartCount > 0
-            ? Results.Content("<html><body class=\"salla\"><span class=\"cart-count\">1</span><p>Total 100.00 SAR</p><input name=\"street\" value=\"Tahlia\" /><input name=\"city\" value=\"Riyadh\" /></body></html>", "text/html; charset=utf-8")
+            ? Results.Content("<html><body class=\"salla\"><span class=\"cart-count\">1</span><p>Total 100.00 SAR</p><input name=\"street\" value=\"Tahlia\" /><input name=\"city\" value=\"Riyadh\" /><form><input autocomplete=\"cc-number\" /><input autocomplete=\"cc-exp\" /><button type=\"submit\">Pay</button></form></body></html>", "text/html; charset=utf-8")
             : Results.Redirect("/ar/cart"));
         fixture.App.MapGet("/ar/cart", () => Results.Content("<html><body class=\"salla\"><span class=\"cart-count\">0</span><p>السلة فارغة</p></body></html>", "text/html; charset=utf-8"));
         fixture.App.MapGet("/empty-checkout", () => Results.Redirect("/checkout"));
+        fixture.App.MapGet("/independent-product", () => Results.Content("""
+            <html><body><h1>Independent mug</h1><form action="/independent-bag" method="post"><button>Add to bag</button></form></body></html>
+            """, "text/html; charset=utf-8"));
+        fixture.App.MapPost("/independent-bag", () => Results.Redirect("/bag"));
+        fixture.App.MapGet("/bag", () => Results.Content("""
+            <html><body><p>Independent mug</p><a href="/payment">Checkout</a></body></html>
+            """, "text/html; charset=utf-8"));
+        fixture.App.MapGet("/payment", () => Results.Content("""
+            <html><body><p>Order total SAR 99.50</p><form><input id="card-number"/><input name="cardExpiry"/><button type="submit">Pay</button></form></body></html>
+            """, "text/html; charset=utf-8"));
+        fixture.App.MapGet("/payment/no-form", () => Results.Content("<p>Total 99.50 SAR</p>", "text/html; charset=utf-8"));
         await fixture.App.StartAsync();
         fixture.Address = fixture.App.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single().TrimEnd('/');
         return fixture;

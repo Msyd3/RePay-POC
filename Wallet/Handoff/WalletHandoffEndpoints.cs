@@ -56,6 +56,13 @@ public static class WalletHandoffEndpoints
                 await db.MarkWalletVaultPaymentAsync(owner.UserId!, id, "failed", null, DateTimeOffset.UtcNow, ct, reason: prepared.Status);
                 return Results.Ok(new { status = "failed", reason = prepared.Status, newAmountMinor = prepared.TotalMinor });
             }
+            if (prepared.TotalMinor is not > 0 || prepared.TotalMinor.Value != payment.AmountMinor)
+            {
+                var reason = prepared.TotalMinor is not > 0 ? "amount_unavailable" : "amount_mismatch";
+                await db.MarkWalletVaultPaymentAsync(owner.UserId!, id, "failed", null, DateTimeOffset.UtcNow, ct, reason: reason);
+                await filler.CloseChallengeAsync(id);
+                return Results.Ok(new { status = "failed", reason, newAmountMinor = prepared.TotalMinor });
+            }
             await db.SetWalletPaymentPendingAsync(owner.UserId!, id, ct);
             return Results.Ok(new { status = "pending", approvalUrl = options.Value.WalletBaseUrl.TrimEnd('/') + "/approval/" + id + "/" });
         }).RequireRateLimiting("wallet-auth");
