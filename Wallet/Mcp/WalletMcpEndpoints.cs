@@ -124,11 +124,12 @@ public static class WalletMcpEndpoints
 
     private static async Task<IResult> ListCards(JsonElement? id, ConversationStore db, RePayOptions cfg, string ownerId, CancellationToken ct)
     {
-        var cards = await db.ListWalletVaultCardsAsync(ownerId, ct);
+        var cards = (await db.ListWalletVaultCardsAsync(ownerId, ct)).Where(c => c.AgentEnabled).ToList();
         return ToolOk(id, new
         {
             cards = cards.Select(c => new AgentCardView(c.Id, c.Brand, c.Last4)),
-            addCardUrl = cfg.WalletBaseUrl.TrimEnd('/') + "/cards/add/"
+            addCardUrl = cfg.WalletBaseUrl.TrimEnd('/') + "/cards/add/",
+            cardsUrl = cfg.WalletBaseUrl.TrimEnd('/') + "/cards/"
         });
     }
 
@@ -153,6 +154,13 @@ public static class WalletMcpEndpoints
             return ToolError(id, "invalid_checkout");
         merchantId ??= host.Replace('.', '_');
         merchantName ??= host;
+        var cards = await db.ListWalletVaultCardsAsync(ownerId, ct);
+        var enabled = cards.Where(c => c.AgentEnabled).ToList();
+        var requested = string.IsNullOrWhiteSpace(cardId) ? null : cards.FirstOrDefault(c => c.Id == cardId);
+        if (enabled.Count == 0 || requested is { AgentEnabled: false })
+            return AgentPurchaseDisabled(id, cfg);
+        if (!string.IsNullOrWhiteSpace(cardId) && requested is null)
+            return ToolError(id, "payment_not_created");
         var payment = await db.CreateWalletVaultPaymentAsync(ownerId, cardId, merchantId, merchantName, host, checkout, amount, currency ?? "", DateTimeOffset.UtcNow, ct, agentName, productName, agentVerified, agentKey);
         return payment is null ? ToolError(id, "payment_not_created") : ToolOk(id, View(cfg, payment));
     }
@@ -256,8 +264,24 @@ public static class WalletMcpEndpoints
     private static IResult ToolOk(JsonElement? id, object payload) =>
         RpcOk(id, new { content = new[] { new { type = "text", text = JsonSerializer.Serialize(payload, Json) } }, structuredContent = payload, isError = false });
 
-    private static IResult ToolError(JsonElement? id, string code) =>
-        RpcOk(id, new { content = new[] { new { type = "text", text = code } }, isError = true });
+    private static IResult AgentPurchaseDisabled(JsonElement? id, RePayOptions cfg)
+    {
+        var cardsUrl = cfg.WalletBaseUrl.TrimEnd('/') + "/cards/";
+        var details = new
+        {
+            error = "agent_purchase_disabled",
+            message = "The customer must enable الشراء عبر الوكيل on the card in the wallet.",
+            messageAr = "يجب على العميل تفعيل الشراء عبر الوكيل على البطاقة في المحفظة.",
+            cardsUrl,
+            addCardUrl = cfg.WalletBaseUrl.TrimEnd('/') + "/cards/add/"
+        };
+        return ToolError(id, "agent_purchase_disabled", details);
+    }
+
+    private static IResult ToolError(JsonElement? id, string code, object? details = null) =>
+        details is null
+            ? RpcOk(id, new { content = new[] { new { type = "text", text = code } }, isError = true })
+            : RpcOk(id, new { content = new[] { new { type = "text", text = JsonSerializer.Serialize(details) } }, structuredContent = details, isError = true });
 
     private static IResult RpcOk(JsonElement? id, object result) =>
         Results.Json(new Dictionary<string, object?> { ["jsonrpc"] = "2.0", ["id"] = id, ["result"] = result });

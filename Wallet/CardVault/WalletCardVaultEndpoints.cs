@@ -87,6 +87,20 @@ public static class WalletCardVaultEndpoints
             return saved.Card is null ? Results.BadRequest(new { status = "invalid_card" }) : Results.Ok(Masked(saved.Card));
         }).RequireRateLimiting("wallet-auth");
 
+        app.MapPatch("/api/wallet/vault/cards/{id}", async (string id, HttpContext ctx, IOptions<RePayOptions> options, ConversationStore db, CancellationToken ct) =>
+        {
+            ctx.Response.Headers.CacheControl = "no-store";
+            var owner = await OwnerAsync(ctx, options.Value, db, ct, csrf: true);
+            if (owner.Result is not null) return owner.Result;
+            JsonElement body;
+            try { body = await ctx.Request.ReadFromJsonAsync<JsonElement>(ct); }
+            catch (JsonException) { return Results.BadRequest(new { error = "invalid_agent_enabled" }); }
+            if (body.ValueKind != JsonValueKind.Object || !body.TryGetProperty("agentEnabled", out var flag) || flag.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                return Results.BadRequest(new { error = "invalid_agent_enabled" });
+            var card = await db.SetWalletVaultCardAgentEnabledAsync(owner.UserId!, id, flag.GetBoolean(), ct);
+            return card is null ? Results.NotFound() : Results.Ok(Masked(card));
+        }).RequireRateLimiting("wallet-auth");
+
         app.MapDelete("/api/wallet/vault/cards/{id}", async (string id, HttpContext ctx, IOptions<RePayOptions> options, ConversationStore db, CancellationToken ct) =>
         {
             ctx.Response.Headers.CacheControl = "no-store";
@@ -174,7 +188,7 @@ public static class WalletCardVaultEndpoints
 
     internal static object Masked(WalletVaultCard card) => new
     {
-        card.Id, card.Brand, card.Last4, card.ExpiryMonth, card.ExpiryYear
+        card.Id, card.Brand, card.Last4, card.ExpiryMonth, card.ExpiryYear, card.AgentEnabled
     };
 
     internal static bool WalletReady(HttpContext ctx, RePayOptions options, ConversationStore db) =>

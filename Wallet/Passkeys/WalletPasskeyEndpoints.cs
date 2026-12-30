@@ -56,7 +56,7 @@ public static class WalletPasskeyEndpoints
                 catch (JsonException) { return Results.BadRequest(new { error = "webauthn_invalid" }); }
             }
             var cardId = string.IsNullOrWhiteSpace(requestedCard) ? payment.CardId : requestedCard;
-            if (!await db.OwnsWalletVaultCardAsync(owner.UserId!, cardId, ct))
+            if (!await db.WalletVaultCardAgentEnabledAsync(owner.UserId!, cardId, ct))
                 return Results.Json(new { error = "card_not_allowed" }, statusCode: 400);
             var passkeys = ctx.RequestServices.GetService<WalletPasskeyService>();
             if (passkeys is null) return Results.StatusCode(503);

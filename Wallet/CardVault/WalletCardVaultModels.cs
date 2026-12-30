@@ -2,7 +2,7 @@ using System.Text.Json.Serialization;
 
 namespace RePay.WhatsAppPoc.Services;
 
-public sealed record WalletVaultCard(string Id, string Brand, string Last4, int ExpiryMonth, int ExpiryYear);
+public sealed record WalletVaultCard(string Id, string Brand, string Last4, int ExpiryMonth, int ExpiryYear, bool AgentEnabled = false);
 
 public sealed record WalletVaultPayment(
     string Id, string OwnerId, string CardId, string MerchantId, string MerchantName, string MerchantHost,
@@ -75,7 +75,7 @@ public static class WalletCardVaultRules
         value is { Length: >= 1 and <= 120 } && !value.Any(char.IsControl);
 
     public static bool ValidCvv(string? value, string? brand) =>
-        value is not null && (brand == "Amex" ? value.Length == 4 : value.Length is 3 or 4) && value.All(char.IsDigit);
+        value is not null && value.Length == (brand == "Amex" ? 4 : 3) && value.All(char.IsDigit);
 
     public static bool ValidCardholder(string? value) =>
         value is { Length: >= 1 and <= 80 } && !value.Any(char.IsControl);

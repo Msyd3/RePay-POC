@@ -463,7 +463,8 @@ public static partial class WalletEndpoints
             if(payment is not null)
             {
                 var passkeyRegistered=await db.HasWalletPasskeyAsync(owner.UserId,ct);
-                return Results.Ok(new{payment.Id,payment.MerchantId,payment.MerchantName,payment.MerchantHost,payment.AmountMinor,payment.Currency,payment.QuoteVersion,payment.Status,payment.ExpiresAt,cardId=payment.CardId,payment.Brand,payment.Last4,payment.PaymentReference,payment.ActionUrl,payment.FallbackUrl,payment.RequiresCvv,agentName=payment.AgentName,productName=payment.ProductName,passkeyRegistered});
+                var agentEnabled=await db.WalletVaultCardAgentEnabledAsync(owner.UserId,payment.CardId,ct);
+                return Results.Ok(new{payment.Id,payment.MerchantId,payment.MerchantName,payment.MerchantHost,payment.AmountMinor,payment.Currency,payment.QuoteVersion,payment.Status,payment.ExpiresAt,cardId=payment.CardId,payment.Brand,payment.Last4,payment.PaymentReference,payment.ActionUrl,payment.FallbackUrl,payment.RequiresCvv,agentName=payment.AgentName,productName=payment.ProductName,passkeyRegistered,agentEnabled});
             }
             if(!options.Value.WalletApprovalReadEnabled||WalletSecurity.IsSplitFrontend(ctx,options.Value))return Results.NotFound();
             var quote=await db.ReadWalletApprovalAsync(owner.UserId,id,DateTimeOffset.UtcNow,ct);
@@ -478,14 +479,13 @@ public static partial class WalletEndpoints
             {
                 var vault=ctx.RequestServices.GetService<WalletVaultPaymentService>();
                 if(vault is null)return Results.StatusCode(503);
-                if(!string.IsNullOrWhiteSpace(request.Cvv) && !WalletCardVaultRules.ValidCvv(request.Cvv,null))return Results.BadRequest(new{status="invalid_cvv"});
                 var current=await db.ReadWalletVaultPaymentAsync(owner.UserId,id,DateTimeOffset.UtcNow,ct);
                 if(current is not null && request.MerchantId==current.MerchantId && request.AmountMinor==current.AmountMinor && request.Currency==current.Currency && request.QuoteVersion==current.QuoteVersion && current.Status is "filled" or "failed" or "denied" or "expired" or "needs_customer_action" && request.Decision is "approve" or "deny")
                     return Results.Ok(new{current.Id,current.Status,current.PaymentReference,cardId=current.CardId,current.Brand,current.Last4,current.ActionUrl,current.FallbackUrl,current.RequiresCvv,reason=current.FailureReason});
                 if(request.Decision=="approve" && current?.Status is "pending" or "needs_cvv")
                 {
                     var chosen=string.IsNullOrWhiteSpace(request.CardId)?current.CardId:request.CardId;
-                    if(!await db.OwnsWalletVaultCardAsync(owner.UserId,chosen,ct))
+                    if(!await db.WalletVaultCardAgentEnabledAsync(owner.UserId,chosen,ct))
                         return Results.Json(new{error="card_not_allowed"},statusCode:400);
                     if(options.Value.WalletApprovalWebAuthnRequired)
                     {
@@ -495,8 +495,14 @@ public static partial class WalletEndpoints
                         if(passkeys is null || request.QuoteVersion is null || !await passkeys.VerifyApprovalAssertionAsync(owner.UserId,id,request.QuoteVersion,chosen,request.Webauthn.Value,ct))
                             return Results.Json(new{error="webauthn_invalid"},statusCode:400);
                     }
-                    if(!string.Equals(chosen,current.CardId,StringComparison.Ordinal) && !await db.SetWalletVaultPaymentCardAsync(owner.UserId,id,chosen,ct))
-                        return Results.Json(new{error="card_not_allowed"},statusCode:400);
+                    if(request.MerchantId==current.MerchantId && request.AmountMinor==current.AmountMinor && request.Currency==current.Currency && request.QuoteVersion==current.QuoteVersion)
+                    {
+                        if(!string.Equals(chosen,current.CardId,StringComparison.Ordinal) && !await db.SetWalletVaultPaymentCardAsync(owner.UserId,id,chosen,ct))
+                            return Results.Json(new{error="card_not_allowed"},statusCode:400);
+                        var chosenCard=(await db.ListWalletVaultCardsAsync(owner.UserId,ct)).FirstOrDefault(card=>card.Id==chosen);
+                        if(!WalletCardVaultRules.ValidCvv(request.Cvv,chosenCard?.Brand))
+                            return Results.BadRequest(new{status="invalid_cvv"});
+                    }
                 }
                 var filled=await vault.AcceptAsync(owner.UserId,id,request,request.Cvv,ct);
                 return filled is null?Results.Conflict():Results.Ok(new{filled.Id,filled.Status,filled.PaymentReference,cardId=filled.CardId,filled.Brand,filled.Last4,filled.ActionUrl,filled.FallbackUrl,filled.RequiresCvv,reason=filled.FailureReason});

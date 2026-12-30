@@ -13,13 +13,15 @@ public sealed partial class ConversationStore
                 id TEXT PRIMARY KEY, user_id TEXT NOT NULL, brand TEXT NOT NULL, last4 TEXT NOT NULL,
                 expiry_month INTEGER NOT NULL, expiry_year INTEGER NOT NULL,
                 wrapped_dek TEXT NOT NULL, dek_nonce TEXT NOT NULL, dek_tag TEXT NOT NULL,
-                nonce TEXT NOT NULL, ciphertext TEXT NOT NULL, tag TEXT NOT NULL, fingerprint TEXT, created_at TEXT NOT NULL
+                nonce TEXT NOT NULL, ciphertext TEXT NOT NULL, tag TEXT NOT NULL, fingerprint TEXT, created_at TEXT NOT NULL,
+                agent_enabled BOOLEAN NOT NULL DEFAULT FALSE
             )
             """;
         await cmd.ExecuteNonQueryAsync();
         cmd.CommandText = $"CREATE INDEX IF NOT EXISTS repay_wallet_vault_cards_owner ON {SchemaPrefix}repay_wallet_vault_cards(user_id)";
         await cmd.ExecuteNonQueryAsync();
         await EnsureCardFingerprintAsync(db);
+        await EnsureCardAgentEnabledAsync(db);
         cmd.CommandText = $"""
             CREATE TABLE IF NOT EXISTS {SchemaPrefix}repay_wallet_vault_payments (
                 id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, card_id TEXT NOT NULL, merchant_host TEXT NOT NULL,
@@ -84,7 +86,7 @@ public sealed partial class ConversationStore
         }
         await AppendWalletAuditAsync(db, tx, ownerId, "vault.card.saved", now, ct);
         await tx.CommitAsync(ct);
-        return (new WalletVaultCard(id, brand, last4, month, year), "saved");
+        return (new WalletVaultCard(id, brand, last4, month, year, false), "saved");
     }
 
     private async Task EnsureCardFingerprintAsync(DbConnection db)
@@ -131,16 +133,62 @@ public sealed partial class ConversationStore
     {
         await using var db = CreateConnection(); await db.OpenAsync(ct); await using var cmd = db.CreateCommand();
         cmd.CommandText = $"""
-            SELECT id,brand,last4,expiry_month,expiry_year FROM {SchemaPrefix}repay_wallet_vault_cards
+            SELECT id,brand,last4,expiry_month,expiry_year,agent_enabled FROM {SchemaPrefix}repay_wallet_vault_cards
             WHERE user_id=@owner ORDER BY created_at
             """;
         Add(cmd, "owner", ownerId);
         var cards = new List<WalletVaultCard>();
         await using var r = await cmd.ExecuteReaderAsync(ct);
         while (await r.ReadAsync(ct))
-            cards.Add(new WalletVaultCard(r.GetString(0), r.GetString(1), r.GetString(2), Convert.ToInt32(r.GetValue(3)), Convert.ToInt32(r.GetValue(4))));
+            cards.Add(new WalletVaultCard(r.GetString(0), r.GetString(1), r.GetString(2), Convert.ToInt32(r.GetValue(3)), Convert.ToInt32(r.GetValue(4)), AgentEnabled(r.GetValue(5))));
         return cards;
     }
+
+    public async Task<WalletVaultCard?> SetWalletVaultCardAgentEnabledAsync(string ownerId, string cardId, bool enabled, CancellationToken ct)
+    {
+        if (!WalletSecurity.IsOpaqueReviewId(cardId)) return null;
+        await using var db = CreateConnection(); await db.OpenAsync(ct); await using var cmd = db.CreateCommand();
+        cmd.CommandText = $"""
+            UPDATE {SchemaPrefix}repay_wallet_vault_cards
+            SET agent_enabled=@enabled
+            WHERE id=@id AND user_id=@owner
+            """;
+        Add(cmd, "id", cardId); Add(cmd, "owner", ownerId);
+        var flag = cmd.CreateParameter();
+        flag.ParameterName = "enabled";
+        flag.Value = enabled;
+        cmd.Parameters.Add(flag);
+        if (await cmd.ExecuteNonQueryAsync(ct) != 1) return null;
+        var cards = await ListWalletVaultCardsAsync(ownerId, ct);
+        return cards.FirstOrDefault(card => card.Id == cardId);
+    }
+
+    public async Task<bool> WalletVaultCardAgentEnabledAsync(string ownerId, string cardId, CancellationToken ct)
+    {
+        if (!WalletSecurity.IsOpaqueReviewId(cardId)) return false;
+        await using var db = CreateConnection(); await db.OpenAsync(ct); await using var cmd = db.CreateCommand();
+        cmd.CommandText = $"SELECT agent_enabled FROM {SchemaPrefix}repay_wallet_vault_cards WHERE id=@id AND user_id=@owner";
+        Add(cmd, "id", cardId); Add(cmd, "owner", ownerId);
+        var value = await cmd.ExecuteScalarAsync(ct);
+        return value is not null and not DBNull && AgentEnabled(value);
+    }
+
+    private async Task EnsureCardAgentEnabledAsync(DbConnection db)
+    {
+        try
+        {
+            await using var alter = db.CreateCommand();
+            alter.CommandText = $"ALTER TABLE {SchemaPrefix}repay_wallet_vault_cards ADD COLUMN IF NOT EXISTS agent_enabled BOOLEAN NOT NULL DEFAULT FALSE";
+            await alter.ExecuteNonQueryAsync();
+        }
+        catch (DbException) { }
+    }
+
+    private static bool AgentEnabled(object value) => value switch
+    {
+        bool flag => flag,
+        _ => Convert.ToInt32(value) != 0
+    };
 
     public async Task<bool> DeleteWalletVaultCardAsync(string ownerId, string cardId, DateTimeOffset now, CancellationToken ct)
     {
@@ -218,7 +266,7 @@ public sealed partial class ConversationStore
             || string.IsNullOrWhiteSpace(checkoutUrl)
             || currency != "SAR" || amountMinor is <= 0 or > 9007199254740991L)
             return null;
-        var cards = await ListWalletVaultCardsAsync(ownerId, ct);
+        var cards = (await ListWalletVaultCardsAsync(ownerId, ct)).Where(c => c.AgentEnabled).ToList();
         var card = string.IsNullOrWhiteSpace(cardId)
             ? cards.Count == 1 ? cards[0] : null
             : cards.FirstOrDefault(c => c.Id == cardId);
@@ -307,7 +355,7 @@ public sealed partial class ConversationStore
 
     public async Task<bool> SetWalletVaultPaymentCardAsync(string ownerId, string paymentId, string cardId, CancellationToken ct)
     {
-        if (!await OwnsWalletVaultCardAsync(ownerId, cardId, ct)) return false;
+        if (!await WalletVaultCardAgentEnabledAsync(ownerId, cardId, ct)) return false;
         await using var db = CreateConnection(); await db.OpenAsync(ct); await using var cmd = db.CreateCommand();
         cmd.CommandText = $"""
             UPDATE {SchemaPrefix}repay_wallet_vault_payments
