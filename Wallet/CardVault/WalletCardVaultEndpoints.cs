@@ -7,6 +7,36 @@ public static class WalletCardVaultEndpoints
 {
     public static void MapWalletCardVaultApi(this WebApplication app)
     {
+        app.MapGet("/api/wallet/payments", async (HttpContext ctx, IOptions<RePayOptions> options, ConversationStore db, CancellationToken ct) =>
+        {
+            ctx.Response.Headers.CacheControl = "no-store";
+            var owner = await OwnerAsync(ctx, options.Value, db, ct);
+            if (owner.Result is not null) return owner.Result;
+            var limit = 20;
+            if (ctx.Request.Query.TryGetValue("limit", out var limitRaw) && (!int.TryParse(limitRaw, out limit) || limit is < 1 or > 50))
+                return Results.BadRequest(new { error = "invalid_limit" });
+            string? cursorAt = null;
+            string? cursorId = null;
+            if (ctx.Request.Query.TryGetValue("cursor", out var cursorRaw) && !string.IsNullOrWhiteSpace(cursorRaw))
+            {
+                if (!TryCursor(cursorRaw.ToString(), out cursorAt, out cursorId))
+                    return Results.BadRequest(new { error = "invalid_cursor" });
+            }
+            var rows = await db.ListWalletVaultPaymentsAsync(owner.UserId!, limit + 1, cursorAt, cursorId, DateTimeOffset.UtcNow, ct);
+            var page = rows.Take(limit).Select(row => PaymentView(options.Value, row)).ToArray();
+            var next = rows.Count > limit ? Cursor(rows[limit - 1]) : null;
+            return Results.Ok(new { payments = page, nextCursor = next });
+        }).RequireRateLimiting("wallet-auth");
+
+        app.MapGet("/api/wallet/payments/{id}", async (string id, HttpContext ctx, IOptions<RePayOptions> options, ConversationStore db, CancellationToken ct) =>
+        {
+            ctx.Response.Headers.CacheControl = "no-store";
+            var owner = await OwnerAsync(ctx, options.Value, db, ct);
+            if (owner.Result is not null) return owner.Result;
+            var payment = await db.ReadWalletVaultPaymentHistoryAsync(owner.UserId!, id, DateTimeOffset.UtcNow, ct);
+            return payment is null ? Results.NotFound() : Results.Ok(PaymentView(options.Value, payment));
+        }).RequireRateLimiting("wallet-auth");
+
         app.MapGet("/api/wallet/vault/status", (HttpContext ctx, IOptions<RePayOptions> options, ConversationStore db) =>
         {
             ctx.Response.Headers.CacheControl = "no-store";
@@ -91,6 +121,55 @@ public static class WalletCardVaultEndpoints
             var grant = await db.CreateWalletAgentGrantAsync(owner.UserId!, DateTimeOffset.UtcNow, ct, label);
             return Results.Ok(new { grant, expiresInSeconds = (int)WalletCardVaultRules.AgentGrantLifetime.TotalSeconds });
         }).RequireRateLimiting("wallet-auth");
+    }
+
+    internal static object PaymentView(RePayOptions options, WalletVaultPayment payment)
+    {
+        var label = WalletPaymentReasons.Label(payment.FailureReason);
+        var pending = payment.Status is "pending" or "needs_cvv";
+        return new
+        {
+            id = payment.Id,
+            createdAt = payment.CreatedAt,
+            updatedAt = payment.UpdatedAt,
+            status = payment.Status,
+            failureReason = payment.FailureReason,
+            failureReasonLabel = label is null ? null : new { ar = label.Value.Ar, en = label.Value.En },
+            agentName = payment.AgentName,
+            agentVerified = payment.AgentVerified,
+            agentKey = payment.AgentKey,
+            merchantName = payment.MerchantName,
+            merchantHost = payment.MerchantHost,
+            productName = payment.ProductName,
+            amountMinor = payment.AmountMinor,
+            currency = payment.Currency,
+            cardBrand = payment.Brand,
+            cardLast4 = payment.Last4,
+            paymentReference = payment.PaymentReference,
+            approvalUrl = pending ? options.WalletBaseUrl.TrimEnd('/') + "/approval/" + payment.Id + "/" : null
+        };
+    }
+
+    private static string Cursor(WalletVaultPayment payment) =>
+        Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(payment.CreatedAt!.Value.ToUniversalTime().ToString("O") + "|" + payment.Id))
+            .TrimEnd('=').Replace('+', '-').Replace('/', '_');
+
+    private static bool TryCursor(string cursor, out string? createdAt, out string? id)
+    {
+        createdAt = null;
+        id = null;
+        try
+        {
+            var padded = cursor.Replace('-', '+').Replace('_', '/');
+            padded = padded.PadRight(padded.Length + (4 - padded.Length % 4) % 4, '=');
+            var raw = System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(padded));
+            var split = raw.LastIndexOf('|');
+            if (split <= 0) return false;
+            createdAt = raw[..split];
+            id = raw[(split + 1)..];
+            return DateTimeOffset.TryParse(createdAt, out _) && WalletSecurity.IsOpaqueReviewId(id);
+        }
+        catch (FormatException) { return false; }
     }
 
     internal static object Masked(WalletVaultCard card) => new

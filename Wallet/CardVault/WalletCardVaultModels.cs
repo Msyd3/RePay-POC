@@ -9,7 +9,22 @@ public sealed record WalletVaultPayment(
     string CheckoutUrl, long AmountMinor, string Currency, string QuoteVersion, string Status, DateTimeOffset ExpiresAt,
     string Brand, string Last4, string? PaymentReference, string? ActionUrl = null, bool? RequiresCvv = null,
     DateTimeOffset? ChallengeExpiresAt = null, string? FallbackUrl = null, string? AgentName = null, string? ProductName = null,
-    string? FailureReason = null);
+    string? FailureReason = null, bool AgentVerified = false, string? AgentKey = null,
+    DateTimeOffset? CreatedAt = null, DateTimeOffset? UpdatedAt = null);
+
+public static class WalletPaymentReasons
+{
+    public static (string Ar, string En)? Label(string? code) => code switch
+    {
+        "customer_denied" => ("رفض المستخدم الموافقة", "The user declined the approval"),
+        "card_removed" => ("حُذفت البطاقة", "The card was removed"),
+        "expired" => ("انتهت صلاحية الطلب", "The request expired"),
+        "checkout_form_not_found" => ("صفحة الدفع لا تحتوي على نموذج بطاقة", "The checkout page has no card form"),
+        "bank_declined" => ("رفض البنك العملية", "The bank declined the payment"),
+        "fill_error" => ("تعذر تعبئة بيانات الدفع", "Card details could not be filled"),
+        _ => null
+    };
+}
 
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 public sealed record WalletVaultCardInput(string? CardholderName, string? Number, int? ExpiryMonth, int? ExpiryYear, string? Expiry);

@@ -640,6 +640,60 @@ internal static class WalletCardVaultChecks
         }
         check(filled, "Headless session detects bank challenge completion and marks the payment filled");
 
+        using (var anonymous = new HttpRequestMessage(HttpMethod.Get, "/api/wallet/payments"))
+        {
+            anonymous.Headers.Host = "wallet.repay.sa";
+            using var response = await client.SendAsync(anonymous);
+            check(response.StatusCode == HttpStatusCode.Unauthorized, "Payment history requires a wallet session");
+        }
+        string newestId;
+        using (var history = WalletGet("/api/wallet/payments?limit=1", session))
+        using (var response = await client.SendAsync(history))
+        {
+            var body = await response.Content.ReadAsStringAsync();
+            var parsed = JsonDocument.Parse(body).RootElement;
+            check(response.IsSuccessStatusCode && parsed.GetProperty("payments").GetArrayLength() == 1 && parsed.GetProperty("nextCursor").GetString() is { Length: > 0 }, "Payment history returns the newest payment and a cursor");
+            var payment = parsed.GetProperty("payments")[0];
+            newestId = payment.GetProperty("id").GetString()!;
+            check(payment.TryGetProperty("createdAt", out _) && payment.TryGetProperty("updatedAt", out _) && payment.TryGetProperty("status", out _) && payment.TryGetProperty("merchantName", out _) && payment.TryGetProperty("amountMinor", out _) && payment.TryGetProperty("cardBrand", out _) && payment.TryGetProperty("cardLast4", out _) && payment.TryGetProperty("agentVerified", out _) && !body.Contains(Pan) && !body.Contains("expiry") && !body.Contains("expiryMonth"), "Payment history returns masked card fields and no expiry or PAN");
+        }
+        using (var next = WalletGet("/api/wallet/payments?limit=1&cursor=" + Uri.EscapeDataString(JsonDocument.Parse(await (await client.SendAsync(WalletGet("/api/wallet/payments?limit=1", session))).Content.ReadAsStringAsync()).RootElement.GetProperty("nextCursor").GetString()!), session))
+        using (var response = await client.SendAsync(next))
+        {
+            var parsed = JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement;
+            check(response.IsSuccessStatusCode && parsed.GetProperty("payments")[0].GetProperty("id").GetString() != newestId, "Payment history cursor returns the next older payment");
+        }
+        using (var detail = WalletGet("/api/wallet/payments/" + requestId, session))
+        using (var response = await client.SendAsync(detail))
+        {
+            var body = await response.Content.ReadAsStringAsync();
+            var payment = JsonDocument.Parse(body).RootElement;
+            check(response.IsSuccessStatusCode && payment.GetProperty("status").GetString() == "filled" && payment.GetProperty("paymentReference").GetString()!.StartsWith("pay_") && payment.GetProperty("approvalUrl").ValueKind == JsonValueKind.Null && !body.Contains(Pan) && !body.Contains("12/30"), "Payment detail returns a filled payment without card secrets");
+        }
+        using (var denied = WalletGet("/api/wallet/payments/" + denyPayId, session))
+        using (var response = await client.SendAsync(denied))
+        {
+            var payment = JsonDocument.Parse(await response.Content.ReadAsStringAsync()).RootElement;
+            check(response.IsSuccessStatusCode && payment.GetProperty("status").GetString() == "denied" && payment.GetProperty("failureReason").GetString() == "customer_denied" && payment.GetProperty("failureReasonLabel").GetProperty("ar").GetString() == "رفض المستخدم الموافقة" && payment.GetProperty("failureReasonLabel").GetProperty("en").GetString() == "The user declined the approval", "Payment detail returns the denial reason and Arabic and English labels");
+        }
+        using (var other = WalletGet("/api/wallet/payments/" + requestId, otherSession))
+        using (var response = await client.SendAsync(other))
+            check(response.StatusCode == HttpStatusCode.NotFound, "Another account cannot read a payment");
+        using (var otherList = WalletGet("/api/wallet/payments", otherSession))
+        using (var response = await client.SendAsync(otherList))
+        {
+            var body = await response.Content.ReadAsStringAsync();
+            check(response.IsSuccessStatusCode && !body.Contains(requestId) && !body.Contains(denyPayId), "Another account payment list does not include this owner's payments");
+        }
+        using (var split = new HttpRequestMessage(HttpMethod.Get, "/api/wallet/payments/" + requestId))
+        {
+            split.Headers.Host = "repay-whatsapp-gateway-xtnyng.tarout.app";
+            split.Headers.TryAddWithoutValidation("Origin", "https://wallet.repay.sa");
+            split.Headers.Authorization = new("Bearer", session);
+            using var response = await client.SendAsync(split);
+            check(response.IsSuccessStatusCode, "Payment detail works for the split wallet API host");
+        }
+
         var joined = string.Join('\n', logs.Lines);
         check(!joined.Contains(Pan) && !joined.Contains(PanDelete) && !joined.Contains(PanCvv) && !joined.Contains(PanOtp) && !joined.Contains(PanThree) && !joined.Contains(PanRace) && !joined.Contains(savedFingerprint) && !joined.Contains("739") && !joined.Contains("482913") && !joined.Contains("\"cvv\""), "Server logs never contain PAN, card fingerprint, CVV, or challenge codes");
         await app.StopAsync();
