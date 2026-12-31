@@ -22,6 +22,7 @@ internal sealed class PreparedCheckout : IAsyncDisposable
     public SemaphoreSlim DemoGate { get; } = new(1, 1);
     public ICDPSession? Cdp { get; set; }
     public int? LastStatus { get; set; }
+    public bool NoonCartVerified { get; set; }
 
     public async ValueTask DisposeAsync()
     {
@@ -324,22 +325,40 @@ internal static class ProductCheckoutBrowser
         var platform = MerchantCheckoutAdapters.DetectPlatform(page.Url, html);
         if (MerchantCheckoutAdapters.LooksBlocked(session.LastStatus, html))
             return Fail(session, platform, "merchant_unsupported", null);
-        var wall = Wall(page.Url, html);
+        var wall = await WallAsync(page, html);
         if (wall is not null && request.PreparedCheckoutOnly)
             return Fail(session, platform, "agent_checkout_unavailable", null);
         if (wall is not null) return await HandoffAsync(session, wall);
         if (request.PreparedCheckoutOnly && !MerchantCheckoutAdapters.AlreadyInCheckout(page.Url, html))
             return Fail(session, platform, "agent_checkout_unavailable", null);
+        var noonProduct = NoonCheckoutNavigation.IsSaudiProductPage(request.ProductUrl);
+        // Merchant sign-in can merge an old basket. If the sign-in handoff
+        // invalidated the prior cart proof, re-open and re-check it first.
+        if (noonProduct && !session.NoonCartVerified && !NoonCheckoutNavigation.IsSaudiProductPage(page.Url)
+            && !NoonCheckoutNavigation.IsCart(page.Url, request.ProductUrl))
+        {
+            await page.GotoAsync(NoonCheckoutNavigation.CartUrl(request.ProductUrl)!, new PageGotoOptions { WaitUntil = WaitUntilState.DOMContentLoaded });
+            html = await page.ContentAsync();
+            if (!NoonCheckoutNavigation.IsCart(page.Url, request.ProductUrl) || MerchantCheckoutAdapters.LooksBlocked(session.LastStatus, html))
+                return Fail(session, platform, "cart_failed", null);
+        }
         if (MerchantCheckoutAdapters.IsCartPage(page.Url) && !MerchantCheckoutAdapters.HasCardFields(html))
         {
+            if (noonProduct)
+            {
+                session.NoonCartVerified = await NoonCheckoutNavigation.VerifyCartAsync(page, request);
+                if (!session.NoonCartVerified) return Fail(session, platform, "cart_failed", null);
+            }
             if (MerchantCheckoutAdapters.LooksEmptyCart(page.Url, html))
                 return Fail(session, platform, "cart_failed", 0);
             await OpenCheckoutAsync(page, request.MerchantHost);
+            if (!MerchantCheckoutAdapters.HostAllowed(page.Url, request.MerchantHost)) return Fail(session, platform, "cart_failed", null);
             html = await page.ContentAsync();
-            wall = Wall(page.Url, html);
+            if (MerchantCheckoutAdapters.LooksBlocked(session.LastStatus, html)) return Fail(session, platform, "merchant_unsupported", null);
+            wall = await WallAsync(page, html);
             if (wall is not null) return await HandoffAsync(session, wall);
         }
-        else if (!MerchantCheckoutAdapters.AlreadyInCheckout(page.Url, html))
+        else if (NoonCheckoutNavigation.IsSaudiProductPage(page.Url) || !MerchantCheckoutAdapters.AlreadyInCheckout(page.Url, html))
         {
             if (MerchantCheckoutAdapters.LooksOutOfStock(html)) return Fail(session, platform, "out_of_stock", null);
             var options = MerchantCheckoutAdapters.RequiredOptions(html);
@@ -353,6 +372,8 @@ internal static class ProductCheckoutBrowser
             else if (MerchantCheckoutAdapters.VariantMissing(html, request.Variant))
                 return Fail(session, platform, "variant_not_found", null);
             var before = MerchantCheckoutAdapters.CartCount(html) ?? 0;
+            if (noonProduct && request.Quantity != 1)
+                return Fail(session, platform, "quantity_unsupported", null);
             if (!await AddToCartAsync(page, request))
                 return Fail(session, platform, "cart_failed", before);
             html = await page.ContentAsync();
@@ -360,12 +381,30 @@ internal static class ProductCheckoutBrowser
                 && MerchantCheckoutAdapters.RequiredOptions(html).Length > 0)
                 return new CheckoutPrepareResult("variant_required", Options: MerchantCheckoutAdapters.RequiredOptions(html));
             var after = MerchantCheckoutAdapters.CartCount(html);
-            if (after is not null && after <= before)
+            if (!noonProduct && after is not null && after <= before)
                 return Fail(session, platform, "cart_failed", after);
-            if (!MerchantCheckoutAdapters.AlreadyInCheckout(page.Url, html))
+            if (noonProduct)
+            {
+                // The SPA adds asynchronously, then exposes the View Cart link.
+                // Do not navigate to a guessed /checkout or trust a stale badge.
+                if (!NoonCheckoutNavigation.IsCart(page.Url, request.ProductUrl))
+                {
+                    var viewCart = page.GetByRole(AriaRole.Link, new() { Name = "View Cart", Exact = true });
+                    try { await viewCart.First.WaitForAsync(new LocatorWaitForOptions { Timeout = 5000 }); }
+                    catch (TimeoutException) { /* cart verification remains mandatory */ }
+                    if (!MerchantCheckoutAdapters.HostAllowed(page.Url, request.MerchantHost)) return Fail(session, platform, "cart_failed", null);
+                    await page.GotoAsync(NoonCheckoutNavigation.CartUrl(request.ProductUrl)!, new PageGotoOptions { WaitUntil = WaitUntilState.DOMContentLoaded });
+                }
+                session.NoonCartVerified = await NoonCheckoutNavigation.VerifyCartAsync(page, request);
+                if (!session.NoonCartVerified) return Fail(session, platform, "cart_failed", null);
                 await OpenCheckoutAsync(page, request.MerchantHost);
+            }
+            else if (!MerchantCheckoutAdapters.AlreadyInCheckout(page.Url, html))
+                await OpenCheckoutAsync(page, request.MerchantHost);
+            if (!MerchantCheckoutAdapters.HostAllowed(page.Url, request.MerchantHost)) return Fail(session, platform, "cart_failed", null);
             html = await page.ContentAsync();
-            wall = Wall(page.Url, html);
+            if (MerchantCheckoutAdapters.LooksBlocked(session.LastStatus, html)) return Fail(session, platform, "merchant_unsupported", null);
+            wall = await WallAsync(page, html);
             if (wall is not null) return await HandoffAsync(session, wall);
         }
         if (!MerchantCheckoutAdapters.HostAllowed(page.Url, request.MerchantHost))
@@ -374,6 +413,8 @@ internal static class ProductCheckoutBrowser
             return Fail(session, platform, "merchant_unsupported", null);
         if (MerchantCheckoutAdapters.LooksEmptyCart(page.Url, html) || !MerchantCheckoutAdapters.AlreadyInCheckout(page.Url, html))
             return Fail(session, platform, "cart_failed", MerchantCheckoutAdapters.CartCount(html));
+        if (noonProduct && !session.NoonCartVerified)
+            return Fail(session, platform, "cart_failed", null);
         var needsShipping = MerchantCheckoutAdapters.NeedsShipping(html);
         if (MerchantCheckoutAdapters.NeedsUnfilledCheckoutDetails(html))
         {
@@ -407,13 +448,20 @@ internal static class ProductCheckoutBrowser
 
     private static async Task<CheckoutPrepareResult> HandoffAsync(PreparedCheckout session, string reason)
     {
+        if (reason is "merchant_login_required" or "merchant_signup_required" or "merchant_verification_required")
+            session.NoonCartVerified = false;
         if (DemoStep(session) is { } step) session.DemoFields = await ReadDemoFieldsAsync(session, step);
         else { session.DemoFields = []; await StartScreencastAsync(session); }
         return new CheckoutPrepareResult(reason, CookiesJson: await ExportCookiesAsync(session));
     }
 
-    private static string? Wall(string url, string html)
+    private static async Task<string?> WallAsync(IPage page, string html)
     {
+        // A merchant may request email/phone first in a dialog, without URL
+        // navigation or a password input. Only a visible enabled field counts.
+        if (MerchantCheckoutAdapters.IsCartPage(page.Url) && await NoonCheckoutNavigation.IsLoginDialogAsync(page))
+            return "merchant_login_required";
+        var url = page.Url;
         if (MerchantCheckoutAdapters.LooksLikeSignupWall(url, html)) return "merchant_signup_required";
         if (MerchantCheckoutAdapters.LooksLikeLoginWall(url, html)) return "merchant_login_required";
         if (MerchantCheckoutAdapters.LooksLikeVerificationWall(html)) return "merchant_verification_required";
@@ -435,6 +483,18 @@ internal static class ProductCheckoutBrowser
             await page.GotoAsync(woo, new PageGotoOptions { WaitUntil = WaitUntilState.DOMContentLoaded });
             return true;
         }
+        if (NoonCheckoutNavigation.IsSaudiProductPage(page.Url))
+        {
+            var primary = page.GetByRole(AriaRole.Button, new() { NameRegex = new Regex(@"^\s*(?:add to cart|أضف إلى السلة|إضافة إلى السلة)\s*$", RegexOptions.IgnoreCase) });
+            try { await primary.First.WaitForAsync(new LocatorWaitForOptions { Timeout = 8000 }); }
+            catch (TimeoutException) { return false; }
+            var visible = new List<ILocator>();
+            foreach (var candidate in await primary.AllAsync())
+                if (await candidate.IsVisibleAsync() && await candidate.IsEnabledAsync()) visible.Add(candidate);
+            if (visible.Count != 1) return false;
+            await visible[0].ClickAsync();
+            return true;
+        }
         var add = await FirstVisibleAsync(page.Locator("button:has-text('Add to cart'), button:has-text('Add to bag'), button:has-text('Add to basket'), button:has-text('أضف إلى السلة'), button:has-text('إضافة إلى السلة'), button:has-text('اضافة للسلة'), button:has-text('أضف للسلة'), input[value='Add to cart' i], button[name='add'], input[name='add-to-cart'], salla-add-product-button, [data-add-to-cart], a:has-text('Add to cart'), [role='button']:has-text('Add to bag')"));
         if (add is null) return false;
         await add.ClickAsync();
@@ -444,6 +504,25 @@ internal static class ProductCheckoutBrowser
 
     private static async Task OpenCheckoutAsync(IPage page, string merchantHost)
     {
+        // Prefer the actual checkout action on a cart, not a recommendation,
+        // an arbitrary link, or a purchase/Pay button. Allow SPA hydration.
+        if (MerchantCheckoutAdapters.IsCartPage(page.Url))
+        {
+            var action = page.GetByRole(AriaRole.Button, new() { NameRegex = new Regex(@"^\s*(?:checkout|proceed to checkout|إتمام الطلب|إكمال الطلب|متابعة الدفع)\s*$", RegexOptions.IgnoreCase) });
+            if (await FirstVisibleAsync(action) is { } exact)
+            {
+                await exact.ClickAsync();
+                await page.WaitForLoadStateAsync(LoadState.DOMContentLoaded);
+                // Checkout may open a sign-in overlay without changing the URL.
+                // Short bounded wait, with no retry or guessed navigation.
+                if (MerchantCheckoutAdapters.IsCartPage(page.Url))
+                {
+                    try { await page.Locator(NoonCheckoutNavigation.LoginInput + ":visible").First.WaitForAsync(new LocatorWaitForOptions { Timeout = 4000 }); }
+                    catch (TimeoutException) { }
+                }
+                return;
+            }
+        }
         var checkout = await FirstVisibleAsync(page.Locator("a[href*='checkout'], button:has-text('Checkout'), button:has-text('Proceed to checkout'), button:has-text('إتمام الطلب'), button:has-text('إكمال الطلب'), button:has-text('متابعة الدفع'), a:has-text('إتمام الطلب'), a:has-text('إكمال الطلب'), a:has-text('Checkout'), [role='button']:has-text('Checkout')"));
         if (checkout is not null)
         {
@@ -451,7 +530,9 @@ internal static class ProductCheckoutBrowser
             await page.WaitForLoadStateAsync(LoadState.DOMContentLoaded);
             return;
         }
-        var origin = new Uri(page.Url).GetLeftPart(UriPartial.Authority);
+        var current = new Uri(page.Url);
+        if (current.IdnHost is "noon.com" or "www.noon.com") return;
+        var origin = current.GetLeftPart(UriPartial.Authority);
         await page.GotoAsync(origin + "/checkout", new PageGotoOptions { WaitUntil = WaitUntilState.DOMContentLoaded });
         if (!MerchantCheckoutAdapters.HostAllowed(page.Url, merchantHost))
             await page.GotoAsync(origin + "/cart", new PageGotoOptions { WaitUntil = WaitUntilState.DOMContentLoaded });
@@ -477,7 +558,7 @@ internal static class ProductCheckoutBrowser
         {
             var cookies = JsonSerializer.Deserialize<List<Cookie>>(cookiesJson);
             if (cookies is null) return;
-            await context.AddCookiesAsync(cookies.Where(c => c.Domain.TrimStart('.').EndsWith(merchantHost, StringComparison.OrdinalIgnoreCase) || merchantHost == "127.0.0.1"));
+            await context.AddCookiesAsync(cookies.Where(c => c.Domain.TrimStart('.').Equals(merchantHost, StringComparison.OrdinalIgnoreCase) || c.Domain.TrimStart('.').EndsWith("." + merchantHost, StringComparison.OrdinalIgnoreCase)));
         }
         catch (JsonException) { }
     }

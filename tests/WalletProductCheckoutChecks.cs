@@ -166,6 +166,20 @@ internal static class WalletProductCheckoutChecks
         CheckoutFillRequest Fill(string id, long amount = 9950) =>
             new(id, store.Address + "/sandbox/checkout", "127.0.0.1", amount, "SAR", "4242424242424242", 12, 2030, "Sandbox Test", null, RequiresPreparedSession: true);
 
+        const string noonProduct = "https://www.noon.com/saudi-en/lunch-bag/ZDC331E3C9B2864A0B0F3Z/p/?o=zdc331e3c9b2864a0b0f3z-1";
+        const string noonCartProduct = "https://www.noon.com/saudi-en/product/ZDC331E3C9B2864A0B0F3Z/p/?o=zdc331e3c9b2864a0b0f3z-1";
+        check(NoonCheckoutNavigation.CartUrl(noonProduct) == "https://www.noon.com/saudi-en/cart/", "Noon uses a locale-scoped cart, not a guessed root checkout");
+        check(NoonCheckoutNavigation.MatchesProduct(noonProduct, noonCartProduct), "Noon product identity survives the cart slug rewrite");
+        check(!NoonCheckoutNavigation.MatchesProduct(noonProduct, noonCartProduct.Replace("-1", "-2")), "A different Noon seller offer cannot be approved");
+        check(!NoonCheckoutNavigation.MatchesProduct(noonProduct, noonCartProduct.Replace("saudi-en", "saudi-ar")), "A different market route cannot be substituted");
+        check(NoonCheckoutNavigation.CartUrl(noonProduct.Replace("www.noon.com", "noon.com.evil.example")) is null, "Noon navigation cannot be triggered by lookalike hosts");
+        check(NoonCheckoutNavigation.CartUrl(noonProduct + "&o=another") is null, "Ambiguous offers are refused");
+        var modalId = Guid.NewGuid().ToString("N");
+        var modal = await filler.PrepareProductAsync(Prepare(modalId, "/sandbox/modal-product", false), default);
+        check(modal.Status == "merchant_login_required" && filler.FindHandoff(modalId) is { DemoStep: null }, "Checkout engine recognises a same-page delayed email/mobile login instead of failing the cart");
+        check(modal.TotalMinor is null, "Login dialog never produces a verified payment total");
+        await filler.CloseChallengeAsync(modalId);
+
         var preparedId = Guid.NewGuid().ToString("N");
         var prepared = await filler.PrepareProductAsync(Prepare(preparedId, "/sandbox/agent-handoff/" + store.Ticket, true), default);
         check(prepared.Status == "ready" && prepared.TotalMinor == 9950 && store.SandboxCartAdds == 0,
@@ -293,6 +307,17 @@ internal static class WalletProductCheckoutChecks
             <html><body><p>Order total SAR 99.50</p><form><input id="card-number"/><input name="cardExpiry"/><button type="submit">Pay</button></form></body></html>
             """, "text/html; charset=utf-8"));
         fixture.App.MapGet("/payment/no-form", () => Results.Content("<p>Total 99.50 SAR</p>", "text/html; charset=utf-8"));
+        fixture.App.MapGet("/sandbox/modal-product", () => Results.Content("""
+            <html><body><form method="post" action="/sandbox/modal-add"><button>Add To Cart</button></form></body></html>
+            """, "text/html"));
+        fixture.App.MapPost("/sandbox/modal-add", () => Results.Redirect("/sandbox/modal/cart"));
+        fixture.App.MapGet("/sandbox/modal/cart", () => Results.Content("""
+            <html><body><p>One item in the cart</p><button id="checkout">Checkout</button>
+            <div id="login" style="display:none"><form data-repay-demo-step="sign_in">
+            <label>Log in</label><input data-repay-demo-field="email" id="emailInput" type="text" placeholder="Please enter email or mobile number" /></form></div>
+            <script>document.getElementById('checkout').onclick = () => setTimeout(() => document.getElementById('login').style.display = 'block', 300);</script>
+            </body></html>
+            """, "text/html"));
         fixture.App.MapGet("/sandbox/product", () => Results.Content("""
             <html><body><h1>Test mug</h1><form action="/sandbox/cart" method="post"><button>Add to bag</button></form></body></html>
             """, "text/html"));
