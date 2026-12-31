@@ -297,12 +297,14 @@ public static class WalletMcpEndpoints
         payment.Status == "needs_customer_action" ? payment.FallbackUrl : null,
         payment.Status == "needs_customer_action"
             ? payment.FailureReason is "merchant_login_required" or "merchant_signup_required" or "merchant_verification_required" or "merchant_details_required"
-                ? "Send only actionUrl to the customer. Never collect credentials, verification codes, or personal details in chat. Sign in on the verified merchant page, then keep polling."
+                ? "Send actionUrl to the customer. If the customer needs an account, present merchantSiteUrl (when present) so they register on the selected merchant site, then return to actionUrl. Never collect credentials, verification codes, or personal details in chat. Keep polling."
                 : "send actionUrl to the customer in the chat so they can complete their bank's verification"
             : payment.FailureReason == "checkout_outcome_unknown" ? "The payment outcome is unknown. Do not initiate another purchase; verify the existing order with the merchant." : null,
         payment.ProductName,
         payment.FailureReason ?? (payment.Status == "denied" ? "customer_denied" : payment.Status == "expired" ? "expired" : payment.Status == "failed" ? "fill_error" : null),
-        TestMode: cfg.WalletCheckoutAllowLoopback && payment.RequiresPreparedSession && payment.MerchantHost == "127.0.0.1");
+        TestMode: cfg.WalletCheckoutAllowLoopback && payment.RequiresPreparedSession && payment.MerchantHost == "127.0.0.1",
+        MerchantSiteUrl: payment.Status == "needs_customer_action" && (payment.FailureReason is "merchant_login_required" or "merchant_signup_required")
+            ? WalletCardVaultRules.MerchantSiteUrl(payment.MerchantHost) : null);
 
     private static string? ReadClientName(JsonElement root)
     {

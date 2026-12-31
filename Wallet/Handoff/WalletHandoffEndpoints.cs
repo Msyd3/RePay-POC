@@ -25,6 +25,8 @@ public static class WalletHandoffEndpoints
                 merchantHost = payment.MerchantHost,
                 expiresAt = session.ExpiresAt,
                 demoStep = session.DemoStep,
+                demoFields = session.DemoFields,
+                merchantSiteUrl = session.DemoStep is null ? WalletCardVaultRules.MerchantSiteUrl(payment.MerchantHost) : null,
                 viewport = new { width = 390, height = 844 }
             });
         }).RequireRateLimiting("wallet-auth");
@@ -58,7 +60,7 @@ public static class WalletHandoffEndpoints
                 var body = await ctx.Request.ReadFromJsonAsync<JsonElement>(ct);
                 if (body.ValueKind != JsonValueKind.Object || body.EnumerateObject().Count() != 1
                     || !body.TryGetProperty("demoStep", out var step) || step.ValueKind != JsonValueKind.String
-                    || (step.GetString() != demoStep && !(demoStep == "sign_in" && step.GetString() == "create_account")))
+                    || step.GetString() != demoStep)
                     return Results.BadRequest(new { error = "invalid_demo_step" });
                 if (!await ProductCheckoutBrowser.AdvanceDemoAsync(id, step.GetString()!, ct))
                     return Results.Conflict(new { error = "demo_step_changed" });
@@ -69,7 +71,7 @@ public static class WalletHandoffEndpoints
                 var next = filler.FindHandoff(id);
                 if (next is null || payment.ActionUrl is null) return Results.NotFound();
                 await db.SetWalletPaymentHandoffAsync(owner.UserId!, id, prepared.Status, payment.ActionUrl, next.ExpiresAt, ct);
-                return Results.Ok(new { status = "needs_customer_action", reason = prepared.Status, demoStep = next.DemoStep });
+                return Results.Ok(new { status = "needs_customer_action", reason = prepared.Status, demoStep = next.DemoStep, demoFields = next.DemoFields, merchantSiteUrl = next.DemoStep is null ? WalletCardVaultRules.MerchantSiteUrl(payment.MerchantHost) : null });
             }
             if (prepared.Status != "ready")
             {

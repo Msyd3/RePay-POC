@@ -18,6 +18,7 @@ internal sealed class PreparedCheckout : IAsyncDisposable
     public CheckoutPrepareRequest? Request { get; set; }
     public string? LatestFrame { get; set; }
     public bool CardFillActive { get; set; }
+    public string[] DemoFields { get; set; } = [];
     public SemaphoreSlim DemoGate { get; } = new(1, 1);
     public ICDPSession? Cdp { get; set; }
     public int? LastStatus { get; set; }
@@ -207,6 +208,7 @@ internal static class ProductCheckoutBrowser
             MerchantHost = session.MerchantHost,
             ExpiresAt = session.ExpiresAt,
             DemoStep = DemoStep(session),
+            DemoFields = session.DemoFields.ToArray(),
             LatestFrame = session.LatestFrame,
             CardFillActive = session.CardFillActive,
             SendInputAsync = json => HandleInputAsync(session, json)
@@ -226,11 +228,31 @@ internal static class ProductCheckoutBrowser
         return current.AbsolutePath switch
         {
             "/sandbox/handoff/login" => "sign_in",
-            "/sandbox/handoff/signup" => "register",
             "/sandbox/handoff/verify" => "verify",
             "/sandbox/handoff/checkout" => "delivery",
             _ => null
         };
+    }
+
+    // Schema contains field identifiers only; labels/values are not taken
+    // from a site's HTML. Allowlisted demo keys vary with merchant fixtures.
+    private static async Task<string[]> ReadDemoFieldsAsync(PreparedCheckout session, string step)
+    {
+        var allowed = step switch
+        {
+            "sign_in" => new[] { "email", "phone" },
+            "verify" => new[] { "verification" },
+            "delivery" => new[] { "street", "city", "postal_code" },
+            _ => Array.Empty<string>()
+        };
+        var fields = new List<string>();
+        var scope = session.Page.Locator("form[data-repay-demo-step='" + step + "'] [data-repay-demo-field]");
+        foreach (var node in await scope.AllAsync())
+        {
+            var key = await node.GetAttributeAsync("data-repay-demo-field");
+            if (key is not null && allowed.Contains(key) && !fields.Contains(key)) fields.Add(key);
+        }
+        return fields.ToArray();
     }
 
     public static async Task<bool> AdvanceDemoAsync(string paymentId, string expectedStep, CancellationToken ct)
@@ -240,15 +262,21 @@ internal static class ProductCheckoutBrowser
         try
         {
             var previous = DemoStep(session);
-            if (previous != expectedStep && !(previous == "sign_in" && expectedStep == "create_account")) return false;
+            if (previous is null || previous != expectedStep) return false;
             var scope = session.Page.Locator("form[data-repay-demo-step='" + expectedStep + "']");
             if (await scope.CountAsync() != 1) return false;
-            if (expectedStep == "delivery")
+            // Re-read the allowed fixture field markers. Never accept actual
+            // credentials or personal data from the wallet/action body.
+            var fields = await ReadDemoFieldsAsync(session, expectedStep);
+            if (!fields.SequenceEqual(session.DemoFields)) return false;
+            foreach (var key in fields)
             {
-                // Fixed fake shipping information. There is no personal data
-                // vault, persistence or user-entered secret in this fixture.
-                await scope.Locator("input[name='street']").FillAsync("1 Demo Street");
-                await scope.Locator("input[name='city']").FillAsync("Demo City");
+                if (key is "email" or "phone" or "verification") continue; // simulated merchant-origin sign-in
+                var value = key switch { "street" => "1 Demo Street", "city" => "Demo City", "postal_code" => "00000", _ => null };
+                if (value is null) return false;
+                var field = scope.Locator("input[data-repay-demo-field='" + key + "']");
+                if (await field.CountAsync() != 1) return false;
+                await field.FillAsync(value);
             }
             var button = scope.Locator("button[type='submit']");
             if (await button.CountAsync() != 1) return false;
@@ -379,7 +407,8 @@ internal static class ProductCheckoutBrowser
 
     private static async Task<CheckoutPrepareResult> HandoffAsync(PreparedCheckout session, string reason)
     {
-        if (DemoStep(session) is null) await StartScreencastAsync(session);
+        if (DemoStep(session) is { } step) session.DemoFields = await ReadDemoFieldsAsync(session, step);
+        else { session.DemoFields = []; await StartScreencastAsync(session); }
         return new CheckoutPrepareResult(reason, CookiesJson: await ExportCookiesAsync(session));
     }
 

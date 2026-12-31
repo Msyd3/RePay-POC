@@ -58,7 +58,7 @@ public static class WalletCardSelection
 public sealed record AgentPaymentView(
     string RequestId, string Status, string? ApprovalUrl, string ApprovalId, string MerchantName,
     long AmountMinor, string Currency, string? Brand, string? Last4, string? PaymentReference, string? ActionUrl, string? FallbackUrl, string? CustomerInstruction,
-    string? ProductName, string? Reason, string? CheckoutMode = null, bool TestMode = false);
+    string? ProductName, string? Reason, string? CheckoutMode = null, bool TestMode = false, string? MerchantSiteUrl = null);
 
 public sealed record CheckoutFillRequest(string PaymentId, string CheckoutUrl, string MerchantHost, long AmountMinor, string Currency,
     string Pan, int ExpiryMonth, int ExpiryYear, string CardholderName, string? Cvv, long OverageCapMinor = 0, bool RequiresPreparedSession = false);
@@ -77,6 +77,7 @@ public sealed class ProductHandoffSession
     public required string MerchantHost { get; init; }
     public required DateTimeOffset ExpiresAt { get; init; }
     public string? DemoStep { get; init; }
+    public string[] DemoFields { get; init; } = [];
     public string? LatestFrame { get; set; }
     public bool CardFillActive { get; set; }
     public Func<string, Task>? SendInputAsync { get; init; }
@@ -137,6 +138,16 @@ public static class WalletCardVaultRules
         if (s.Length is 0 or > 253 || s.Contains(' ') || !s.Contains('.') || s.StartsWith('.') || s.EndsWith('.') || s.Contains(".."))
             return null;
         return s;
+    }
+
+    // A navigation link, never a credential-submission endpoint. Bind it to
+    // the checkout's canonical DNS host; never take a link from merchant text.
+    public static string? MerchantSiteUrl(string host)
+    {
+        if (Uri.CheckHostName(host) != UriHostNameType.Dns || !host.Contains('.')
+            || host.EndsWith(".test", StringComparison.OrdinalIgnoreCase)
+            || host.EndsWith(".local", StringComparison.OrdinalIgnoreCase)) return null;
+        return TryCheckoutUrl("https://" + host + "/", host, false, out var url) ? url : null;
     }
 
     public static bool TryCheckoutUrl(string? raw, string merchantHost, bool allowLoopback, out string url)
