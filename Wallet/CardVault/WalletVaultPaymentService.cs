@@ -210,6 +210,7 @@ public sealed class WalletVaultPaymentService(ConversationStore db, ICheckoutFil
     {
         "checkout_form_not_found" or "checkout_fields_missing" or "checkout_form_rejected" or "checkout_submit_missing" => "checkout_form_not_found",
         "amount_mismatch" => "amount_mismatch",
+        "checkout_outcome_unknown" => "checkout_outcome_unknown",
         "out_of_stock" => "out_of_stock",
         "variant_not_found" => "variant_not_found",
         "cart_failed" => "cart_failed",

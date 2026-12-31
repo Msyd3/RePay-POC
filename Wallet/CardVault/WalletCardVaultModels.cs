@@ -20,6 +20,7 @@ public static class WalletPaymentReasons
         "card_removed" => ("حُذفت البطاقة", "The card was removed"),
         "expired" => ("انتهت صلاحية الطلب", "The request expired"),
         "checkout_form_not_found" => ("صفحة الدفع لا تحتوي على نموذج بطاقة", "The checkout page has no card form"),
+        "checkout_outcome_unknown" => ("لم نتأكد من نتيجة الدفع، لا تعِد المحاولة قبل التحقق من المتجر", "Payment outcome is unknown; do not retry before verifying with the merchant"),
         "bank_declined" => ("رفض البنك العملية", "The bank declined the payment"),
         "fill_error" => ("تعذر تعبئة بيانات الدفع", "Card details could not be filled"),
         "merchant_login_required" => ("يلزم تسجيل الدخول إلى المتجر", "Sign in to the store to continue"),

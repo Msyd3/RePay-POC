@@ -124,7 +124,14 @@ public static class WalletMcpEndpoints
         {
             ["name"] = name,
             ["description"] = description,
-            ["inputSchema"] = schema
+            ["inputSchema"] = schema,
+            ["annotations"] = new
+            {
+                readOnlyHint = name != "repay_pay",
+                destructiveHint = name == "repay_pay",
+                openWorldHint = name is "search_products" or "repay_pay",
+                idempotentHint = name != "repay_pay"
+            }
         };
         if (uri is not null) tool["_meta"] = WalletMcpUi.ToolMeta(uri);
         return tool;
@@ -290,7 +297,7 @@ public static class WalletMcpEndpoints
             ? payment.FailureReason is "merchant_login_required" or "merchant_signup_required" or "merchant_verification_required" or "merchant_details_required"
                 ? "send actionUrl to the customer so they can sign in or enter the store checkout details, then keep polling"
                 : "send actionUrl to the customer in the chat so they can complete their bank's verification"
-            : null,
+            : payment.FailureReason == "checkout_outcome_unknown" ? "The payment outcome is unknown. Do not initiate another purchase; verify the existing order with the merchant." : null,
         payment.ProductName,
         payment.FailureReason ?? (payment.Status == "denied" ? "customer_denied" : payment.Status == "expired" ? "expired" : payment.Status == "failed" ? "fill_error" : null),
         TestMode: cfg.WalletCheckoutAllowLoopback && payment.RequiresPreparedSession && payment.MerchantHost == "127.0.0.1");

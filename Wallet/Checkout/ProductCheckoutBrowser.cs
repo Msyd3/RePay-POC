@@ -133,9 +133,25 @@ internal static class ProductCheckoutBrowser
             if (paymentForm.Value.Cvv is not null && !string.IsNullOrWhiteSpace(request.Cvv))
                 await paymentForm.Value.Cvv.FillAsync(request.Cvv);
             if (paymentForm.Value.Submit is null) return new CheckoutFillResult(false, "checkout_submit_missing");
-            await paymentForm.Value.Submit.ClickAsync();
-            await session.Page.WaitForLoadStateAsync(LoadState.DOMContentLoaded);
-            var classified = await ChromeCheckoutFiller.ClassifyAsync(session.Page, request.PaymentId, request.Pan);
+            // Click once. Navigation is already awaited by Playwright. An extra
+            // load-state wait can time out after the merchant received the order.
+            // Never reopen/retry a possibly submitted checkout.
+            CheckoutFillResult classified;
+            try
+            {
+                await paymentForm.Value.Submit.ClickAsync();
+                if (session.Request?.SandboxOnly == true)
+                    await session.Page.Locator("[data-payment-confirmation]").First.WaitForAsync(
+                        new LocatorWaitForOptions { Timeout = 5000 });
+                classified = await ChromeCheckoutFiller.ClassifyAsync(session.Page, request.PaymentId, request.Pan);
+            }
+            catch
+            {
+                try { classified = await ChromeCheckoutFiller.ClassifyAsync(session.Page, request.PaymentId, request.Pan); }
+                catch { classified = new CheckoutFillResult(false, "checkout_outcome_unknown"); }
+            }
+            if (classified.Status == "checkout_not_confirmed")
+                classified = new CheckoutFillResult(false, "checkout_outcome_unknown");
             if (classified.Status == "needs_customer_action")
             {
                 var token = ConversationStore.NewWalletToken();
@@ -149,8 +165,8 @@ internal static class ProductCheckoutBrowser
                 };
                 return classified with { LaunchToken = token };
             }
-            var cookies = await ExportCookiesAsync(session);
-            await CloseAsync(request.PaymentId);
+            // Cleanup must not overwrite an observed payment outcome.
+            try { await CloseAsync(request.PaymentId); } catch { }
             return classified with { Challenge = null };
         }
         finally

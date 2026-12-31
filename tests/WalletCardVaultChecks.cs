@@ -204,6 +204,16 @@ internal static class WalletCardVaultChecks
         {
             var body = await listed.Content.ReadAsStringAsync();
             check(listed.IsSuccessStatusCode && body.Contains("repay_pay") && body.Contains("list_saved_cards") && body.Contains("get_payment_status") && body.Contains("search_products") && body.Contains("cannot search the web yourself"), "MCP registers the payment tools");
+            var tools = JsonDocument.Parse(body).RootElement.GetProperty("result").GetProperty("tools");
+            foreach (var tool in tools.EnumerateArray())
+            {
+                var name = tool.GetProperty("name").GetString();
+                var hints = tool.GetProperty("annotations");
+                check(hints.GetProperty("readOnlyHint").GetBoolean() == (name != "repay_pay")
+                    && hints.GetProperty("destructiveHint").GetBoolean() == (name == "repay_pay")
+                    && hints.GetProperty("openWorldHint").GetBoolean() == (name is "search_products" or "repay_pay"),
+                    "MCP safety annotations match " + name);
+            }
             check(body.Contains("ui://repay/add-card") && body.Contains("ui://repay/confirm-payment") && body.Contains("ui://repay/payment-status") && body.Contains("openai/outputTemplate") && body.Contains("openai/widgetAccessible"), "MCP tools declare UI resource metadata");
         }
 

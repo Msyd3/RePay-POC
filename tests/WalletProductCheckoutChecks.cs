@@ -204,6 +204,15 @@ internal static class WalletProductCheckoutChecks
         await filler.CloseChallengeAsync(lost);
         var missing = await filler.FillAndSubmitAsync(Fill(lost), default);
         check(!missing.Completed && missing.Status == "checkout_session_expired" && store.SandboxSubmits == 2, "Lost session fails closed rather than starting another checkout");
+
+        var uncertain = Guid.NewGuid().ToString("N");
+        check((await filler.PrepareProductAsync(Prepare(uncertain, "/sandbox/uncertain", true), default)).Status == "ready", "Uncertain-outcome test prepares a synthetic checkout");
+        var unknown = await filler.FillAndSubmitAsync(Fill(uncertain), default);
+        check(!unknown.Completed && unknown.Status == "checkout_outcome_unknown" && store.SandboxUncertainSubmits == 1,
+            "A submitted checkout without confirmation is never reported as paid");
+        var unknownRetry = await filler.FillAndSubmitAsync(Fill(uncertain), default);
+        check(!unknownRetry.Completed && store.SandboxUncertainSubmits == 1,
+            "An uncertain outcome cannot trigger another form submission");
     }
 
     internal static async Task<SallaFixture> StartSallaFixtureAsync()
@@ -291,6 +300,16 @@ internal static class WalletProductCheckoutChecks
             fixture.SandboxSubmits++;
             return Results.Redirect("/sandbox/paid");
         });
+        fixture.App.MapGet("/sandbox/uncertain", () => Results.Content("""
+            <html><body><p>Order total SAR 99.50</p><form method="post" action="/sandbox/unknown">
+            <input name="cardnumber" autocomplete="cc-number" /><input name="expiry" autocomplete="cc-exp" />
+            <button type="submit">Pay</button></form></body></html>
+            """, "text/html"));
+        fixture.App.MapPost("/sandbox/unknown", () =>
+        {
+            fixture.SandboxUncertainSubmits++;
+            return Results.Content("<html><body>Processing your request</body></html>", "text/html");
+        });
         fixture.App.MapGet("/sandbox/paid", () => Results.Content("<html><body><main data-payment-confirmation='paid'>Order received (test)</main></body></html>", "text/html"));
         await fixture.App.StartAsync();
         fixture.Address = fixture.App.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single().TrimEnd('/');
@@ -305,6 +324,7 @@ internal static class WalletProductCheckoutChecks
         public string Ticket { get; } = Guid.NewGuid().ToString("N");
         public int SandboxCartAdds { get; set; }
         public int SandboxSubmits { get; set; }
+        public int SandboxUncertainSubmits { get; set; }
         public async ValueTask DisposeAsync() => await App.StopAsync();
     }
 
