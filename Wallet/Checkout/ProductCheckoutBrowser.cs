@@ -18,6 +18,8 @@ internal sealed class PreparedCheckout : IAsyncDisposable
     public CheckoutPrepareRequest? Request { get; set; }
     public string? LatestFrame { get; set; }
     public bool CardFillActive { get; set; }
+    public string[] DemoFields { get; set; } = [];
+    public SemaphoreSlim DemoGate { get; } = new(1, 1);
     public ICDPSession? Cdp { get; set; }
     public int? LastStatus { get; set; }
 
@@ -47,6 +49,21 @@ internal static class ProductCheckoutBrowser
             IsMobile = true,
             HasTouch = true
         });
+        if (request.SandboxOnly)
+        {
+            // The new automatic route is a fixture, never a live merchant browser.
+            // Prevent redirects/subresources from reaching another origin.
+            var origin = new Uri(request.ProductUrl).GetLeftPart(UriPartial.Authority);
+            await context.RouteAsync("**/*", async route =>
+            {
+                if (Uri.TryCreate(route.Request.Url, UriKind.Absolute, out var url)
+                    && url.Scheme == Uri.UriSchemeHttp && url.Host == "127.0.0.1"
+                    && url.GetLeftPart(UriPartial.Authority) == origin)
+                    await route.ContinueAsync();
+                else
+                    await route.AbortAsync();
+            });
+        }
         await RestoreCookiesAsync(context, request.CookiesJson, request.MerchantHost);
         var page = await context.NewPageAsync();
         page.SetDefaultTimeout(15000);
@@ -91,6 +108,13 @@ internal static class ProductCheckoutBrowser
     {
         if (!Sessions.TryGetValue(request.PaymentId, out var session))
             return new CheckoutFillResult(false, "checkout_form_not_found");
+        if (session.ExpiresAt <= DateTimeOffset.UtcNow)
+        {
+            await CloseAsync(request.PaymentId);
+            return new CheckoutFillResult(false, "checkout_session_expired");
+        }
+        if (session.Request?.SandboxOnly == true && request.Pan is not ("4000000000000002" or "4242424242424242"))
+            return new CheckoutFillResult(false, "sandbox_test_card_required");
         session.CardFillActive = true;
         try
         {
@@ -111,9 +135,25 @@ internal static class ProductCheckoutBrowser
             if (paymentForm.Value.Cvv is not null && !string.IsNullOrWhiteSpace(request.Cvv))
                 await paymentForm.Value.Cvv.FillAsync(request.Cvv);
             if (paymentForm.Value.Submit is null) return new CheckoutFillResult(false, "checkout_submit_missing");
-            await paymentForm.Value.Submit.ClickAsync();
-            await session.Page.WaitForLoadStateAsync(LoadState.DOMContentLoaded);
-            var classified = await ChromeCheckoutFiller.ClassifyAsync(session.Page, request.PaymentId, request.Pan);
+            // Click once. Navigation is already awaited by Playwright. An extra
+            // load-state wait can time out after the merchant received the order.
+            // Never reopen/retry a possibly submitted checkout.
+            CheckoutFillResult classified;
+            try
+            {
+                await paymentForm.Value.Submit.ClickAsync();
+                if (session.Request?.SandboxOnly == true)
+                    await session.Page.Locator("[data-payment-confirmation]").First.WaitForAsync(
+                        new LocatorWaitForOptions { Timeout = 5000 });
+                classified = await ChromeCheckoutFiller.ClassifyAsync(session.Page, request.PaymentId, request.Pan);
+            }
+            catch
+            {
+                try { classified = await ChromeCheckoutFiller.ClassifyAsync(session.Page, request.PaymentId, request.Pan); }
+                catch { classified = new CheckoutFillResult(false, "checkout_outcome_unknown"); }
+            }
+            if (classified.Status == "checkout_not_confirmed")
+                classified = new CheckoutFillResult(false, "checkout_outcome_unknown");
             if (classified.Status == "needs_customer_action")
             {
                 var token = ConversationStore.NewWalletToken();
@@ -127,8 +167,8 @@ internal static class ProductCheckoutBrowser
                 };
                 return classified with { LaunchToken = token };
             }
-            var cookies = await ExportCookiesAsync(session);
-            await CloseAsync(request.PaymentId);
+            // Cleanup must not overwrite an observed payment outcome.
+            try { await CloseAsync(request.PaymentId); } catch { }
             return classified with { Challenge = null };
         }
         finally
@@ -167,10 +207,83 @@ internal static class ProductCheckoutBrowser
             OwnerId = session.OwnerId,
             MerchantHost = session.MerchantHost,
             ExpiresAt = session.ExpiresAt,
+            DemoStep = DemoStep(session),
+            DemoFields = session.DemoFields.ToArray(),
             LatestFrame = session.LatestFrame,
             CardFillActive = session.CardFillActive,
             SendInputAsync = json => HandleInputAsync(session, json)
         };
+    }
+
+    // Only the isolated synthetic fixture can use a typed-step sheet. No
+    // third-party password/OTP/address is accepted by this endpoint.
+    private static string? DemoStep(PreparedCheckout session)
+    {
+        if (session.Request?.SandboxOnly != true || session.CardFillActive
+            || session.ExpiresAt <= DateTimeOffset.UtcNow
+            || !Uri.TryCreate(session.Page.Url, UriKind.Absolute, out var current)
+            || current.Scheme != "http" || current.Host != "127.0.0.1"
+            || current.GetLeftPart(UriPartial.Authority) != new Uri(session.Request.ProductUrl).GetLeftPart(UriPartial.Authority))
+            return null;
+        return current.AbsolutePath switch
+        {
+            "/sandbox/handoff/login" => "sign_in",
+            "/sandbox/handoff/verify" => "verify",
+            "/sandbox/handoff/checkout" => "delivery",
+            _ => null
+        };
+    }
+
+    // Schema contains field identifiers only; labels/values are not taken
+    // from a site's HTML. Allowlisted demo keys vary with merchant fixtures.
+    private static async Task<string[]> ReadDemoFieldsAsync(PreparedCheckout session, string step)
+    {
+        var allowed = step switch
+        {
+            "sign_in" => new[] { "email", "phone" },
+            "verify" => new[] { "verification" },
+            "delivery" => new[] { "street", "city", "postal_code" },
+            _ => Array.Empty<string>()
+        };
+        var fields = new List<string>();
+        var scope = session.Page.Locator("form[data-repay-demo-step='" + step + "'] [data-repay-demo-field]");
+        foreach (var node in await scope.AllAsync())
+        {
+            var key = await node.GetAttributeAsync("data-repay-demo-field");
+            if (key is not null && allowed.Contains(key) && !fields.Contains(key)) fields.Add(key);
+        }
+        return fields.ToArray();
+    }
+
+    public static async Task<bool> AdvanceDemoAsync(string paymentId, string expectedStep, CancellationToken ct)
+    {
+        if (!Sessions.TryGetValue(paymentId, out var session)) return false;
+        await session.DemoGate.WaitAsync(ct);
+        try
+        {
+            var previous = DemoStep(session);
+            if (previous is null || previous != expectedStep) return false;
+            var scope = session.Page.Locator("form[data-repay-demo-step='" + expectedStep + "']");
+            if (await scope.CountAsync() != 1) return false;
+            // Re-read the allowed fixture field markers. Never accept actual
+            // credentials or personal data from the wallet/action body.
+            var fields = await ReadDemoFieldsAsync(session, expectedStep);
+            if (!fields.SequenceEqual(session.DemoFields)) return false;
+            foreach (var key in fields)
+            {
+                if (key is "email" or "phone" or "verification") continue; // simulated merchant-origin sign-in
+                var value = key switch { "street" => "1 Demo Street", "city" => "Demo City", "postal_code" => "00000", _ => null };
+                if (value is null) return false;
+                var field = scope.Locator("input[data-repay-demo-field='" + key + "']");
+                if (await field.CountAsync() != 1) return false;
+                await field.FillAsync(value);
+            }
+            var button = scope.Locator("button[type='submit']");
+            if (await button.CountAsync() != 1) return false;
+            await button.ClickAsync();
+            return DemoStep(session) != previous;
+        }
+        finally { session.DemoGate.Release(); }
     }
 
     public static async Task StartScreencastAsync(PreparedCheckout session)
@@ -212,7 +325,11 @@ internal static class ProductCheckoutBrowser
         if (MerchantCheckoutAdapters.LooksBlocked(session.LastStatus, html))
             return Fail(session, platform, "merchant_unsupported", null);
         var wall = Wall(page.Url, html);
+        if (wall is not null && request.PreparedCheckoutOnly)
+            return Fail(session, platform, "agent_checkout_unavailable", null);
         if (wall is not null) return await HandoffAsync(session, wall);
+        if (request.PreparedCheckoutOnly && !MerchantCheckoutAdapters.AlreadyInCheckout(page.Url, html))
+            return Fail(session, platform, "agent_checkout_unavailable", null);
         if (MerchantCheckoutAdapters.IsCartPage(page.Url) && !MerchantCheckoutAdapters.HasCardFields(html))
         {
             if (MerchantCheckoutAdapters.LooksEmptyCart(page.Url, html))
@@ -259,7 +376,10 @@ internal static class ProductCheckoutBrowser
             return Fail(session, platform, "cart_failed", MerchantCheckoutAdapters.CartCount(html));
         var needsShipping = MerchantCheckoutAdapters.NeedsShipping(html);
         if (MerchantCheckoutAdapters.NeedsUnfilledCheckoutDetails(html))
+        {
+            if (request.PreparedCheckoutOnly) return Fail(session, platform, "agent_checkout_unavailable", null);
             return await HandoffAsync(session, "merchant_details_required");
+        }
         html = await page.ContentAsync();
         var form = await FindPaymentFormOnAsync(page);
         if (form is null || form.Value.Submit is null)
@@ -267,7 +387,9 @@ internal static class ProductCheckoutBrowser
         var total = MerchantCheckoutAdapters.ReadVerifiedCheckoutTotalMinor(html);
         if (total is null or <= 0)
             return Fail(session, platform, "amount_unavailable", null);
-        if (total is { } amount && !MerchantCheckoutAdapters.AmountAllowed(request.AmountMinor, amount, request.OverageCapMinor))
+        if (total is { } amount && (request.PreparedCheckoutOnly
+                ? amount != request.AmountMinor
+                : !MerchantCheckoutAdapters.AmountAllowed(request.AmountMinor, amount, request.OverageCapMinor)))
             return new CheckoutPrepareResult("amount_mismatch", amount, await ExportCookiesAsync(session), needsShipping);
         var cookies = await ExportCookiesAsync(session);
         Log(session, platform, MerchantCheckoutAdapters.CartCount(html), "ready");
@@ -281,11 +403,12 @@ internal static class ProductCheckoutBrowser
     }
 
     private static void Log(PreparedCheckout session, string platform, int? cart, string result) =>
-        Console.WriteLine($"checkout-step platform={platform} url={session.Page.Url} cart={cart?.ToString() ?? "unknown"} result={result}");
+        Console.WriteLine($"checkout-step platform={platform} merchant={session.MerchantHost} cart={cart?.ToString() ?? "unknown"} result={result}");
 
     private static async Task<CheckoutPrepareResult> HandoffAsync(PreparedCheckout session, string reason)
     {
-        await StartScreencastAsync(session);
+        if (DemoStep(session) is { } step) session.DemoFields = await ReadDemoFieldsAsync(session, step);
+        else { session.DemoFields = []; await StartScreencastAsync(session); }
         return new CheckoutPrepareResult(reason, CookiesJson: await ExportCookiesAsync(session));
     }
 
@@ -361,7 +484,7 @@ internal static class ProductCheckoutBrowser
 
     private static async Task HandleInputAsync(PreparedCheckout session, string json)
     {
-        if (session.CardFillActive) return;
+        if (session.CardFillActive || DemoStep(session) is not null) return;
         if (!MerchantCheckoutAdapters.HostAllowed(session.Page.Url, session.MerchantHost))
         {
             if (session.Request is not null)

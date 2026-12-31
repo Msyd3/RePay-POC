@@ -155,7 +155,90 @@ internal static class WalletProductCheckoutChecks
         await app.StopAsync();
     }
 
-    private static async Task<SallaFixture> StartSallaFixtureAsync()
+    // Only local fake merchant routes and a published processor test number.
+    // The cookie proves the cart session was preserved through payment.
+    public static async Task RunSandboxRoutesAsync(Action<bool, string> check)
+    {
+        await using var store = await StartSallaFixtureAsync();
+        await using var filler = new CompositeCheckoutFiller(Options.Create(new RePayOptions { WalletCheckoutAllowLoopback = true }), Microsoft.Extensions.Logging.Abstractions.NullLogger<CompositeCheckoutFiller>.Instance);
+        CheckoutPrepareRequest Prepare(string id, string path, bool agent) =>
+            new(id, "synthetic-owner", store.Address + path, "127.0.0.1", 1, null, null, 9950, 0, null, agent, true);
+        CheckoutFillRequest Fill(string id, long amount = 9950) =>
+            new(id, store.Address + "/sandbox/checkout", "127.0.0.1", amount, "SAR", "4242424242424242", 12, 2030, "Sandbox Test", null, RequiresPreparedSession: true);
+
+        var preparedId = Guid.NewGuid().ToString("N");
+        var prepared = await filler.PrepareProductAsync(Prepare(preparedId, "/sandbox/agent-handoff/" + store.Ticket, true), default);
+        check(prepared.Status == "ready" && prepared.TotalMinor == 9950 && store.SandboxCartAdds == 0,
+            "Agent checkout: transferable synthetic session needs no repeated cart step");
+        var approvedId = Guid.NewGuid().ToString("N");
+        ProductCheckoutBrowser.Bind(preparedId, approvedId);
+        var paid = await filler.FillAndSubmitAsync(Fill(approvedId), default);
+        check(paid.Completed && store.SandboxSubmits == 1,
+            "Agent checkout: preserved cookie reaches synthetic payment confirmation");
+        var replay = await filler.FillAndSubmitAsync(Fill(approvedId), default);
+        check(!replay.Completed && store.SandboxSubmits == 1, "Prepared checkout never reopens after its session is consumed");
+
+        var unavailable = Guid.NewGuid().ToString("N");
+        var unusable = await filler.PrepareProductAsync(Prepare(unavailable, "/sandbox/product", true), default);
+        check(unusable.Status == "agent_checkout_unavailable" && store.SandboxCartAdds == 0,
+            "Absent agent checkout does not silently add products or submit payment");
+        await filler.CloseChallengeAsync(unavailable);
+        var fallback = Guid.NewGuid().ToString("N");
+        var cart = await filler.PrepareProductAsync(Prepare(fallback, "/sandbox/product", false), default);
+        check(cart.Status == "ready" && cart.TotalMinor == 9950 && store.SandboxCartAdds == 1,
+            "RePay fallback: internally prepares cart and verifies final total");
+        var fallbackApproved = Guid.NewGuid().ToString("N");
+        ProductCheckoutBrowser.Bind(fallback, fallbackApproved);
+        var fallbackPaid = await filler.FillAndSubmitAsync(Fill(fallbackApproved), default);
+        check(fallbackPaid.Completed && store.SandboxSubmits == 2,
+            "RePay fallback: same internal session reaches synthetic payment confirmation");
+
+        var mismatch = Guid.NewGuid().ToString("N");
+        check((await filler.PrepareProductAsync(Prepare(mismatch, "/sandbox/product", false), default)).Status == "ready", "Mismatch test prepares fresh synthetic cart");
+        var refused = await filler.FillAndSubmitAsync(Fill(mismatch, 9900), default);
+        check(!refused.Completed && refused.Status == "amount_mismatch" && store.SandboxSubmits == 2, "Total mismatch blocks submission");
+        await filler.CloseChallengeAsync(mismatch);
+
+        var lost = Guid.NewGuid().ToString("N");
+        check((await filler.PrepareProductAsync(Prepare(lost, "/sandbox/product", false), default)).Status == "ready", "Lost-session test prepares a cart");
+        await filler.CloseChallengeAsync(lost);
+        var missing = await filler.FillAndSubmitAsync(Fill(lost), default);
+        check(!missing.Completed && missing.Status == "checkout_session_expired" && store.SandboxSubmits == 2, "Lost session fails closed rather than starting another checkout");
+
+        var demo = Guid.NewGuid().ToString("N");
+        check((await filler.PrepareProductAsync(Prepare(demo, "/sandbox/handoff/login", false), default)).Status == "merchant_login_required"
+            && filler.FindHandoff(demo)?.DemoStep == "sign_in", "Synthetic checkout requests a compact sign-in step");
+        check(!await ProductCheckoutBrowser.AdvanceDemoAsync(demo, "verify", default), "Out-of-order demo step is refused");
+        check(!await ProductCheckoutBrowser.AdvanceDemoAsync(demo, "create_account", default), "Account creation is not a RePay demo action");
+        check(filler.FindHandoff(demo)?.DemoFields.SequenceEqual(new[] { "email" }) == true, "Login schema requests only the merchant's email field");
+        check(await ProductCheckoutBrowser.AdvanceDemoAsync(demo, "sign_in", default)
+            && (await ProductCheckoutBrowser.ResumeAsync(demo, default)).Status == "merchant_verification_required"
+            && filler.FindHandoff(demo)?.DemoStep == "verify" && filler.FindHandoff(demo)?.DemoFields.SequenceEqual(new[] { "verification" }) == true, "Demo sign-in progresses to verification without a stored password");
+        check(await ProductCheckoutBrowser.AdvanceDemoAsync(demo, "verify", default)
+            && (await ProductCheckoutBrowser.ResumeAsync(demo, default)).Status == "merchant_details_required"
+            && filler.FindHandoff(demo)?.DemoStep == "delivery" && filler.FindHandoff(demo)?.DemoFields.SequenceEqual(new[] { "street", "city", "postal_code" }) == true, "Demo verification progresses to delivery without a stored OTP");
+        check(await ProductCheckoutBrowser.AdvanceDemoAsync(demo, "delivery", default)
+            && (await ProductCheckoutBrowser.ResumeAsync(demo, default)).Status == "ready", "Fixed fake delivery data reaches the checkout without persisting personal data");
+        await filler.CloseChallengeAsync(demo);
+        var phoneDemo = Guid.NewGuid().ToString("N");
+        check((await filler.PrepareProductAsync(Prepare(phoneDemo, "/sandbox/handoff/login?phone=1", false), default)).Status == "merchant_login_required"
+            && filler.FindHandoff(phoneDemo)?.DemoFields.SequenceEqual(new[] { "phone" }) == true, "A second merchant schema requests phone instead of email");
+        await filler.CloseChallengeAsync(phoneDemo);
+        check(WalletCardVaultRules.MerchantSiteUrl("shop.example") == "https://shop.example/"
+            && WalletCardVaultRules.MerchantSiteUrl("127.0.0.1") is null
+            && WalletCardVaultRules.MerchantSiteUrl("demo.example.test") is null, "Merchant navigation is bound to DNS host and excludes demo or IPs");
+
+        var uncertain = Guid.NewGuid().ToString("N");
+        check((await filler.PrepareProductAsync(Prepare(uncertain, "/sandbox/uncertain", true), default)).Status == "ready", "Uncertain-outcome test prepares a synthetic checkout");
+        var unknown = await filler.FillAndSubmitAsync(Fill(uncertain), default);
+        check(!unknown.Completed && unknown.Status == "checkout_outcome_unknown" && store.SandboxUncertainSubmits == 1,
+            "A submitted checkout without confirmation is never reported as paid");
+        var unknownRetry = await filler.FillAndSubmitAsync(Fill(uncertain), default);
+        check(!unknownRetry.Completed && store.SandboxUncertainSubmits == 1,
+            "An uncertain outcome cannot trigger another form submission");
+    }
+
+    internal static async Task<SallaFixture> StartSallaFixtureAsync()
     {
         var fixture = new SallaFixture();
         var builder = WebApplication.CreateBuilder();
@@ -210,16 +293,83 @@ internal static class WalletProductCheckoutChecks
             <html><body><p>Order total SAR 99.50</p><form><input id="card-number"/><input name="cardExpiry"/><button type="submit">Pay</button></form></body></html>
             """, "text/html; charset=utf-8"));
         fixture.App.MapGet("/payment/no-form", () => Results.Content("<p>Total 99.50 SAR</p>", "text/html; charset=utf-8"));
+        fixture.App.MapGet("/sandbox/product", () => Results.Content("""
+            <html><body><h1>Test mug</h1><form action="/sandbox/cart" method="post"><button>Add to bag</button></form></body></html>
+            """, "text/html"));
+        fixture.App.MapPost("/sandbox/cart", (HttpContext ctx) =>
+        {
+            fixture.SandboxCartAdds++;
+            ctx.Response.Cookies.Append("fixture_cart", fixture.Ticket, new CookieOptions { HttpOnly = true, Path = "/sandbox" });
+            return Results.Redirect("/sandbox/checkout");
+        });
+        fixture.App.MapGet("/sandbox/agent-handoff/{ticket}", (HttpContext ctx, string ticket) =>
+        {
+            if (ticket != fixture.Ticket) return Results.NotFound();
+            ctx.Response.Cookies.Append("fixture_cart", fixture.Ticket, new CookieOptions { HttpOnly = true, Path = "/sandbox" });
+            return Results.Redirect("/sandbox/checkout");
+        });
+        fixture.App.MapGet("/sandbox/checkout", (HttpContext ctx) => ctx.Request.Cookies["fixture_cart"] == fixture.Ticket
+            ? Results.Content("""
+              <html><body><p>Order total SAR 99.50</p><form method="post" action="/sandbox/pay">
+              <input name="cardnumber" autocomplete="cc-number" /><input name="expiry" autocomplete="cc-exp" />
+              <button type="submit">Pay</button></form></body></html>
+              """, "text/html")
+            : Results.Content("<html><body><p>Cart is empty</p></body></html>", "text/html"));
+        fixture.App.MapPost("/sandbox/pay", async (HttpContext ctx) =>
+        {
+            if (ctx.Request.Cookies["fixture_cart"] != fixture.Ticket) return Results.BadRequest();
+            var fields = await ctx.Request.ReadFormAsync();
+            if (fields["cardnumber"] != "4242424242424242" && fields["cardnumber"] != "4000000000000002") return Results.BadRequest();
+            fixture.SandboxSubmits++;
+            return Results.Redirect("/sandbox/paid");
+        });
+        fixture.App.MapGet("/sandbox/handoff/login", (HttpContext ctx) => Results.Content(
+            ctx.Request.Query.ContainsKey("phone")
+            ? """<form data-repay-demo-step="sign_in" method="post" action="/sandbox/handoff/login"><span data-repay-demo-field="phone">Demo phone</span><button type="submit">Use test sign-in</button></form>"""
+            : """<form data-repay-demo-step="sign_in" method="post" action="/sandbox/handoff/login"><span data-repay-demo-field="email">Demo email</span><button type="submit">Use test sign-in</button></form>""", "text/html"));
+        fixture.App.MapPost("/sandbox/handoff/login", () => Results.Redirect("/sandbox/handoff/verify"));
+        fixture.App.MapGet("/sandbox/handoff/verify", () => Results.Content("""
+            <p>One-time verification (test)</p><form data-repay-demo-step="verify" method="post" action="/sandbox/handoff/verify"><span data-repay-demo-field="verification">Demo verification</span>
+            <button type="submit">Verify demo</button></form>
+            """, "text/html"));
+        fixture.App.MapPost("/sandbox/handoff/verify", () => Results.Redirect("/sandbox/handoff/checkout"));
+        fixture.App.MapGet("/sandbox/handoff/checkout", () => Results.Content("""
+            <p>Shipping address</p><form data-repay-demo-step="delivery" method="post" action="/sandbox/handoff/checkout">
+            <input name="street" data-repay-demo-field="street" required /><input name="city" data-repay-demo-field="city" required /><input name="postal_code" data-repay-demo-field="postal_code" required /><button type="submit">Continue</button></form>
+            <form><input autocomplete="cc-number" /><input autocomplete="cc-exp" /><button type="submit">Pay</button></form>
+            """, "text/html"));
+        fixture.App.MapPost("/sandbox/handoff/checkout", async (HttpContext ctx) =>
+        {
+            var fields = await ctx.Request.ReadFormAsync();
+            if (fields["street"] != "1 Demo Street" || fields["city"] != "Demo City" || fields["postal_code"] != "00000") return Results.BadRequest();
+            ctx.Response.Cookies.Append("fixture_cart", fixture.Ticket, new CookieOptions { HttpOnly = true, Path = "/sandbox" });
+            return Results.Redirect("/sandbox/checkout");
+        });
+        fixture.App.MapGet("/sandbox/uncertain", () => Results.Content("""
+            <html><body><p>Order total SAR 99.50</p><form method="post" action="/sandbox/unknown">
+            <input name="cardnumber" autocomplete="cc-number" /><input name="expiry" autocomplete="cc-exp" />
+            <button type="submit">Pay</button></form></body></html>
+            """, "text/html"));
+        fixture.App.MapPost("/sandbox/unknown", () =>
+        {
+            fixture.SandboxUncertainSubmits++;
+            return Results.Content("<html><body>Processing your request</body></html>", "text/html");
+        });
+        fixture.App.MapGet("/sandbox/paid", () => Results.Content("<html><body><main data-payment-confirmation='paid'>Order received (test)</main></body></html>", "text/html"));
         await fixture.App.StartAsync();
         fixture.Address = fixture.App.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single().TrimEnd('/');
         return fixture;
     }
 
-    private sealed class SallaFixture : IAsyncDisposable
+    internal sealed class SallaFixture : IAsyncDisposable
     {
         public WebApplication App { get; set; } = null!;
         public string Address { get; set; } = "";
         public int CartCount { get; set; }
+        public string Ticket { get; } = Guid.NewGuid().ToString("N");
+        public int SandboxCartAdds { get; set; }
+        public int SandboxSubmits { get; set; }
+        public int SandboxUncertainSubmits { get; set; }
         public async ValueTask DisposeAsync() => await App.StopAsync();
     }
 

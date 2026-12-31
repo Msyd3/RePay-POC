@@ -10,7 +10,7 @@ public sealed record WalletVaultPayment(
     string Brand, string Last4, string? PaymentReference, string? ActionUrl = null, bool? RequiresCvv = null,
     DateTimeOffset? ChallengeExpiresAt = null, string? FallbackUrl = null, string? AgentName = null, string? ProductName = null,
     string? FailureReason = null, bool AgentVerified = false, string? AgentKey = null,
-    DateTimeOffset? CreatedAt = null, DateTimeOffset? UpdatedAt = null);
+    DateTimeOffset? CreatedAt = null, DateTimeOffset? UpdatedAt = null, bool RequiresPreparedSession = false);
 
 public static class WalletPaymentReasons
 {
@@ -20,6 +20,7 @@ public static class WalletPaymentReasons
         "card_removed" => ("حُذفت البطاقة", "The card was removed"),
         "expired" => ("انتهت صلاحية الطلب", "The request expired"),
         "checkout_form_not_found" => ("صفحة الدفع لا تحتوي على نموذج بطاقة", "The checkout page has no card form"),
+        "checkout_outcome_unknown" => ("لم نتأكد من نتيجة الدفع، لا تعِد المحاولة قبل التحقق من المتجر", "Payment outcome is unknown; do not retry before verifying with the merchant"),
         "bank_declined" => ("رفض البنك العملية", "The bank declined the payment"),
         "fill_error" => ("تعذر تعبئة بيانات الدفع", "Card details could not be filled"),
         "merchant_login_required" => ("يلزم تسجيل الدخول إلى المتجر", "Sign in to the store to continue"),
@@ -57,13 +58,13 @@ public static class WalletCardSelection
 public sealed record AgentPaymentView(
     string RequestId, string Status, string? ApprovalUrl, string ApprovalId, string MerchantName,
     long AmountMinor, string Currency, string? Brand, string? Last4, string? PaymentReference, string? ActionUrl, string? FallbackUrl, string? CustomerInstruction,
-    string? ProductName, string? Reason);
+    string? ProductName, string? Reason, string? CheckoutMode = null, bool TestMode = false, string? MerchantSiteUrl = null);
 
 public sealed record CheckoutFillRequest(string PaymentId, string CheckoutUrl, string MerchantHost, long AmountMinor, string Currency,
-    string Pan, int ExpiryMonth, int ExpiryYear, string CardholderName, string? Cvv, long OverageCapMinor = 0);
+    string Pan, int ExpiryMonth, int ExpiryYear, string CardholderName, string? Cvv, long OverageCapMinor = 0, bool RequiresPreparedSession = false);
 
 public sealed record CheckoutPrepareRequest(string PaymentId, string OwnerId, string ProductUrl, string MerchantHost, int Quantity,
-    string? Variant, string? Notes, long AmountMinor, long OverageCapMinor, string? CookiesJson);
+    string? Variant, string? Notes, long AmountMinor, long OverageCapMinor, string? CookiesJson, bool PreparedCheckoutOnly = false, bool SandboxOnly = false);
 
 public sealed record CheckoutOption(string Name, string[] Values);
 
@@ -75,6 +76,8 @@ public sealed class ProductHandoffSession
     public required string OwnerId { get; init; }
     public required string MerchantHost { get; init; }
     public required DateTimeOffset ExpiresAt { get; init; }
+    public string? DemoStep { get; init; }
+    public string[] DemoFields { get; init; } = [];
     public string? LatestFrame { get; set; }
     public bool CardFillActive { get; set; }
     public Func<string, Task>? SendInputAsync { get; init; }
@@ -135,6 +138,16 @@ public static class WalletCardVaultRules
         if (s.Length is 0 or > 253 || s.Contains(' ') || !s.Contains('.') || s.StartsWith('.') || s.EndsWith('.') || s.Contains(".."))
             return null;
         return s;
+    }
+
+    // A navigation link, never a credential-submission endpoint. Bind it to
+    // the checkout's canonical DNS host; never take a link from merchant text.
+    public static string? MerchantSiteUrl(string host)
+    {
+        if (Uri.CheckHostName(host) != UriHostNameType.Dns || !host.Contains('.')
+            || host.EndsWith(".test", StringComparison.OrdinalIgnoreCase)
+            || host.EndsWith(".local", StringComparison.OrdinalIgnoreCase)) return null;
+        return TryCheckoutUrl("https://" + host + "/", host, false, out var url) ? url : null;
     }
 
     public static bool TryCheckoutUrl(string? raw, string merchantHost, bool allowLoopback, out string url)

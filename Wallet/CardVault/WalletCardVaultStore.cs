@@ -260,7 +260,7 @@ public sealed partial class ConversationStore
 
     public async Task<WalletVaultPayment?> CreateWalletVaultPaymentAsync(string ownerId, string? cardId, string merchantId,
         string merchantName, string merchantHost, string checkoutUrl, long amountMinor, string currency, DateTimeOffset now, CancellationToken ct,
-        string? agentName = null, string? productName = null, bool agentVerified = false, string? agentKey = null)
+        string? agentName = null, string? productName = null, bool agentVerified = false, string? agentKey = null, bool requiresPreparedSession = false)
     {
         if (!WalletCardVaultRules.ValidMerchantId(merchantId) || !WalletCardVaultRules.ValidMerchantName(merchantName)
             || WalletCardVaultRules.NormalizeHost(merchantHost) is not { } host
@@ -275,13 +275,14 @@ public sealed partial class ConversationStore
         await using var db = CreateConnection(); await db.OpenAsync(ct); await using var cmd = db.CreateCommand();
         cmd.CommandText = $"""
             INSERT INTO {SchemaPrefix}repay_wallet_vault_payments
-              (id,owner_id,card_id,merchant_host,checkout_url,status,created_at,updated_at,agent_name,product_name,agent_key,agent_verified)
-            VALUES (@id,@owner,@card,@host,@url,'pending',@now,@now,@agent,@product,@agentKey,@verified)
+              (id,owner_id,card_id,merchant_host,checkout_url,status,created_at,updated_at,agent_name,product_name,agent_key,agent_verified,product_url)
+            VALUES (@id,@owner,@card,@host,@url,'pending',@now,@now,@agent,@product,@agentKey,@verified,@preparedUrl)
             """;
         Add(cmd, "id", quote.Id); Add(cmd, "owner", ownerId); Add(cmd, "card", card.Id);
         Add(cmd, "host", host); Add(cmd, "url", checkoutUrl); Add(cmd, "now", WalletTime(now));
         AddNullable(cmd, "agent", agentName); AddNullable(cmd, "product", productName);
         AddNullable(cmd, "agentKey", agentVerified ? agentKey : null);
+        AddNullable(cmd, "preparedUrl", requiresPreparedSession ? checkoutUrl : null);
         var verified = cmd.CreateParameter();
         verified.ParameterName = "verified";
         verified.Value = agentVerified ? 1 : 0;
@@ -289,7 +290,7 @@ public sealed partial class ConversationStore
         await cmd.ExecuteNonQueryAsync(ct);
         return new WalletVaultPayment(quote.Id, ownerId, card.Id, merchantId, merchantName, host, checkoutUrl, amountMinor, currency,
             quote.QuoteVersion, "pending", quote.ExpiresAt, card.Brand, card.Last4, null, AgentName: agentName, ProductName: productName,
-            AgentVerified: agentVerified, AgentKey: agentVerified ? agentKey : null, CreatedAt: now, UpdatedAt: now);
+            AgentVerified: agentVerified, AgentKey: agentVerified ? agentKey : null, CreatedAt: now, UpdatedAt: now, RequiresPreparedSession: requiresPreparedSession);
     }
 
     public async Task<WalletVaultPayment?> ReadWalletVaultPaymentAsync(string ownerId, string id, DateTimeOffset now, CancellationToken ct)
@@ -299,7 +300,7 @@ public sealed partial class ConversationStore
         cmd.CommandText = $"""
             SELECT p.id,p.owner_id,p.card_id,a.merchant_id,a.merchant_name,p.merchant_host,p.checkout_url,a.amount_minor,a.currency,
                    a.quote_version,p.status,a.expires_at,c.brand,c.last4,p.payment_reference,p.action_url,p.requires_cvv,p.challenge_expires_at,
-                   p.agent_name,p.product_name,p.failure_reason
+                   p.agent_name,p.product_name,p.failure_reason,p.product_url
             FROM {SchemaPrefix}repay_wallet_vault_payments p
             JOIN {SchemaPrefix}repay_wallet_payment_approvals a ON a.id=p.id AND a.owner_id=p.owner_id
             LEFT JOIN {SchemaPrefix}repay_wallet_vault_cards c ON c.id=p.card_id AND c.user_id=p.owner_id
@@ -329,7 +330,7 @@ public sealed partial class ConversationStore
                 status == "needs_customer_action" ? options.Value.WalletBaseUrl.TrimEnd('/') + "/approval/" + id + "/verify/" : null,
                 r.FieldCount > 18 && !r.IsDBNull(18) ? r.GetString(18) : null,
                 r.FieldCount > 19 && !r.IsDBNull(19) ? r.GetString(19) : null,
-                storedReason);
+                storedReason, RequiresPreparedSession: r.FieldCount > 21 && !r.IsDBNull(21));
         }
         if (payment.FailureReason == "expired" && payment.Status == "failed" && payment.ChallengeExpiresAt is { } expired && expired <= now)
             await MarkWalletVaultPaymentAsync(ownerId, id, "failed", null, now, ct, reason: "expired");

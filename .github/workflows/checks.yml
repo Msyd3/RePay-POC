@@ -20,6 +20,7 @@ jobs:
           --health-timeout 5s
           --health-retries 12
     env:
+      REPAY_CHECKOUT_SANDBOX: "1"
       REPAY_TEST_POSTGRES: "Host=127.0.0.1;Port=5432;Database=repay_ci;Username=repay_ci;Password=repay_ci_only;SSL Mode=Disable"
     steps:
       - uses: actions/checkout@v4
