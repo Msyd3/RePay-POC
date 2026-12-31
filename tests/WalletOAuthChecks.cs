@@ -26,6 +26,7 @@ internal static class WalletOAuthChecks
             WalletCardVaultEnabled = true,
             WalletCardVaultKey = key,
             WalletMcpEnabled = true,
+            WalletDirectPaymentsEnabled = true,
             WalletMcpSandboxToken = McpToken,
             WalletSplitFrontendEnabled = true,
             WalletOAuthIssuer = Issuer,
@@ -86,6 +87,15 @@ internal static class WalletOAuthChecks
         {
             check(unauth.StatusCode == HttpStatusCode.Unauthorized && unauth.Headers.WwwAuthenticate.ToString().Contains(Issuer + "/.well-known/oauth-protected-resource"), "Unauthenticated MCP returns the resource metadata challenge");
         }
+        using (var directMetadata = await client.GetAsync("/.well-known/oauth-protected-resource/api/agent/payments"))
+        {
+            var body = JsonDocument.Parse(await directMetadata.Content.ReadAsStringAsync()).RootElement;
+            check(directMetadata.IsSuccessStatusCode && body.GetProperty("resource").GetString() == Issuer + "/api/agent/payments", "Direct no-plugin API has its own OAuth audience");
+        }
+        using (var directUnauth = await client.PostAsJsonAsync("/api/agent/payments", new { }))
+            check(directUnauth.StatusCode == HttpStatusCode.Unauthorized, "Direct no-plugin API rejects unauthenticated callers");
+        using (var browserUnauth = await client.PostAsJsonAsync("/api/wallet/payments/prepare", new { }))
+            check(!browserUnauth.IsSuccessStatusCode, "Browser preparation requires wallet authentication and CSRF");
         using (var get = await client.GetAsync("/mcp"))
             check(get.StatusCode == HttpStatusCode.MethodNotAllowed, "GET /mcp returns 405");
 
@@ -179,7 +189,21 @@ internal static class WalletOAuthChecks
             check(init.IsSuccessStatusCode && init.Content.Headers.ContentType?.MediaType == "application/json" && body.Contains("2025-03-26"), "MCP initialize works with an OAuth token alone");
         }
         using (var listed = await Mcp(client, access, "tools/list", new { }))
-            check((await listed.Content.ReadAsStringAsync()).Contains("list_saved_cards"), "MCP tools/list works with an OAuth token alone");
+        {
+            var body = await listed.Content.ReadAsStringAsync();
+            check(body.Contains("list_saved_cards") && body.Contains("checkoutUrl") && !body.Contains("search_products") && !body.Contains("productUrl"), "Payment-only MCP advertises prepared checkout, not product search or cart construction");
+        }
+        using (var wrongAudience = new HttpRequestMessage(HttpMethod.Post, "/api/agent/payments"))
+        {
+            wrongAudience.Headers.TryAddWithoutValidation("Authorization", "Bearer " + access);
+            wrongAudience.Content = JsonContent.Create(new { });
+            using var response = await client.SendAsync(wrongAudience);
+            check(response.StatusCode == HttpStatusCode.Unauthorized, "An MCP token cannot call the no-plugin REST API");
+        }
+        using (var browserInvalid = WalletPost("/api/wallet/payments/prepare", session, csrf, new { productUrl = "https://shop.example/product" }))
+        using (var response = await client.SendAsync(browserInvalid))
+            check(!response.IsSuccessStatusCode, "Browser-only flow rejects product-only arguments before payment");
+
 
         string connectionId;
         using (var connections = WalletGet("/api/wallet/agents/connections", session))

@@ -13,6 +13,13 @@ public static class WalletOAuthEndpoints
     {
         app.MapGet("/.well-known/oauth-protected-resource", ProtectedResource).RequireCors("oauth-public");
         app.MapGet("/.well-known/oauth-protected-resource/mcp", ProtectedResource).RequireCors("oauth-public");
+        app.MapGet("/.well-known/oauth-protected-resource/api/agent/payments", (IOptions<RePayOptions> options) =>
+            options.Value.WalletDirectPaymentsEnabled ? Results.Json(new
+            {
+                resource = DirectResource(options.Value),
+                authorization_servers = new[] { Issuer(options.Value) },
+                scopes_supported = new[] { Scope }, bearer_methods_supported = new[] { "header" }
+            }) : Results.NotFound()).RequireCors("oauth-public");
         app.MapGet("/.well-known/oauth-authorization-server", AuthorizationServer).RequireCors("oauth-public");
         app.MapMethods("/.well-known/oauth-protected-resource", ["OPTIONS"], () => Results.NoContent()).RequireCors("oauth-public");
         app.MapMethods("/.well-known/oauth-authorization-server", ["OPTIONS"], () => Results.NoContent()).RequireCors("oauth-public");
@@ -114,13 +121,13 @@ public static class WalletOAuthEndpoints
         if (!string.IsNullOrWhiteSpace(scope) && scope != Scope)
             return RedirectError(redirect, state, "invalid_scope");
         var resource = query["resource"].ToString();
-        var expected = Issuer(options.Value) + "/mcp";
-        if (!string.IsNullOrWhiteSpace(resource) && resource.TrimEnd('/') != expected)
+        var expected = string.IsNullOrWhiteSpace(resource) ? Issuer(options.Value) + "/mcp" : resource.TrimEnd('/');
+        if (!AllowedResource(options.Value, expected))
             return RedirectError(redirect, state, "invalid_target");
         var requestId = Guid.NewGuid().ToString("N");
         await db.SaveWalletOAuthAuthRequestAsync(new WalletOAuthAuthRequest(
             requestId, client.ClientId, redirect, state, query["code_challenge"].ToString(), Scope,
-            string.IsNullOrWhiteSpace(resource) ? expected : resource, DateTimeOffset.UtcNow.AddMinutes(10), null, null), ct);
+            expected, DateTimeOffset.UtcNow.AddMinutes(10), null, null), ct);
         var consent = options.Value.WalletBaseUrl.TrimEnd('/') + "/oauth/consent/?request=" + requestId;
         return Results.Redirect(consent);
     }
@@ -195,12 +202,10 @@ public static class WalletOAuthEndpoints
                 || !PkceMatches(verifier, request.CodeChallenge))
                 return Results.BadRequest(new { error = "invalid_grant" });
             var resource = form.GetValueOrDefault("resource");
-            var expected = Issuer(options.Value) + "/mcp";
-            if (!string.IsNullOrWhiteSpace(resource) && resource.TrimEnd('/') != expected)
+            var expected = request.Resource?.TrimEnd('/') ?? Issuer(options.Value) + "/mcp";
+            if (!AllowedResource(options.Value, expected) || (!string.IsNullOrWhiteSpace(resource) && resource.TrimEnd('/') != expected))
                 return Results.BadRequest(new { error = "invalid_target" });
-            if (!string.IsNullOrWhiteSpace(request.Resource) && request.Resource.TrimEnd('/') != expected)
-                return Results.BadRequest(new { error = "invalid_target" });
-            return await IssueAsync(db, request.UserId, client, request.Scope, request.Resource ?? expected, now, ct);
+            return await IssueAsync(db, request.UserId, client, request.Scope, expected, now, ct);
         }
         if (grant == "refresh_token")
         {
@@ -208,7 +213,11 @@ public static class WalletOAuthEndpoints
             if (string.IsNullOrWhiteSpace(refresh)) return Results.BadRequest(new { error = "invalid_request" });
             var consumed = await db.ConsumeWalletRefreshTokenAsync(refresh, client.ClientId, now, ct);
             if (consumed is null) return Results.BadRequest(new { error = "invalid_grant" });
-            return await IssueAsync(db, consumed.Value.Connection.UserId, client, consumed.Value.Scope, consumed.Value.Resource, now, ct, consumed.Value.Connection);
+            var resource = consumed.Value.Resource?.TrimEnd('/') ?? Issuer(options.Value) + "/mcp";
+            var requestedResource = form.GetValueOrDefault("resource");
+            if (!AllowedResource(options.Value, resource) || (!string.IsNullOrWhiteSpace(requestedResource) && requestedResource.TrimEnd('/') != resource))
+                return Results.BadRequest(new { error = "invalid_target" });
+            return await IssueAsync(db, consumed.Value.Connection.UserId, client, consumed.Value.Scope, resource, now, ct, consumed.Value.Connection);
         }
         return Results.BadRequest(new { error = "unsupported_grant_type" });
     }
@@ -344,6 +353,10 @@ public static class WalletOAuthEndpoints
         if (!string.IsNullOrWhiteSpace(state)) url += "&state=" + Uri.EscapeDataString(state);
         return url;
     }
+
+    internal static string DirectResource(RePayOptions options) => Issuer(options) + "/api/agent/payments";
+    private static bool AllowedResource(RePayOptions options, string resource) =>
+        resource == Issuer(options) + "/mcp" || (options.WalletDirectPaymentsEnabled && resource == DirectResource(options));
 
     internal static string Issuer(RePayOptions options) => options.WalletOAuthIssuer.TrimEnd('/');
 }

@@ -147,6 +147,10 @@ internal static class ProductCheckoutBrowser
             if (paymentForm.Value.Cvv is not null && !string.IsNullOrWhiteSpace(request.Cvv))
                 await paymentForm.Value.Cvv.FillAsync(request.Cvv);
             if (paymentForm.Value.Submit is null) return new CheckoutFillResult(false, "checkout_submit_missing");
+            // Re-read the exact total after card fields are entered, before submitting.
+            if (session.Request?.PreparedCheckoutOnly == true &&
+                MerchantCheckoutAdapters.ReadVerifiedCheckoutTotalMinor(await session.Page.ContentAsync()) != request.AmountMinor)
+                return new CheckoutFillResult(false, "amount_mismatch");
             // Click once. Navigation is already awaited by Playwright. An extra
             // load-state wait can time out after the merchant received the order.
             // Never reopen/retry a possibly submitted checkout.

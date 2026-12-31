@@ -34,6 +34,8 @@ public sealed class RePayOptions
     // Exact, vetted merchant/processor checkout origins. Empty by default.
     // A configured host is not a license or a PCI/merchant authorization.
     public string[] WalletPaymentCheckoutHosts { get; init; } = [];
+    // REST and first-party browser preparation are opt-in until reviewed.
+    public bool WalletDirectPaymentsEnabled { get; init; }
     // Product search fallback. A real provider uses WalletProductSearchApiKey.
     // Without a key, search reads configured Saudi store search pages only.
     public string WalletProductSearchProvider { get; init; } = "stores";

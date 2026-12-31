@@ -191,7 +191,7 @@ public static class MerchantCheckoutAdapters
         && Regex.IsMatch(uri.AbsolutePath, "/(?:cart|basket|bag)/?$", RegexOptions.IgnoreCase);
 
     public static bool AlreadyInCheckout(string url, string html) =>
-        (Uri.TryCreate(url, UriKind.Absolute, out var uri) && Regex.IsMatch(uri.AbsolutePath, "/(?:checkout|payment|pay|billing)(?:/|$)", RegexOptions.IgnoreCase))
+        (Uri.TryCreate(url, UriKind.Absolute, out var uri) && Regex.IsMatch(uri.AbsolutePath, "/(?:checkouts?|payment|pay|billing)(?:/|$)", RegexOptions.IgnoreCase))
         || NeedsShipping(html)
         || HasCardFields(html);
 

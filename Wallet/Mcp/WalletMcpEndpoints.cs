@@ -5,7 +5,7 @@ using Microsoft.Extensions.Options;
 
 namespace RePay.WhatsAppPoc.Services;
 
-public static class WalletMcpEndpoints
+public static partial class WalletMcpEndpoints
 {
     private static readonly JsonSerializerOptions Json = new() { PropertyNamingPolicy = JsonNamingPolicy.CamelCase };
 
@@ -13,6 +13,7 @@ public static class WalletMcpEndpoints
     {
         app.MapGet("/mcp", () => Results.StatusCode(StatusCodes.Status405MethodNotAllowed)).RequireCors("oauth-public");
         app.MapPost("/mcp", HandleAsync).RequireCors("oauth-public").RequireRateLimiting("wallet-auth");
+        MapDirectPaymentApi(app);
     }
 
     private static async Task<IResult> HandleAsync(HttpContext ctx, IOptions<RePayOptions> options, ConversationStore db, CancellationToken ct)
@@ -38,7 +39,7 @@ public static class WalletMcpEndpoints
         else
         {
             var bearer = Bearer(ctx);
-            var access = bearer is null ? null : await db.ReadWalletOAuthAccessAsync(bearer, DateTimeOffset.UtcNow, ct);
+            var access = bearer is null ? null : await db.ReadWalletOAuthAccessAsync(bearer, DateTimeOffset.UtcNow, ct, WalletOAuthEndpoints.Issuer(cfg) + "/mcp");
             if (access is null) return UnauthorizedMcp(ctx, cfg);
             ownerId = access.UserId;
             agentName = access.ClientName;
@@ -147,27 +148,34 @@ public static class WalletMcpEndpoints
         return ToolOk(id, new { status = "cards_available", cards = cards.Select(c => new AgentCardView(c.Id, c.Brand, c.Last4)), defaultCardId = primary?.Id });
     }
 
-    private static async Task<IResult> Pay(JsonElement? id, HttpContext ctx, ConversationStore db, RePayOptions cfg, string ownerId, JsonElement args, string? agentName, bool agentVerified, string? agentKey, CancellationToken ct)
+    private static async Task<IResult> Pay(JsonElement? id, HttpContext ctx, ConversationStore db, RePayOptions cfg, string ownerId, JsonElement args, string? agentName, bool agentVerified, string? agentKey, CancellationToken ct, bool directApi = false)
     {
-        if (args.ValueKind != JsonValueKind.Object) return ToolError(id, "invalid_params");
+        IResult ReplyOk(object payload) => directApi ? Results.Json(payload, statusCode: payload is AgentPaymentView ? 201 : 200) : ToolOk(id, payload);
+        IResult ReplyError(string code, object? details = null) => directApi
+            ? Results.Json(new { status = code, reason = code, details }, statusCode: code is "merchant_integration_required" or "agent_checkout_unavailable" ? 422 : code is "agent_purchase_disabled" or "card_selection_required" or "payment_not_created" ? 409 : 400)
+            : ToolError(id, code, details);
+        IResult ReplyPrepareFailure(CheckoutPrepareResult prepared) => directApi
+            ? Results.Json(PrepareFailurePayload(prepared), statusCode: prepared.Status == "amount_mismatch" ? 409 : 422)
+            : PrepareFailure(id, prepared);
+        if (args.ValueKind != JsonValueKind.Object) return ReplyError("invalid_params");
         var checkoutUrl = args.TryGetProperty("checkoutUrl", out var urlEl) && urlEl.ValueKind == JsonValueKind.String ? urlEl.GetString() : null;
         if (string.IsNullOrWhiteSpace(checkoutUrl) || args.TryGetProperty("productUrl", out _))
-            return ToolError(id, "checkout_required", new { error = "checkout_required", message = "The agent must prepare a transferable checkout with the final total before requesting RePay payment. Product URLs and cart preparation are not accepted.", messageAr = "جهّز جلسة الدفع والإجمالي النهائي لدى المتجر أولًا؛ ري باي للدفع فقط." });
-        if (!Uri.TryCreate(checkoutUrl, UriKind.Absolute, out var checkoutUri)) return ToolError(id, "invalid_checkout");
+            return ReplyError("checkout_required", new { error = "checkout_required", message = "The agent must prepare a transferable checkout with the final total before requesting RePay payment. Product URLs and cart preparation are not accepted.", messageAr = "جهّز جلسة الدفع والإجمالي النهائي لدى المتجر أولًا؛ ري باي للدفع فقط." });
+        if (!Uri.TryCreate(checkoutUrl, UriKind.Absolute, out var checkoutUri)) return ReplyError("invalid_checkout");
         var merchantHost = args.TryGetProperty("merchantHost", out var hostEl) && hostEl.ValueKind == JsonValueKind.String ? hostEl.GetString() : checkoutUri.IdnHost;
         var host = WalletCardVaultRules.NormalizeHost(merchantHost);
-        if (host is null || !host.Equals(checkoutUri.IdnHost, StringComparison.Ordinal)) return ToolError(id, "invalid_merchant");
+        if (host is null || !host.Equals(checkoutUri.IdnHost, StringComparison.Ordinal)) return ReplyError("invalid_merchant");
         var mode = args.TryGetProperty("checkoutMode", out var modeEl) && modeEl.ValueKind == JsonValueKind.String ? modeEl.GetString() : null;
-        var sandboxAuto = mode == "sandbox_auto";
-        if (mode is not null && !sandboxAuto) return ToolError(id, "invalid_checkout_mode");
+        var sandboxAuto = mode == "sandbox_auto" || directApi;
+        if (mode is not null && mode != "sandbox_auto") return ReplyError("invalid_checkout_mode");
         var synthetic = cfg.WalletCheckoutAllowLoopback && !cfg.RequireDurableDatabase && checkoutUri.Scheme == Uri.UriSchemeHttp && checkoutUri.IdnHost == "127.0.0.1";
-        if (sandboxAuto && !synthetic) return ToolError(id, "sandbox_only");
-        if (!WalletCardVaultRules.TryCheckoutUrl(checkoutUrl, host, synthetic, out var checkout)) return ToolError(id, "invalid_checkout");
+        if (mode == "sandbox_auto" && !synthetic) return ReplyError("sandbox_only");
+        if (!WalletCardVaultRules.TryCheckoutUrl(checkoutUrl, host, synthetic, out var checkout)) return ReplyError("invalid_checkout");
         if (!synthetic && !WalletCardVaultRules.IsTrustedPaymentCheckout(checkout, host, cfg.WalletPaymentCheckoutHosts))
-            return ToolError(id, "merchant_integration_required", new { error = "merchant_integration_required", message = "This merchant does not have a verified RePay checkout integration. Do not request payment approval or collect credentials.", messageAr = "لم يتم اعتماد تكامل الدفع لهذا المتجر بعد." });
+            return ReplyError("merchant_integration_required", new { error = "merchant_integration_required", message = "This merchant does not have a verified RePay checkout integration. Do not request payment approval or collect credentials.", messageAr = "لم يتم اعتماد تكامل الدفع لهذا المتجر بعد." });
         var currency = args.TryGetProperty("currency", out var curEl) && curEl.ValueKind == JsonValueKind.String ? curEl.GetString() : null;
         if (currency != "SAR" || !args.TryGetProperty("amountMinor", out var amountEl) || !amountEl.TryGetInt64(out var amount) || amount <= 0)
-            return ToolError(id, "invalid_amount");
+            return ReplyError("invalid_amount");
         // Display the verified host for live approvals, not agent-supplied branding.
         var merchantId = synthetic && args.TryGetProperty("merchantId", out var idEl) && idEl.ValueKind == JsonValueKind.String ? idEl.GetString() : null;
         var merchantName = synthetic && args.TryGetProperty("merchantName", out var nameEl) && nameEl.ValueKind == JsonValueKind.String ? nameEl.GetString() : null;
@@ -175,45 +183,53 @@ public static class WalletMcpEndpoints
         merchantName ??= host;
         var cardId = args.TryGetProperty("cardId", out var cardEl) && cardEl.ValueKind == JsonValueKind.String ? cardEl.GetString() : null;
         var productRaw = args.TryGetProperty("productName", out var productEl) && productEl.ValueKind == JsonValueKind.String ? productEl.GetString() : null;
-        if (args.TryGetProperty("productName", out productEl) && productEl.ValueKind is not (JsonValueKind.String or JsonValueKind.Null)) return ToolError(id, "invalid_product");
-        if (!TrySanitizeProduct(productRaw, out var productName)) return ToolError(id, "invalid_product");
+        if (args.TryGetProperty("productName", out productEl) && productEl.ValueKind is not (JsonValueKind.String or JsonValueKind.Null)) return ReplyError("invalid_product");
+        if (!TrySanitizeProduct(productRaw, out var productName)) return ReplyError("invalid_product");
         var cards = await db.ListWalletVaultCardsAsync(ownerId, ct);
         var enabled = cards.Where(c => c.AgentEnabled).ToList();
         var requested = string.IsNullOrWhiteSpace(cardId) ? null : cards.FirstOrDefault(c => c.Id == cardId);
-        if (cards.Count == 0) return NoSavedCard(id, cfg);
-        if (enabled.Count == 0 || requested is { AgentEnabled: false }) return AgentPurchaseDisabled(id, cfg);
-        if (!string.IsNullOrWhiteSpace(cardId) && requested is null) return ToolError(id, "payment_not_created");
+        if (cards.Count == 0) return ReplyOk(new { status = "no_saved_card", cards = Array.Empty<AgentCardView>(), addCardUrl = cfg.WalletBaseUrl.TrimEnd('/') + "/cards/add/" });
+        if (enabled.Count == 0 || requested is { AgentEnabled: false }) return ReplyError("agent_purchase_disabled", AgentPurchaseDisabledDetails(cfg));
+        if (!string.IsNullOrWhiteSpace(cardId) && requested is null) return ReplyError("payment_not_created");
         var selected = WalletCardSelection.Select(cards, cardId);
         if (selected is null)
-            return ToolError(id, "card_selection_required", new { error = "card_selection_required", cards = enabled.Select(c => new AgentCardView(c.Id, c.Brand, c.Last4)), message = "Choose one enabled card; do not add another card." });
+            return ReplyError("card_selection_required", new { error = "card_selection_required", cards = enabled.Select(c => new AgentCardView(c.Id, c.Brand, c.Last4)), message = "Choose one enabled card; do not add another card." });
         cardId = selected.Id;
         // Keep isolated legacy fixtures for bank/CVV/payment status regression.
         // Never take this direct-approval path for a real network destination.
         if (synthetic && !sandboxAuto)
         {
             var direct = await db.CreateWalletVaultPaymentAsync(ownerId, cardId, merchantId, merchantName, host, checkout, amount, currency, DateTimeOffset.UtcNow, ct, agentName, productName, agentVerified, agentKey);
-            return direct is null ? ToolError(id, "payment_not_created") : ToolOk(id, View(cfg, direct));
+            return direct is null ? ReplyError("payment_not_created") : ReplyOk(View(cfg, direct));
         }
         var filler = ctx.RequestServices.GetService<ICheckoutFiller>();
-        if (filler is null) return ToolError(id, "payment_not_created");
+        if (filler is null) return ReplyError("payment_not_created");
         var prepareId = Guid.NewGuid().ToString("N");
         // Verify the prepared checkout in an isolated, transaction-scoped browser.
         // No customer login, cart creation, shipping changes, cookie import or export.
-        var prepared = await filler.PrepareProductAsync(new CheckoutPrepareRequest(
-            prepareId, ownerId, checkout, host, 1, null, null, amount, 0, null, PreparedCheckoutOnly: true, SandboxOnly: synthetic), ct);
-        if (prepared.Status != "ready" || prepared.TotalMinor != amount)
+        var bound = false;
+        try
         {
-            await filler.CloseChallengeAsync(prepareId);
-            return PrepareFailure(id, prepared.Status == "ready" ? new CheckoutPrepareResult("amount_mismatch", prepared.TotalMinor) : prepared);
+            var prepared = await filler.PrepareProductAsync(new CheckoutPrepareRequest(
+                prepareId, ownerId, checkout, host, 1, null, null, amount, 0, null, PreparedCheckoutOnly: true, SandboxOnly: synthetic), ct);
+            if (prepared.Status != "ready" || prepared.TotalMinor != amount)
+            {
+                return ReplyPrepareFailure(prepared.Status == "ready" ? new CheckoutPrepareResult("amount_mismatch", prepared.TotalMinor) : prepared);
+            }
+            var storedOrigin = new Uri(checkout).GetLeftPart(UriPartial.Authority) + "/";
+            var payment = await db.CreateWalletVaultPaymentAsync(ownerId, cardId, merchantId, merchantName, host, storedOrigin, amount, currency, DateTimeOffset.UtcNow, ct, agentName, productName, agentVerified, agentKey, requiresPreparedSession: true);
+            if (payment is null)
+            {
+                return ReplyError("payment_not_created");
+            }
+            ProductCheckoutBrowser.Bind(prepareId, payment.Id);
+            bound = true;
+            return ReplyOk(View(cfg, payment) with { CheckoutMode = "agent_checkout", TestMode = synthetic });
         }
-        var payment = await db.CreateWalletVaultPaymentAsync(ownerId, cardId, merchantId, merchantName, host, checkout, amount, currency, DateTimeOffset.UtcNow, ct, agentName, productName, agentVerified, agentKey, requiresPreparedSession: true);
-        if (payment is null)
+        finally
         {
-            await filler.CloseChallengeAsync(prepareId);
-            return ToolError(id, "payment_not_created");
+            if (!bound) await filler.CloseChallengeAsync(prepareId);
         }
-        ProductCheckoutBrowser.Bind(prepareId, payment.Id);
-        return ToolOk(id, View(cfg, payment) with { CheckoutMode = "agent_checkout", TestMode = synthetic });
     }
 
     private static async Task<IResult> Status(JsonElement? id, ConversationStore db, RePayOptions cfg, string ownerId, JsonElement args, CancellationToken ct)
@@ -342,7 +358,10 @@ public static class WalletMcpEndpoints
     private static IResult NoSavedCard(JsonElement? id, RePayOptions cfg) =>
         ToolOk(id, new { status = "no_saved_card", cards = Array.Empty<AgentCardView>(), addCardUrl = cfg.WalletBaseUrl.TrimEnd('/') + "/cards/add/" });
 
-    private static IResult AgentPurchaseDisabled(JsonElement? id, RePayOptions cfg)
+    private static IResult AgentPurchaseDisabled(JsonElement? id, RePayOptions cfg) =>
+        ToolError(id, "agent_purchase_disabled", AgentPurchaseDisabledDetails(cfg));
+
+    private static object AgentPurchaseDisabledDetails(RePayOptions cfg)
     {
         var cardsUrl = cfg.WalletBaseUrl.TrimEnd('/') + "/cards/";
         var details = new
@@ -352,10 +371,13 @@ public static class WalletMcpEndpoints
             messageAr = "يجب على العميل تفعيل الشراء عبر الوكيل على البطاقة في المحفظة.",
             cardsUrl,
         };
-        return ToolError(id, "agent_purchase_disabled", details);
+        return details;
     }
 
-    private static IResult PrepareFailure(JsonElement? id, CheckoutPrepareResult prepared)
+    private static IResult PrepareFailure(JsonElement? id, CheckoutPrepareResult prepared) =>
+        ToolOk(id, PrepareFailurePayload(prepared));
+
+    private static object PrepareFailurePayload(CheckoutPrepareResult prepared)
     {
         var (ar, en, next) = prepared.Status switch
         {
@@ -370,7 +392,7 @@ public static class WalletMcpEndpoints
             "variant_not_found" => ("الخيار المطلوب غير موجود.", "The requested option was not found.", "Ask the customer to choose an available option."),
             _ => ("تعذر تجهيز الدفع.", "The payment could not be prepared.", "Try a verified agent-prepared checkout link.")
         };
-        return ToolOk(id, new
+        return new
         {
             status = prepared.Status,
             reason = prepared.Status,
@@ -379,7 +401,7 @@ public static class WalletMcpEndpoints
             nextStep = next,
             options = prepared.Options,
             newAmountMinor = prepared.TotalMinor
-        });
+        };
     }
 
     private static IResult ToolError(JsonElement? id, string code, object? details = null) =>
