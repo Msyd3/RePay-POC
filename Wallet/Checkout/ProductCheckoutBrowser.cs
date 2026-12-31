@@ -47,7 +47,8 @@ internal static class ProductCheckoutBrowser
         {
             ViewportSize = new ViewportSize { Width = 390, Height = 844 },
             IsMobile = true,
-            HasTouch = true
+            HasTouch = true,
+            ServiceWorkers = ServiceWorkerPolicy.Block
         });
         if (request.SandboxOnly)
         {
@@ -64,7 +65,18 @@ internal static class ProductCheckoutBrowser
                     await route.AbortAsync();
             });
         }
-        await RestoreCookiesAsync(context, request.CookiesJson, request.MerchantHost);
+        if (request.PreparedCheckoutOnly && !request.SandboxOnly)
+        {
+            var origin = new Uri(request.ProductUrl).GetLeftPart(UriPartial.Authority);
+            await context.RouteAsync("**/*", async route =>
+            {
+                if (Uri.TryCreate(route.Request.Url, UriKind.Absolute, out var target) && target.Scheme == Uri.UriSchemeHttps
+                    && target.Port == 443 && target.UserInfo.Length == 0 && target.GetLeftPart(UriPartial.Authority) == origin)
+                    await route.ContinueAsync();
+                else await route.AbortAsync();
+            });
+        }
+        if (!request.PreparedCheckoutOnly) await RestoreCookiesAsync(context, request.CookiesJson, request.MerchantHost);
         var page = await context.NewPageAsync();
         page.SetDefaultTimeout(15000);
         var session = new PreparedCheckout
@@ -328,9 +340,9 @@ internal static class ProductCheckoutBrowser
         if (wall is not null && request.PreparedCheckoutOnly)
             return Fail(session, platform, "agent_checkout_unavailable", null);
         if (wall is not null) return await HandoffAsync(session, wall);
-        if (request.PreparedCheckoutOnly && !MerchantCheckoutAdapters.AlreadyInCheckout(page.Url, html))
+        if (request.PreparedCheckoutOnly && (MerchantCheckoutAdapters.IsCartPage(page.Url) || !MerchantCheckoutAdapters.AlreadyInCheckout(page.Url, html)))
             return Fail(session, platform, "agent_checkout_unavailable", null);
-        if (MerchantCheckoutAdapters.IsCartPage(page.Url) && !MerchantCheckoutAdapters.HasCardFields(html))
+        if (!request.PreparedCheckoutOnly && MerchantCheckoutAdapters.IsCartPage(page.Url) && !MerchantCheckoutAdapters.HasCardFields(html))
         {
             if (MerchantCheckoutAdapters.LooksEmptyCart(page.Url, html))
                 return Fail(session, platform, "cart_failed", 0);
@@ -339,7 +351,7 @@ internal static class ProductCheckoutBrowser
             wall = Wall(page.Url, html);
             if (wall is not null) return await HandoffAsync(session, wall);
         }
-        else if (!MerchantCheckoutAdapters.AlreadyInCheckout(page.Url, html))
+        else if (!request.PreparedCheckoutOnly && !MerchantCheckoutAdapters.AlreadyInCheckout(page.Url, html))
         {
             if (MerchantCheckoutAdapters.LooksOutOfStock(html)) return Fail(session, platform, "out_of_stock", null);
             var options = MerchantCheckoutAdapters.RequiredOptions(html);
@@ -390,8 +402,8 @@ internal static class ProductCheckoutBrowser
         if (total is { } amount && (request.PreparedCheckoutOnly
                 ? amount != request.AmountMinor
                 : !MerchantCheckoutAdapters.AmountAllowed(request.AmountMinor, amount, request.OverageCapMinor)))
-            return new CheckoutPrepareResult("amount_mismatch", amount, await ExportCookiesAsync(session), needsShipping);
-        var cookies = await ExportCookiesAsync(session);
+            return new CheckoutPrepareResult("amount_mismatch", amount, request.PreparedCheckoutOnly ? null : await ExportCookiesAsync(session), needsShipping);
+        var cookies = request.PreparedCheckoutOnly ? null : await ExportCookiesAsync(session);
         Log(session, platform, MerchantCheckoutAdapters.CartCount(html), "ready");
         return new CheckoutPrepareResult("ready", total, cookies, needsShipping);
     }

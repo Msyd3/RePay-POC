@@ -203,7 +203,7 @@ internal static class WalletCardVaultChecks
         using (var listed = await Mcp(client, grant, "tools/list", new { }))
         {
             var body = await listed.Content.ReadAsStringAsync();
-            check(listed.IsSuccessStatusCode && body.Contains("repay_pay") && body.Contains("list_saved_cards") && body.Contains("get_payment_status") && body.Contains("search_products") && body.Contains("cannot search the web yourself"), "MCP registers the payment tools");
+            check(listed.IsSuccessStatusCode && body.Contains("repay_pay") && body.Contains("list_saved_cards") && body.Contains("get_payment_status") && !body.Contains("search_products") && body.Contains("Payment only"), "MCP registers payment-only tools, not product search");
             var tools = JsonDocument.Parse(body).RootElement.GetProperty("result").GetProperty("tools");
             foreach (var tool in tools.EnumerateArray())
             {
@@ -211,11 +211,30 @@ internal static class WalletCardVaultChecks
                 var hints = tool.GetProperty("annotations");
                 check(hints.GetProperty("readOnlyHint").GetBoolean() == (name != "repay_pay")
                     && hints.GetProperty("destructiveHint").GetBoolean() == (name == "repay_pay")
-                    && hints.GetProperty("openWorldHint").GetBoolean() == (name is "search_products" or "repay_pay"),
+                    && hints.GetProperty("openWorldHint").GetBoolean() == (name == "repay_pay"),
                     "MCP safety annotations match " + name);
             }
             check(body.Contains("ui://repay/add-card") && body.Contains("ui://repay/confirm-payment") && body.Contains("ui://repay/payment-status") && body.Contains("openai/outputTemplate") && body.Contains("openai/widgetAccessible"), "MCP tools declare UI resource metadata");
         }
+
+        using (var productOnly = await McpCall(client, grant, "repay_pay", new { productUrl = merchantAddress + "/product", amountMinor = 100, currency = "SAR" }))
+        {
+            var body = await productOnly.Content.ReadAsStringAsync();
+            check(body.Contains("checkout_required") && !body.Contains("/approval/"), "Payment-only MCP refuses a product URL before making a cart or approval");
+        }
+        using (var untrusted = await McpCall(client, grant, "repay_pay", new { checkoutUrl = "https://checkout.example.com/pay", merchantHost = "checkout.example.com", amountMinor = 100, currency = "SAR" }))
+        {
+            var body = await untrusted.Content.ReadAsStringAsync();
+            check(body.Contains("merchant_integration_required") && !body.Contains("/approval/"), "Unconfigured live merchant fails before any network or payment action");
+        }
+        using (var spoof = await McpCall(client, grant, "repay_pay", new { checkoutUrl = "https://checkout.example.com/pay", merchantHost = "other.example.com", amountMinor = 100, currency = "SAR" }))
+            check((await spoof.Content.ReadAsStringAsync()).Contains("invalid_merchant"), "Checkout host cannot be substituted by the agent");
+        using (var search = await McpCall(client, grant, "search_products", new { query = "test" }))
+            check((await search.Content.ReadAsStringAsync()).Contains("unknown_tool"), "Product search is no longer a callable MCP capability");
+        check(WalletCardVaultRules.IsTrustedPaymentCheckout("https://checkout.example.com/pay", "checkout.example.com", ["checkout.example.com"])
+            && !WalletCardVaultRules.IsTrustedPaymentCheckout("https://checkout.example.com:8443/pay", "checkout.example.com", ["checkout.example.com"])
+            && !WalletCardVaultRules.IsTrustedPaymentCheckout("https://sub.checkout.example.com/pay", "checkout.example.com", ["checkout.example.com"])
+            && !WalletCardVaultRules.IsTrustedPaymentHostShape("127.0.0.1"), "Only exact configured HTTPS checkout origins can enter live payment verification");
 
         using (var resources = await Mcp(client, grant, "resources/list", new { }))
         {
@@ -894,13 +913,23 @@ internal static class WalletCardVaultChecks
         // a loopback-only merchant. No live cards, merchant or charge is involved.
         await using (var fixture = await WalletProductCheckoutChecks.StartSallaFixtureAsync())
         {
-            foreach (var agentPrepared in new[] { true, false })
+            // An inaccessible agent checkout must not fall back to building a cart.
+            using (var unavailable = await McpCall(client, grant, "repay_pay", new
             {
-                var expectedMode = agentPrepared ? "agent_checkout" : "repay_checkout";
-                var handoffUrl = fixture.Address + (agentPrepared ? "/sandbox/agent-handoff/" + fixture.Ticket : "/sandbox/product");
+                checkoutMode = "sandbox_auto", checkoutUrl = fixture.Address + "/sandbox/product", merchantHost = "127.0.0.1",
+                amountMinor = 9950, currency = "SAR", cardId
+            }))
+            {
+                var failedBody = await unavailable.Content.ReadAsStringAsync();
+                check(failedBody.Contains("agent_checkout_unavailable") && !failedBody.Contains("/approval/") && fixture.SandboxCartAdds == 0,
+                    "Payment-only MCP does not create a cart when the agent supplied a product page");
+            }
+            {
+                const string expectedMode = "agent_checkout";
+                var handoffUrl = fixture.Address + "/sandbox/agent-handoff/" + fixture.Ticket;
                 using var begin = await McpCall(client, grant, "repay_pay", new
                 {
-                    checkoutMode = "sandbox_auto", checkoutUrl = handoffUrl, productUrl = fixture.Address + "/sandbox/product",
+                    checkoutMode = "sandbox_auto", checkoutUrl = handoffUrl,
                     merchantHost = "127.0.0.1", merchantName = "Sandbox Test Store", productName = "Test mug",
                     amountMinor = 9950, currency = "SAR", cardId
                 });
@@ -931,7 +960,7 @@ internal static class WalletCardVaultChecks
                     && state.GetProperty("paymentReference").GetString() is not null && !stateBody.Contains(Pan),
                     expectedMode + " status is explicitly synthetic and contains no card data");
             }
-            check(fixture.SandboxCartAdds == 1 && fixture.SandboxSubmits == 2, "Dual checkout MCP uses no manual cart and one submit per approval");
+            check(fixture.SandboxCartAdds == 0 && fixture.SandboxSubmits == 1, "Payment-only MCP makes no cart and submits only once after approval");
         }
 
         var joined = string.Join('\n', logs.Lines);

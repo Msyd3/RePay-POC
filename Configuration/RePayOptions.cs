@@ -31,6 +31,9 @@ public sealed class RePayOptions
     public string WalletOAuthIssuer { get; init; } = "https://repay-whatsapp-gateway-xtnyng.tarout.app";
     // Test-only: allow HTTP loopback checkout URLs for the local filler.
     public bool WalletCheckoutAllowLoopback { get; init; }
+    // Exact, vetted merchant/processor checkout origins. Empty by default.
+    // A configured host is not a license or a PCI/merchant authorization.
+    public string[] WalletPaymentCheckoutHosts { get; init; } = [];
     // Product search fallback. A real provider uses WalletProductSearchApiKey.
     // Without a key, search reads configured Saudi store search pages only.
     public string WalletProductSearchProvider { get; init; } = "stores";
