@@ -57,6 +57,8 @@ public sealed class RePayOptionsValidator : IValidateOptions<RePayOptions>
             errors.Add("Wallet MCP requires a sandbox token of at least 16 characters.");
         if (options.WalletCheckoutAllowLoopback && options.RequireDurableDatabase)
             errors.Add("Loopback checkout URLs are not allowed when a durable database is required.");
+        if (options.WalletPaymentCheckoutHosts.Any(h => !WalletCardVaultRules.IsTrustedPaymentHostShape(h)))
+            errors.Add("WalletPaymentCheckoutHosts must contain exact public DNS host names, not URLs, wildcards, or IP addresses.");
         CheckHttps(options.MetaGraphBaseUrl, nameof(options.MetaGraphBaseUrl), errors);
         CheckHttps(options.GroqBaseUrl, nameof(options.GroqBaseUrl), errors);
         CheckHttps(options.GeminiBaseUrl, nameof(options.GeminiBaseUrl), errors);
