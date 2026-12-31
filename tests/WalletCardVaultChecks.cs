@@ -36,6 +36,7 @@ internal static class WalletCardVaultChecks
             WalletCardVaultEnabled = true,
             WalletCardVaultKey = key,
             WalletMcpEnabled = true,
+            WalletDirectPaymentsEnabled = true,
             WalletMcpSandboxToken = McpToken,
             WalletCheckoutAllowLoopback = true,
             WalletSplitFrontendEnabled = true,
@@ -961,6 +962,41 @@ internal static class WalletCardVaultChecks
                     expectedMode + " status is explicitly synthetic and contains no card data");
             }
             check(fixture.SandboxCartAdds == 0 && fixture.SandboxSubmits == 1, "Payment-only MCP makes no cart and submits only once after approval");
+            // Browser-only flow uses the SAME encrypted vault and the user's existing passkey,
+            // without an MCP token, agent grant, or entering a card number at checkout.
+            var directCheckoutUrl = fixture.Address + "/sandbox/agent-handoff/" + fixture.Ticket;
+            var beforeDirect = fixture.SandboxSubmits;
+            using (var direct = WalletPost("/api/wallet/payments/prepare", session, csrf, new
+            {
+                checkoutUrl = directCheckoutUrl, amountMinor = 9950, currency = "SAR"
+            }))
+            using (var preparedDirect = await client.SendAsync(direct))
+            {
+                var directBody = await preparedDirect.Content.ReadAsStringAsync();
+                check(preparedDirect.StatusCode == HttpStatusCode.Created && !directBody.Contains(Pan)
+                    && !directBody.Contains(fixture.Ticket), "Browser-only direct payment creates an approval without exposing card or checkout secrets");
+                var directPayment = JsonDocument.Parse(directBody).RootElement;
+                var directId = directPayment.GetProperty("requestId").GetString()!;
+                check(directPayment.GetProperty("status").GetString() == "pending" && directPayment.GetProperty("testMode").GetBoolean()
+                    && fixture.SandboxSubmits == beforeDirect, "Browser-only checkout does not submit before the user approves");
+                using var directQuoteRequest = WalletGet("/api/wallet/approvals/" + directId, session);
+                using var directQuote = await client.SendAsync(directQuoteRequest);
+                var directQuoteBody = JsonDocument.Parse(await directQuote.Content.ReadAsStringAsync()).RootElement;
+                check(directQuote.IsSuccessStatusCode && directQuoteBody.GetProperty("cardId").GetString() == cardId
+                    && directQuoteBody.GetProperty("last4").GetString() == "0002", "Browser-only payment selects the user's existing enabled primary vault card");
+                var directAssertion = await AssertionFor(client, session, csrf, directId, unknownReplacement, webOrigin);
+                using var approveDirect = WalletPost("/api/wallet/approvals/" + directId + "/decision", session, csrf, new
+                {
+                    merchantId = directQuoteBody.GetProperty("merchantId").GetString(), amountMinor = 9950,
+                    currency = "SAR", quoteVersion = directQuoteBody.GetProperty("quoteVersion").GetString(), decision = "approve",
+                    cvv = "123", webauthn = directAssertion
+                });
+                using var directApproved = await client.SendAsync(approveDirect);
+                var directApprovedBody = await directApproved.Content.ReadAsStringAsync();
+                check(directApproved.IsSuccessStatusCode && directApprovedBody.Contains("filled") && !directApprovedBody.Contains(Pan)
+                    && fixture.SandboxSubmits == beforeDirect + 1 && fixture.SandboxCartAdds == 0,
+                    "Browser-only approval opens stored vault card and submits exactly once to the isolated test merchant");
+            }
         }
 
         var joined = string.Join('\n', logs.Lines);
