@@ -62,3 +62,24 @@ jobs:
       - run: dotnet run --project Wallet/Vault/Checks/RePay.Vault.Checks.csproj
       - run: dotnet build Wallet/Vault/Host/RePay.Vault.Host.csproj
       - run: docker build -t repay-vault-sandbox Wallet/Vault
+
+  package-source:
+    # Build only after both independent test suites have passed.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/')
+    needs: [checks, vault-checks]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create exact source ZIP and checksum
+        run: |
+          mkdir -p "$RUNNER_TEMP/repay-release"
+          git archive --format=zip --output="$RUNNER_TEMP/repay-release/repay-source.zip" HEAD
+          cd "$RUNNER_TEMP/repay-release"
+          sha256sum repay-source.zip > SHA256SUMS
+          printf '%s\n' "$GITHUB_SHA" > COMMIT
+      - uses: actions/upload-artifact@v4
+        with:
+          name: repay-verified-source
+          path: ${{ runner.temp }}/repay-release/
+          retention-days: 3
+          if-no-files-found: error
