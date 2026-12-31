@@ -68,6 +68,7 @@ internal static class WalletProductCheckoutChecks
         check(MerchantCheckoutAdapters.ReadVerifiedCheckoutTotalMinor("<p>Subtotal 80.00 SAR</p>") is null, "Subtotal alone cannot authorize payment");
         check(MerchantCheckoutAdapters.ReadVerifiedCheckoutTotalMinor("<p>Total 80.00 USD</p>") is null, "Foreign or unknown currency cannot authorize a SAR payment");
         check(MerchantCheckoutAdapters.IsCartPage("https://independent.example/basket") && !MerchantCheckoutAdapters.AlreadyInCheckout("https://independent.example/basket", "<p>Basket</p>"), "Basket pages proceed to checkout instead of pretending payment is ready");
+        check(MerchantCheckoutAdapters.AlreadyInCheckout("https://shop.example/checkouts/test", "<p>Total 99 SAR</p>"), "Shopify plural checkout paths are recognized");
         var primary = new WalletVaultCard("primary", "Visa", "4242", 12, 2030, true);
         var secondary = new WalletVaultCard("secondary", "Mastercard", "4444", 12, 2030, true);
         check(WalletCardSelection.Select([primary, secondary], null)?.Id == "primary", "Primary enabled card is selected automatically");
@@ -98,6 +99,19 @@ internal static class WalletProductCheckoutChecks
         var missingForm = await filler.PrepareProductAsync(new CheckoutPrepareRequest(missingFormId, "owner", store.Address + "/payment/no-form", "127.0.0.1", 1, null, null, 9950, 0, null), default);
         check(missingForm.Status == "checkout_form_not_found", "A payment-like URL with no card form cannot become ready");
         await filler.CloseChallengeAsync(missingFormId);
+        store.CartCount = 0;
+        var directProductId = Guid.NewGuid().ToString("N");
+        var directProduct = await filler.PrepareProductAsync(new CheckoutPrepareRequest(directProductId, "owner", store.Address + "/product", "127.0.0.1", 1, null, null, 10000, 0, null, PreparedCheckoutOnly: true, SandboxOnly: true), default);
+        check(directProduct.Status != "ready" && store.CartCount == 0, "Payment-only never adds a product to the cart");
+        await filler.CloseChallengeAsync(directProductId);
+        var directId = Guid.NewGuid().ToString("N");
+        var direct = await filler.PrepareProductAsync(new CheckoutPrepareRequest(directId, "owner", store.Address + "/payment", "127.0.0.1", 1, null, null, 9950, 0, null, PreparedCheckoutOnly: true, SandboxOnly: true), default);
+        check(direct.Status == "ready" && direct.TotalMinor == 9950 && store.CartCount == 0, "Payment-only verifies an already prepared card checkout without mutating the cart");
+        await filler.CloseChallengeAsync(directId);
+        var mismatchId = Guid.NewGuid().ToString("N");
+        var mismatch = await filler.PrepareProductAsync(new CheckoutPrepareRequest(mismatchId, "owner", store.Address + "/payment", "127.0.0.1", 1, null, null, 9900, 0, null, PreparedCheckoutOnly: true, SandboxOnly: true), default);
+        check(mismatch.Status == "amount_mismatch" && mismatch.TotalMinor == 9950, "Payment-only rejects a mismatched total before approval");
+        await filler.CloseChallengeAsync(mismatchId);
         await filler.DisposeAsync();
 
         var phone = "966500000277";

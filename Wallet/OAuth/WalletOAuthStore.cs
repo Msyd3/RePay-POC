@@ -186,12 +186,12 @@ public sealed partial class ConversationStore
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
-    public async Task<WalletOAuthAccess?> ReadWalletOAuthAccessAsync(string token, DateTimeOffset now, CancellationToken ct)
+    public async Task<WalletOAuthAccess?> ReadWalletOAuthAccessAsync(string token, DateTimeOffset now, CancellationToken ct, string? requiredResource = null)
     {
         if (string.IsNullOrWhiteSpace(token) || token.Length < 32) return null;
         await using var db = CreateConnection(); await db.OpenAsync(ct); await using var cmd = db.CreateCommand();
         cmd.CommandText = $"""
-            SELECT t.user_id,t.connection_id,c.client_name
+            SELECT t.user_id,t.connection_id,c.client_name,t.scope,t.resource
             FROM {SchemaPrefix}repay_wallet_oauth_tokens t
             JOIN {SchemaPrefix}repay_wallet_agent_connections c ON c.id=t.connection_id
             WHERE t.token_hash=@hash AND t.kind='access' AND t.revoked=0 AND t.expires_at>@now AND c.revoked_at IS NULL
@@ -200,6 +200,8 @@ public sealed partial class ConversationStore
         Add(cmd, "hash", WalletHash(token)); Add(cmd, "now", WalletTime(now));
         await using var r = await cmd.ExecuteReaderAsync(ct);
         if (!await r.ReadAsync(ct)) return null;
+        if (requiredResource is not null && (r.IsDBNull(3) || r.GetString(3) != "wallet.pay"
+            || r.IsDBNull(4) || !string.Equals(r.GetString(4).TrimEnd('/'), requiredResource, StringComparison.Ordinal))) return null;
         var access = new WalletOAuthAccess(r.GetString(0), r.GetString(1), r.GetString(2));
         await r.DisposeAsync();
         var clientId = await ReadConnectionClientIdAsync(access.ConnectionId, ct);
