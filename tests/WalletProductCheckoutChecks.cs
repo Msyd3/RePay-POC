@@ -205,6 +205,25 @@ internal static class WalletProductCheckoutChecks
         var missing = await filler.FillAndSubmitAsync(Fill(lost), default);
         check(!missing.Completed && missing.Status == "checkout_session_expired" && store.SandboxSubmits == 2, "Lost session fails closed rather than starting another checkout");
 
+        var demo = Guid.NewGuid().ToString("N");
+        check((await filler.PrepareProductAsync(Prepare(demo, "/sandbox/handoff/login", false), default)).Status == "merchant_login_required"
+            && filler.FindHandoff(demo)?.DemoStep == "sign_in", "Synthetic checkout requests a compact sign-in step");
+        check(!await ProductCheckoutBrowser.AdvanceDemoAsync(demo, "verify", default), "Out-of-order demo step is refused");
+        check(await ProductCheckoutBrowser.AdvanceDemoAsync(demo, "create_account", default)
+            && (await ProductCheckoutBrowser.ResumeAsync(demo, default)).Status == "merchant_signup_required"
+            && filler.FindHandoff(demo)?.DemoStep == "register", "New synthetic customer can choose the registration path");
+        check(await ProductCheckoutBrowser.AdvanceDemoAsync(demo, "register", default)
+            && (await ProductCheckoutBrowser.ResumeAsync(demo, default)).Status == "merchant_login_required", "Demo registration returns to the sign-in step");
+        check(await ProductCheckoutBrowser.AdvanceDemoAsync(demo, "sign_in", default)
+            && (await ProductCheckoutBrowser.ResumeAsync(demo, default)).Status == "merchant_verification_required"
+            && filler.FindHandoff(demo)?.DemoStep == "verify", "Demo sign-in progresses to verification without a stored password");
+        check(await ProductCheckoutBrowser.AdvanceDemoAsync(demo, "verify", default)
+            && (await ProductCheckoutBrowser.ResumeAsync(demo, default)).Status == "merchant_details_required"
+            && filler.FindHandoff(demo)?.DemoStep == "delivery", "Demo verification progresses to delivery without a stored OTP");
+        check(await ProductCheckoutBrowser.AdvanceDemoAsync(demo, "delivery", default)
+            && (await ProductCheckoutBrowser.ResumeAsync(demo, default)).Status == "ready", "Fixed fake delivery data reaches the checkout without persisting personal data");
+        await filler.CloseChallengeAsync(demo);
+
         var uncertain = Guid.NewGuid().ToString("N");
         check((await filler.PrepareProductAsync(Prepare(uncertain, "/sandbox/uncertain", true), default)).Status == "ready", "Uncertain-outcome test prepares a synthetic checkout");
         var unknown = await filler.FillAndSubmitAsync(Fill(uncertain), default);
@@ -299,6 +318,35 @@ internal static class WalletProductCheckoutChecks
             if (fields["cardnumber"] != "4242424242424242" && fields["cardnumber"] != "4000000000000002") return Results.BadRequest();
             fixture.SandboxSubmits++;
             return Results.Redirect("/sandbox/paid");
+        });
+        fixture.App.MapGet("/sandbox/handoff/login", () => Results.Content("""
+            <form data-repay-demo-step="sign_in" method="post" action="/sandbox/handoff/login">
+              <button type="submit">Use test sign-in</button></form>
+            <form data-repay-demo-step="create_account" method="get" action="/sandbox/handoff/signup">
+              <button type="submit">Create demo account</button></form>
+            """, "text/html"));
+        fixture.App.MapPost("/sandbox/handoff/login", () => Results.Redirect("/sandbox/handoff/verify"));
+        fixture.App.MapGet("/sandbox/handoff/signup", () => Results.Content("""
+            <form data-repay-demo-step="register" method="post" action="/sandbox/handoff/signup">
+              <button type="submit">Register test account</button></form>
+            """, "text/html"));
+        fixture.App.MapPost("/sandbox/handoff/signup", () => Results.Redirect("/sandbox/handoff/login"));
+        fixture.App.MapGet("/sandbox/handoff/verify", () => Results.Content("""
+            <p>One-time verification (test)</p><form data-repay-demo-step="verify" method="post" action="/sandbox/handoff/verify">
+            <button type="submit">Verify demo</button></form>
+            """, "text/html"));
+        fixture.App.MapPost("/sandbox/handoff/verify", () => Results.Redirect("/sandbox/handoff/checkout"));
+        fixture.App.MapGet("/sandbox/handoff/checkout", () => Results.Content("""
+            <p>Shipping address</p><form data-repay-demo-step="delivery" method="post" action="/sandbox/handoff/checkout">
+            <input name="street" required /><input name="city" required /><button type="submit">Continue</button></form>
+            <form><input autocomplete="cc-number" /><input autocomplete="cc-exp" /><button type="submit">Pay</button></form>
+            """, "text/html"));
+        fixture.App.MapPost("/sandbox/handoff/checkout", async (HttpContext ctx) =>
+        {
+            var fields = await ctx.Request.ReadFormAsync();
+            if (fields["street"] != "1 Demo Street" || fields["city"] != "Demo City") return Results.BadRequest();
+            ctx.Response.Cookies.Append("fixture_cart", fixture.Ticket, new CookieOptions { HttpOnly = true, Path = "/sandbox" });
+            return Results.Redirect("/sandbox/checkout");
         });
         fixture.App.MapGet("/sandbox/uncertain", () => Results.Content("""
             <html><body><p>Order total SAR 99.50</p><form method="post" action="/sandbox/unknown">

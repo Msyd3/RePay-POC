@@ -24,6 +24,7 @@ public static class WalletHandoffEndpoints
                 reason = payment.FailureReason,
                 merchantHost = payment.MerchantHost,
                 expiresAt = session.ExpiresAt,
+                demoStep = session.DemoStep,
                 viewport = new { width = 390, height = 844 }
             });
         }).RequireRateLimiting("wallet-auth");
@@ -34,6 +35,7 @@ public static class WalletHandoffEndpoints
             if (owner.Result is not null) return owner.Result;
             var session = filler.FindHandoff(id);
             if (session is null || session.OwnerId != owner.UserId || session.SendInputAsync is null) return Results.NotFound();
+            if (session.DemoStep is not null) return Results.BadRequest(new { error = "demo_step_required" });
             if (session.CardFillActive) return Results.Conflict(new { error = "card_entry_in_progress" });
             var body = await ctx.Request.ReadFromJsonAsync<JsonElement>(ct);
             await session.SendInputAsync(body.GetRawText());
@@ -46,11 +48,29 @@ public static class WalletHandoffEndpoints
             if (owner.Result is not null) return owner.Result;
             var payment = await db.ReadWalletVaultPaymentAsync(owner.UserId!, id, DateTimeOffset.UtcNow, ct);
             if (payment is null) return Results.NotFound();
+            if (payment.Status != "needs_customer_action") return Results.Conflict(new { error = "handoff_not_pending" });
             var session = filler.FindHandoff(id);
             if (session is null || session.OwnerId != owner.UserId) return Results.NotFound();
+            if (session.DemoStep is { } demoStep)
+            {
+                if (payment.Status != "needs_customer_action" || ctx.Request.ContentLength is > 256)
+                    return Results.BadRequest(new { error = "invalid_demo_step" });
+                var body = await ctx.Request.ReadFromJsonAsync<JsonElement>(ct);
+                if (body.ValueKind != JsonValueKind.Object || body.EnumerateObject().Count() != 1
+                    || !body.TryGetProperty("demoStep", out var step) || step.ValueKind != JsonValueKind.String
+                    || (step.GetString() != demoStep && !(demoStep == "sign_in" && step.GetString() == "create_account")))
+                    return Results.BadRequest(new { error = "invalid_demo_step" });
+                if (!await ProductCheckoutBrowser.AdvanceDemoAsync(id, step.GetString()!, ct))
+                    return Results.Conflict(new { error = "demo_step_changed" });
+            }
             var prepared = await ProductCheckoutBrowser.ResumeAsync(id, ct);
             if (prepared.Status is "merchant_login_required" or "merchant_signup_required" or "merchant_verification_required" or "merchant_details_required")
-                return Results.Ok(new { status = "needs_customer_action", reason = prepared.Status });
+            {
+                var next = filler.FindHandoff(id);
+                if (next is null || payment.ActionUrl is null) return Results.NotFound();
+                await db.SetWalletPaymentHandoffAsync(owner.UserId!, id, prepared.Status, payment.ActionUrl, next.ExpiresAt, ct);
+                return Results.Ok(new { status = "needs_customer_action", reason = prepared.Status, demoStep = next.DemoStep });
+            }
             if (prepared.Status != "ready")
             {
                 await db.MarkWalletVaultPaymentAsync(owner.UserId!, id, "failed", null, DateTimeOffset.UtcNow, ct, reason: prepared.Status);

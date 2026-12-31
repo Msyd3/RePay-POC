@@ -18,6 +18,7 @@ internal sealed class PreparedCheckout : IAsyncDisposable
     public CheckoutPrepareRequest? Request { get; set; }
     public string? LatestFrame { get; set; }
     public bool CardFillActive { get; set; }
+    public SemaphoreSlim DemoGate { get; } = new(1, 1);
     public ICDPSession? Cdp { get; set; }
     public int? LastStatus { get; set; }
 
@@ -205,10 +206,56 @@ internal static class ProductCheckoutBrowser
             OwnerId = session.OwnerId,
             MerchantHost = session.MerchantHost,
             ExpiresAt = session.ExpiresAt,
+            DemoStep = DemoStep(session),
             LatestFrame = session.LatestFrame,
             CardFillActive = session.CardFillActive,
             SendInputAsync = json => HandleInputAsync(session, json)
         };
+    }
+
+    // Only the isolated synthetic fixture can use a typed-step sheet. No
+    // third-party password/OTP/address is accepted by this endpoint.
+    private static string? DemoStep(PreparedCheckout session)
+    {
+        if (session.Request?.SandboxOnly != true || session.CardFillActive
+            || session.ExpiresAt <= DateTimeOffset.UtcNow
+            || !Uri.TryCreate(session.Page.Url, UriKind.Absolute, out var current)
+            || current.Scheme != "http" || current.Host != "127.0.0.1"
+            || current.GetLeftPart(UriPartial.Authority) != new Uri(session.Request.ProductUrl).GetLeftPart(UriPartial.Authority))
+            return null;
+        return current.AbsolutePath switch
+        {
+            "/sandbox/handoff/login" => "sign_in",
+            "/sandbox/handoff/signup" => "register",
+            "/sandbox/handoff/verify" => "verify",
+            "/sandbox/handoff/checkout" => "delivery",
+            _ => null
+        };
+    }
+
+    public static async Task<bool> AdvanceDemoAsync(string paymentId, string expectedStep, CancellationToken ct)
+    {
+        if (!Sessions.TryGetValue(paymentId, out var session)) return false;
+        await session.DemoGate.WaitAsync(ct);
+        try
+        {
+            var previous = DemoStep(session);
+            if (previous != expectedStep && !(previous == "sign_in" && expectedStep == "create_account")) return false;
+            var scope = session.Page.Locator("form[data-repay-demo-step='" + expectedStep + "']");
+            if (await scope.CountAsync() != 1) return false;
+            if (expectedStep == "delivery")
+            {
+                // Fixed fake shipping information. There is no personal data
+                // vault, persistence or user-entered secret in this fixture.
+                await scope.Locator("input[name='street']").FillAsync("1 Demo Street");
+                await scope.Locator("input[name='city']").FillAsync("Demo City");
+            }
+            var button = scope.Locator("button[type='submit']");
+            if (await button.CountAsync() != 1) return false;
+            await button.ClickAsync();
+            return DemoStep(session) != previous;
+        }
+        finally { session.DemoGate.Release(); }
     }
 
     public static async Task StartScreencastAsync(PreparedCheckout session)
@@ -332,7 +379,7 @@ internal static class ProductCheckoutBrowser
 
     private static async Task<CheckoutPrepareResult> HandoffAsync(PreparedCheckout session, string reason)
     {
-        await StartScreencastAsync(session);
+        if (DemoStep(session) is null) await StartScreencastAsync(session);
         return new CheckoutPrepareResult(reason, CookiesJson: await ExportCookiesAsync(session));
     }
 
@@ -408,7 +455,7 @@ internal static class ProductCheckoutBrowser
 
     private static async Task HandleInputAsync(PreparedCheckout session, string json)
     {
-        if (session.CardFillActive) return;
+        if (session.CardFillActive || DemoStep(session) is not null) return;
         if (!MerchantCheckoutAdapters.HostAllowed(session.Page.Url, session.MerchantHost))
         {
             if (session.Request is not null)

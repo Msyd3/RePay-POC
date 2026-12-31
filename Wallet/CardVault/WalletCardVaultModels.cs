@@ -76,6 +76,7 @@ public sealed class ProductHandoffSession
     public required string OwnerId { get; init; }
     public required string MerchantHost { get; init; }
     public required DateTimeOffset ExpiresAt { get; init; }
+    public string? DemoStep { get; init; }
     public string? LatestFrame { get; set; }
     public bool CardFillActive { get; set; }
     public Func<string, Task>? SendInputAsync { get; init; }

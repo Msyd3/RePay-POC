@@ -71,7 +71,7 @@ public static class WalletMcpEndpoints
                         }
                     },
                     serverInfo = new { name = "repay-wallet", version = "1.0.0" },
-                    instructions = "Find the product, present available store/variant/delivery options in the conversation and use the customer-selected options. In a sandbox fixture, use checkoutMode=sandbox_auto with an already prepared transferable checkoutUrl if available and productUrl for fallback. Otherwise call repay_pay with productUrl; do not ask the customer to prepare a cart or list cards first. The server selects the enabled primary card automatically. Only ask to add a card when status is no_saved_card and addCardUrl is returned. Only present approvalUrl for pending or needs_cvv with a positive amount. For needs_customer_action present actionUrl and poll get_payment_status. If preparation fails, explain the precise reason. Use search_products only if you cannot search the web yourself."
+                    instructions = "Find the product, present available store/variant/delivery options in the conversation and use the customer-selected options. In a sandbox fixture, use checkoutMode=sandbox_auto with an already prepared transferable checkoutUrl if available and productUrl for fallback. Otherwise call repay_pay with productUrl; do not ask the customer to prepare a cart or list cards first. The server selects the enabled primary card automatically. Only ask to add a card when status is no_saved_card and addCardUrl is returned. Only present approvalUrl for pending or needs_cvv with a positive amount. For needs_customer_action present actionUrl and poll get_payment_status. Never request passwords, verification codes or personal delivery details in the chat or pass them in MCP arguments. Use the verified merchant sign-in or secure wallet action; signup happens on the merchant website. If preparation fails, explain the precise reason. Use search_products only if you cannot search the web yourself."
                 });
             }
             if (method is "notifications/initialized" or "initialized")
@@ -95,6 +95,8 @@ public static class WalletMcpEndpoints
             var args = parms.TryGetProperty("arguments", out var argsEl) && argsEl.ValueKind == JsonValueKind.Object ? argsEl : default;
             if (args.ValueKind == JsonValueKind.Object && ContainsCardArgument(args))
                 return ToolError(id, "card_data_rejected");
+            if (args.ValueKind == JsonValueKind.Object && ContainsPersonalArgument(args))
+                return ToolError(id, "personal_data_rejected");
             return name switch
             {
                 "list_saved_cards" => await ListCards(id, db, cfg, ownerId, ct),
@@ -295,7 +297,7 @@ public static class WalletMcpEndpoints
         payment.Status == "needs_customer_action" ? payment.FallbackUrl : null,
         payment.Status == "needs_customer_action"
             ? payment.FailureReason is "merchant_login_required" or "merchant_signup_required" or "merchant_verification_required" or "merchant_details_required"
-                ? "send actionUrl to the customer so they can sign in or enter the store checkout details, then keep polling"
+                ? "Send only actionUrl to the customer. Never collect credentials, verification codes, or personal details in chat. Sign in on the verified merchant page, then keep polling."
                 : "send actionUrl to the customer in the chat so they can complete their bank's verification"
             : payment.FailureReason == "checkout_outcome_unknown" ? "The payment outcome is unknown. Do not initiate another purchase; verify the existing order with the merchant." : null,
         payment.ProductName,
@@ -328,6 +330,23 @@ public static class WalletMcpEndpoints
         var cleaned = new string(raw.Where(c => !char.IsControl(c)).ToArray()).Trim();
         if (cleaned.Length == 0 || cleaned.Length > max) return null;
         return cleaned;
+    }
+
+    private static bool ContainsPersonalArgument(JsonElement value)
+    {
+        if (value.ValueKind == JsonValueKind.Array)
+            return value.EnumerateArray().Any(ContainsPersonalArgument);
+        if (value.ValueKind != JsonValueKind.Object) return false;
+        foreach (var property in value.EnumerateObject())
+        {
+            var key = new string(property.Name.Where(char.IsLetterOrDigit).ToArray()).ToLowerInvariant();
+            if (key is "password" or "passcode" or "otp" or "verificationcode" or "onetimecode"
+                or "email" or "phone" or "mobile" or "address" or "shippingaddress" or "billingaddress"
+                or "street" or "postalcode" or "credentials" or "accesstoken" or "refreshtoken" or "sessioncookie")
+                return true;
+            if (ContainsPersonalArgument(property.Value)) return true;
+        }
+        return false;
     }
 
     private static bool ContainsCardArgument(JsonElement args)

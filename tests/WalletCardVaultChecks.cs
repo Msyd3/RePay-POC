@@ -260,6 +260,12 @@ internal static class WalletCardVaultChecks
             check(body.Contains("card_data_rejected") && !body.Contains(Pan), "MCP rejects card data in tool arguments");
         }
 
+        using (var sensitive = await McpCall(client, grant, "repay_pay", new { password = "demo-only-test", otp = "000000", shippingAddress = "demo-only-street" }))
+        {
+            var body = await sensitive.Content.ReadAsStringAsync();
+            check(body.Contains("personal_data_rejected") && !body.Contains("demo-only-test") && !body.Contains("demo-only-street"), "MCP rejects explicitly named personal details and credentials");
+        }
+
         string requestId, quoteVersion, merchantId;
         using (var pay = await McpCall(client, grant, "repay_pay", new { merchantHost = "127.0.0.1", checkoutUrl = merchantAddress + "/pay", amountMinor = 24900, currency = "SAR", merchantName = "Test Shop", productName = "Blue mug" }))
         {
