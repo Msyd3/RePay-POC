@@ -10,7 +10,7 @@ public sealed record WalletVaultPayment(
     string Brand, string Last4, string? PaymentReference, string? ActionUrl = null, bool? RequiresCvv = null,
     DateTimeOffset? ChallengeExpiresAt = null, string? FallbackUrl = null, string? AgentName = null, string? ProductName = null,
     string? FailureReason = null, bool AgentVerified = false, string? AgentKey = null,
-    DateTimeOffset? CreatedAt = null, DateTimeOffset? UpdatedAt = null);
+    DateTimeOffset? CreatedAt = null, DateTimeOffset? UpdatedAt = null, bool RequiresPreparedSession = false);
 
 public static class WalletPaymentReasons
 {
@@ -57,13 +57,13 @@ public static class WalletCardSelection
 public sealed record AgentPaymentView(
     string RequestId, string Status, string? ApprovalUrl, string ApprovalId, string MerchantName,
     long AmountMinor, string Currency, string? Brand, string? Last4, string? PaymentReference, string? ActionUrl, string? FallbackUrl, string? CustomerInstruction,
-    string? ProductName, string? Reason);
+    string? ProductName, string? Reason, string? CheckoutMode = null, bool TestMode = false);
 
 public sealed record CheckoutFillRequest(string PaymentId, string CheckoutUrl, string MerchantHost, long AmountMinor, string Currency,
-    string Pan, int ExpiryMonth, int ExpiryYear, string CardholderName, string? Cvv, long OverageCapMinor = 0);
+    string Pan, int ExpiryMonth, int ExpiryYear, string CardholderName, string? Cvv, long OverageCapMinor = 0, bool RequiresPreparedSession = false);
 
 public sealed record CheckoutPrepareRequest(string PaymentId, string OwnerId, string ProductUrl, string MerchantHost, int Quantity,
-    string? Variant, string? Notes, long AmountMinor, long OverageCapMinor, string? CookiesJson);
+    string? Variant, string? Notes, long AmountMinor, long OverageCapMinor, string? CookiesJson, bool PreparedCheckoutOnly = false, bool SandboxOnly = false);
 
 public sealed record CheckoutOption(string Name, string[] Values);
 

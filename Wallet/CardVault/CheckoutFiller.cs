@@ -18,9 +18,14 @@ public sealed class CompositeCheckoutFiller(IOptions<RePayOptions> options, ILog
     {
         if (!WalletCardVaultRules.TryCheckoutUrl(request.CheckoutUrl, request.MerchantHost, options.Value.WalletCheckoutAllowLoopback, out _))
             return new CheckoutFillResult(false, "checkout_url_rejected");
-        await CloseChallengeAsync(request.PaymentId);
+        // A prepared checkout owns the cart and its cookies. Never tear it down
+        // before consuming the approved quote, and never reopen a product after
+        // a prepared session has been lost (including after process restart).
         if (ProductCheckoutBrowser.Sessions.ContainsKey(request.PaymentId))
             return await ProductCheckoutBrowser.FillPreparedAsync(request, sessions, ct);
+        if (request.RequiresPreparedSession)
+            return new CheckoutFillResult(false, "checkout_session_expired");
+        await CloseChallengeAsync(request.PaymentId);
         try
         {
             var chrome = await ChromeCheckoutFiller.FillAsync(request, sessions, ct);

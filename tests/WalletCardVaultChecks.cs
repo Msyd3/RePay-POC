@@ -874,6 +874,50 @@ internal static class WalletCardVaultChecks
             check(response.Headers.TryGetValues("Access-Control-Allow-Methods", out var methods) && methods.Single().Contains("DELETE"), "CORS allows passkey DELETE from the wallet origin");
         }
 
+        // Both routes exercise the real MCP, approval and status endpoints against
+        // a loopback-only merchant. No live cards, merchant or charge is involved.
+        await using (var fixture = await WalletProductCheckoutChecks.StartSallaFixtureAsync())
+        {
+            foreach (var agentPrepared in new[] { true, false })
+            {
+                var expectedMode = agentPrepared ? "agent_checkout" : "repay_checkout";
+                var handoffUrl = fixture.Address + (agentPrepared ? "/sandbox/agent-handoff/" + fixture.Ticket : "/sandbox/product");
+                using var begin = await McpCall(client, grant, "repay_pay", new
+                {
+                    checkoutMode = "sandbox_auto", checkoutUrl = handoffUrl, productUrl = fixture.Address + "/sandbox/product",
+                    merchantHost = "127.0.0.1", merchantName = "Sandbox Test Store", productName = "Test mug",
+                    amountMinor = 9950, currency = "SAR", cardId
+                });
+                var body = await begin.Content.ReadAsStringAsync();
+                var payment = JsonDocument.Parse(body).RootElement.GetProperty("result").GetProperty("structuredContent");
+                check(payment.GetProperty("checkoutMode").GetString() == expectedMode && payment.GetProperty("testMode").GetBoolean()
+                    && payment.GetProperty("status").GetString() == "pending" && !body.Contains(Pan),
+                    expectedMode + " returns one approval and no card secrets");
+                var id = payment.GetProperty("requestId").GetString()!;
+                using var quoteRequest = WalletGet("/api/wallet/approvals/" + id, session);
+                using var quoteResponse = await client.SendAsync(quoteRequest);
+                var quote = JsonDocument.Parse(await quoteResponse.Content.ReadAsStringAsync()).RootElement;
+                var signed = await AssertionFor(client, session, csrf, id, unknownReplacement, webOrigin);
+                var before = fixture.SandboxSubmits;
+                using var approval = WalletPost("/api/wallet/approvals/" + id + "/decision", session, csrf, new
+                {
+                    merchantId = quote.GetProperty("merchantId").GetString(), amountMinor = 9950,
+                    currency = "SAR", quoteVersion = quote.GetProperty("quoteVersion").GetString(), decision = "approve",
+                    cvv = "123", webauthn = signed
+                });
+                using var approved = await client.SendAsync(approval);
+                check(approved.IsSuccessStatusCode && (await approved.Content.ReadAsStringAsync()).Contains("filled")
+                    && fixture.SandboxSubmits == before + 1, expectedMode + " approves and submits once");
+                using var status = await McpCall(client, grant, "get_payment_status", new { requestId = id });
+                var stateBody = await status.Content.ReadAsStringAsync();
+                var state = JsonDocument.Parse(stateBody).RootElement.GetProperty("result").GetProperty("structuredContent");
+                check(state.GetProperty("testMode").GetBoolean() && state.GetProperty("status").GetString() == "filled"
+                    && state.GetProperty("paymentReference").GetString() is not null && !stateBody.Contains(Pan),
+                    expectedMode + " status is explicitly synthetic and contains no card data");
+            }
+            check(fixture.SandboxCartAdds == 1 && fixture.SandboxSubmits == 2, "Dual checkout MCP uses no manual cart and one submit per approval");
+        }
+
         var joined = string.Join('\n', logs.Lines);
         check(!joined.Contains(Pan) && !joined.Contains(PanDelete) && !joined.Contains(PanCvv) && !joined.Contains(PanOtp) && !joined.Contains(PanThree) && !joined.Contains(PanRace) && !joined.Contains(savedFingerprint) && !joined.Contains("\"739\"") && !joined.Contains("cvv=739") && !joined.Contains("\"123\"") && !joined.Contains("482913") && !joined.Contains("\"cvv\""), "Server logs never contain PAN, card fingerprint, CVV, or challenge codes");
         await app.StopAsync();

@@ -47,6 +47,21 @@ internal static class ProductCheckoutBrowser
             IsMobile = true,
             HasTouch = true
         });
+        if (request.SandboxOnly)
+        {
+            // The new automatic route is a fixture, never a live merchant browser.
+            // Prevent redirects/subresources from reaching another origin.
+            var origin = new Uri(request.ProductUrl).GetLeftPart(UriPartial.Authority);
+            await context.RouteAsync("**/*", async route =>
+            {
+                if (Uri.TryCreate(route.Request.Url, UriKind.Absolute, out var url)
+                    && url.Scheme == Uri.UriSchemeHttp && url.Host == "127.0.0.1"
+                    && url.GetLeftPart(UriPartial.Authority) == origin)
+                    await route.ContinueAsync();
+                else
+                    await route.AbortAsync();
+            });
+        }
         await RestoreCookiesAsync(context, request.CookiesJson, request.MerchantHost);
         var page = await context.NewPageAsync();
         page.SetDefaultTimeout(15000);
@@ -91,6 +106,13 @@ internal static class ProductCheckoutBrowser
     {
         if (!Sessions.TryGetValue(request.PaymentId, out var session))
             return new CheckoutFillResult(false, "checkout_form_not_found");
+        if (session.ExpiresAt <= DateTimeOffset.UtcNow)
+        {
+            await CloseAsync(request.PaymentId);
+            return new CheckoutFillResult(false, "checkout_session_expired");
+        }
+        if (session.Request?.SandboxOnly == true && request.Pan is not ("4000000000000002" or "4242424242424242"))
+            return new CheckoutFillResult(false, "sandbox_test_card_required");
         session.CardFillActive = true;
         try
         {
@@ -212,7 +234,11 @@ internal static class ProductCheckoutBrowser
         if (MerchantCheckoutAdapters.LooksBlocked(session.LastStatus, html))
             return Fail(session, platform, "merchant_unsupported", null);
         var wall = Wall(page.Url, html);
+        if (wall is not null && request.PreparedCheckoutOnly)
+            return Fail(session, platform, "agent_checkout_unavailable", null);
         if (wall is not null) return await HandoffAsync(session, wall);
+        if (request.PreparedCheckoutOnly && !MerchantCheckoutAdapters.AlreadyInCheckout(page.Url, html))
+            return Fail(session, platform, "agent_checkout_unavailable", null);
         if (MerchantCheckoutAdapters.IsCartPage(page.Url) && !MerchantCheckoutAdapters.HasCardFields(html))
         {
             if (MerchantCheckoutAdapters.LooksEmptyCart(page.Url, html))
@@ -259,7 +285,10 @@ internal static class ProductCheckoutBrowser
             return Fail(session, platform, "cart_failed", MerchantCheckoutAdapters.CartCount(html));
         var needsShipping = MerchantCheckoutAdapters.NeedsShipping(html);
         if (MerchantCheckoutAdapters.NeedsUnfilledCheckoutDetails(html))
+        {
+            if (request.PreparedCheckoutOnly) return Fail(session, platform, "agent_checkout_unavailable", null);
             return await HandoffAsync(session, "merchant_details_required");
+        }
         html = await page.ContentAsync();
         var form = await FindPaymentFormOnAsync(page);
         if (form is null || form.Value.Submit is null)
@@ -267,7 +296,9 @@ internal static class ProductCheckoutBrowser
         var total = MerchantCheckoutAdapters.ReadVerifiedCheckoutTotalMinor(html);
         if (total is null or <= 0)
             return Fail(session, platform, "amount_unavailable", null);
-        if (total is { } amount && !MerchantCheckoutAdapters.AmountAllowed(request.AmountMinor, amount, request.OverageCapMinor))
+        if (total is { } amount && (request.PreparedCheckoutOnly
+                ? amount != request.AmountMinor
+                : !MerchantCheckoutAdapters.AmountAllowed(request.AmountMinor, amount, request.OverageCapMinor)))
             return new CheckoutPrepareResult("amount_mismatch", amount, await ExportCookiesAsync(session), needsShipping);
         var cookies = await ExportCookiesAsync(session);
         Log(session, platform, MerchantCheckoutAdapters.CartCount(html), "ready");
@@ -281,7 +312,7 @@ internal static class ProductCheckoutBrowser
     }
 
     private static void Log(PreparedCheckout session, string platform, int? cart, string result) =>
-        Console.WriteLine($"checkout-step platform={platform} url={session.Page.Url} cart={cart?.ToString() ?? "unknown"} result={result}");
+        Console.WriteLine($"checkout-step platform={platform} merchant={session.MerchantHost} cart={cart?.ToString() ?? "unknown"} result={result}");
 
     private static async Task<CheckoutPrepareResult> HandoffAsync(PreparedCheckout session, string reason)
     {

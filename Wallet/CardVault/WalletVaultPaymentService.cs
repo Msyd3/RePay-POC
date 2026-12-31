@@ -13,7 +13,11 @@ public sealed class WalletVaultPaymentService(ConversationStore db, ICheckoutFil
             || decision.Currency != payment.Currency || decision.QuoteVersion != payment.QuoteVersion)
             return null;
         if (IsSettled(payment.Status))
+        {
+            if (payment.Status is "denied" or "expired" or "failed")
+                await filler.CloseChallengeAsync(id);
             return decision.Decision is "approve" or "deny" ? payment : null;
+        }
         if (payment.Status == "needs_cvv" && decision.Decision == "approve")
         {
             if (!WalletCardVaultRules.ValidCvv(cvv, payment.Brand)) return null;
@@ -21,8 +25,12 @@ public sealed class WalletVaultPaymentService(ConversationStore db, ICheckoutFil
         }
         if (payment.Status != "pending") return await WaitForFillAsync(ownerId, id, ct);
         if (decision.Decision == "deny")
-            return await db.DenyWalletVaultPaymentAsync(ownerId, id, decision, now, ct)
-                ? await db.ReadWalletVaultPaymentAsync(ownerId, id, now, ct) : await WaitForFillAsync(ownerId, id, ct);
+        {
+            if (!await db.DenyWalletVaultPaymentAsync(ownerId, id, decision, now, ct))
+                return await WaitForFillAsync(ownerId, id, ct);
+            await filler.CloseChallengeAsync(id);
+            return await db.ReadWalletVaultPaymentAsync(ownerId, id, now, ct);
+        }
         if (decision.Decision != "approve") return null;
         if (!WalletCardVaultRules.ValidCvv(cvv, payment.Brand)) return null;
         if (!await db.ClaimWalletVaultFillAsync(ownerId, id, ct))
@@ -84,7 +92,7 @@ public sealed class WalletVaultPaymentService(ConversationStore db, ICheckoutFil
         {
             var fill = await filler.FillAndSubmitAsync(new CheckoutFillRequest(
                 payment.Id, payment.CheckoutUrl, payment.MerchantHost, payment.AmountMinor, payment.Currency,
-                opened.Value.Pan, opened.Value.Month, opened.Value.Year, opened.Value.Name, secret, options.Value.WalletCheckoutOverageCapMinor), ct);
+                opened.Value.Pan, opened.Value.Month, opened.Value.Year, opened.Value.Name, secret, options.Value.WalletCheckoutOverageCapMinor, payment.RequiresPreparedSession), ct);
             return await ApplyFillAsync(ownerId, payment.Id, fill, ct);
         }
         finally
@@ -207,7 +215,7 @@ public sealed class WalletVaultPaymentService(ConversationStore db, ICheckoutFil
         "cart_failed" => "cart_failed",
         "merchant_details_required" => "merchant_details_required",
         "failed" => "bank_declined",
-        "challenge_expired" => "expired",
+        "challenge_expired" or "checkout_session_expired" => "expired",
         _ => "fill_error"
     };
 }

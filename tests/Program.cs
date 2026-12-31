@@ -7,6 +7,11 @@ using Microsoft.Extensions.Logging.Abstractions;
 using RePay.WhatsAppPoc.Services;
 
 void Check(bool ok, string label) { if (!ok) throw new Exception(label); Console.WriteLine("PASS " + label); }
+if (args.Contains("--checkout-sandbox-only"))
+{
+    await WalletProductCheckoutChecks.RunSandboxRoutesAsync(Check);
+    return;
+}
 CardBrandChecks.Run(Check);
 await AnalyticsUserListChecks.RunAsync(Check);
 // Exercise registration through real orchestrator/store code, with only Meta
@@ -859,6 +864,8 @@ await WalletSecurityChecks.RunAsync(registrationStore,registeredId,registrationP
     await registrationStore.InitializeWalletAsync();
 }
 await WalletDeletionChecks.RunAsync(registrationStore,Check);
+if (Environment.GetEnvironmentVariable("REPAY_CHECKOUT_SANDBOX") == "1")
+    await WalletProductCheckoutChecks.RunSandboxRoutesAsync(Check);
 var pgEnvironment=Environment.GetEnvironmentVariable("REPAY_TEST_POSTGRES");
 if(!string.IsNullOrWhiteSpace(pgEnvironment))
 {
