@@ -107,7 +107,7 @@ const copy = {
   ar: {
     addBubble: "أضف بطاقتك من الرابط الآمن لإكمال الطلب",
     vault: "خزنة ري باي الآمنة",
-    vaultNote: "لا تُشارك بيانات بطاقتك مع التاجر أو الوكيل",
+    vaultNote: "لا تظهر بيانات بطاقتك لوكيل الذكاء الاصطناعي",
     addCard: "إضافة بطاقة بنكية",
     confirm: "تأكيد عملية الدفع",
     success: "تم الدفع بنجاح",
@@ -127,6 +127,10 @@ const copy = {
       fill_failed: "السبب: تعذر تعبئة بيانات الدفع",
       card_removed: "السبب: حُذفت البطاقة",
       merchant_unsupported: "السبب: تعذر الوصول إلى صفحة المتجر",
+      checkout_required: "السبب: لم يجهّز الوكيل صفحة الدفع بعد",
+      agent_checkout_unavailable: "السبب: جلسة الدفع غير قابلة للنقل",
+      merchant_integration_required: "السبب: تكامل الدفع لدى المتجر غير مفعّل",
+      invalid_merchant: "السبب: تعذر التحقق من نطاق المتجر",
       cart_failed: "السبب: تعذر تجهيز السلة",
       amount_mismatch: "السبب: تغيّر المبلغ النهائي",
       amount_unavailable: "السبب: تعذر التحقق من الإجمالي",
@@ -137,7 +141,7 @@ const copy = {
   en: {
     addBubble: "Add your card securely to complete the payment",
     vault: "RePay Secure Vault",
-    vaultNote: "Your card details are not shared with the merchant or agent",
+    vaultNote: "Your card details are never shown to the AI agent",
     addCard: "Add a payment card",
     confirm: "Confirm payment",
     success: "Payment successful",
@@ -157,6 +161,10 @@ const copy = {
       fill_failed: "Reason: Card details could not be filled",
       card_removed: "Reason: The card was removed",
       merchant_unsupported: "Reason: The merchant page could not be reached",
+      checkout_required: "Reason: The agent has not prepared checkout",
+      agent_checkout_unavailable: "Reason: The checkout session cannot be transferred",
+      merchant_integration_required: "Reason: Merchant payment integration is not enabled",
+      invalid_merchant: "Reason: The merchant domain could not be verified",
       cart_failed: "Reason: The cart could not be prepared",
       amount_mismatch: "Reason: The final amount changed",
       amount_unavailable: "Reason: The checkout total could not be verified",
@@ -216,7 +224,7 @@ function render(){
     root.querySelector("button").onclick = () => openLink(url);
   };
   if (data) {
-    const status = data.status;
+    const status = data.status || data.error;
     const addUrl = safeWalletUrl(data.addCardUrl, "/cards/add/");
     const needsCard = status === "no_saved_card" || (KIND === "add-card" && Array.isArray(data.cards) && data.cards.length === 0);
     const enableUrl = safeWalletUrl(data.cardsUrl, "/cards/");
@@ -235,10 +243,11 @@ function render(){
         card(t.cvv, approvalUrl, true);
       } else if (status === "needs_customer_action" && actionUrl) {
         const merchantAction = /^merchant_/.test(data.reason || "");
-        card(merchantAction ? (locale === "ar" ? "أكمل بيانات المتجر" : "Complete store checkout") : t.bank, actionUrl, !merchantAction && hasAmount);
+        if (merchantAction) root.innerHTML = `<div class="card reject"><div class="row"><div class="lead">${CROSS}<strong>${t.failed}</strong></div></div><p class="reason">${reasonText("checkout_required")}</p></div>`;
+        else card(t.bank, actionUrl, hasAmount);
       } else if (status === "filled" && hasAmount) {
         root.innerHTML = `<div class="card success row"><div class="lead">${CHECK}<strong>${t.success}</strong></div>${amount(data.amountMinor, SAR_OK)}</div>`;
-      } else if (["denied","rejected","declined","failed","expired","merchant_unsupported","cart_failed","checkout_form_not_found","amount_mismatch","amount_unavailable","out_of_stock","variant_not_found"].includes(status)) {
+      } else if (["denied","rejected","declined","failed","expired","merchant_unsupported","checkout_required","agent_checkout_unavailable","merchant_integration_required","invalid_merchant","cart_failed","checkout_form_not_found","amount_mismatch","amount_unavailable","out_of_stock","variant_not_found"].includes(status)) {
         const rejected = ["denied","rejected","declined"].includes(status);
         const title = rejected ? t.rejected : t.failed;
         const reason = data.reason || (rejected ? "customer_denied" : status);
@@ -394,7 +403,7 @@ const copy = {
   ar: {
     addBubble: "أضف بطاقتك من الرابط الآمن لإكمال الطلب",
     vault: "خزنة ري باي الآمنة",
-    vaultNote: "لا تُشارك بيانات بطاقتك مع التاجر أو الوكيل",
+    vaultNote: "لا تظهر بيانات بطاقتك لوكيل الذكاء الاصطناعي",
     addCard: "إضافة بطاقة بنكية",
     confirm: "تأكيد عملية الدفع",
     success: "تم الدفع بنجاح",
@@ -414,6 +423,10 @@ const copy = {
       fill_failed: "السبب: تعذر تعبئة بيانات الدفع",
       card_removed: "السبب: حُذفت البطاقة",
       merchant_unsupported: "السبب: تعذر الوصول إلى صفحة المتجر",
+      checkout_required: "السبب: لم يجهّز الوكيل صفحة الدفع بعد",
+      agent_checkout_unavailable: "السبب: جلسة الدفع غير قابلة للنقل",
+      merchant_integration_required: "السبب: تكامل الدفع لدى المتجر غير مفعّل",
+      invalid_merchant: "السبب: تعذر التحقق من نطاق المتجر",
       cart_failed: "السبب: تعذر تجهيز السلة",
       amount_mismatch: "السبب: تغيّر المبلغ النهائي",
       amount_unavailable: "السبب: تعذر التحقق من الإجمالي",
@@ -424,7 +437,7 @@ const copy = {
   en: {
     addBubble: "Add your card securely to complete the payment",
     vault: "RePay Secure Vault",
-    vaultNote: "Your card details are not shared with the merchant or agent",
+    vaultNote: "Your card details are never shown to the AI agent",
     addCard: "Add a payment card",
     confirm: "Confirm payment",
     success: "Payment successful",
@@ -444,6 +457,10 @@ const copy = {
       fill_failed: "Reason: Card details could not be filled",
       card_removed: "Reason: The card was removed",
       merchant_unsupported: "Reason: The merchant page could not be reached",
+      checkout_required: "Reason: The agent has not prepared checkout",
+      agent_checkout_unavailable: "Reason: The checkout session cannot be transferred",
+      merchant_integration_required: "Reason: Merchant payment integration is not enabled",
+      invalid_merchant: "Reason: The merchant domain could not be verified",
       cart_failed: "Reason: The cart could not be prepared",
       amount_mismatch: "Reason: The final amount changed",
       amount_unavailable: "Reason: The checkout total could not be verified",
@@ -503,7 +520,7 @@ function render(){
     root.querySelector("button").onclick = () => openLink(url);
   };
   if (data) {
-    const status = data.status;
+    const status = data.status || data.error;
     const addUrl = safeWalletUrl(data.addCardUrl, "/cards/add/");
     const needsCard = status === "no_saved_card" || (KIND === "add-card" && Array.isArray(data.cards) && data.cards.length === 0);
     const enableUrl = safeWalletUrl(data.cardsUrl, "/cards/");
@@ -522,10 +539,11 @@ function render(){
         card(t.cvv, approvalUrl, true);
       } else if (status === "needs_customer_action" && actionUrl) {
         const merchantAction = /^merchant_/.test(data.reason || "");
-        card(merchantAction ? (locale === "ar" ? "أكمل بيانات المتجر" : "Complete store checkout") : t.bank, actionUrl, !merchantAction && hasAmount);
+        if (merchantAction) root.innerHTML = `<div class="card reject"><div class="row"><div class="lead">${CROSS}<strong>${t.failed}</strong></div></div><p class="reason">${reasonText("checkout_required")}</p></div>`;
+        else card(t.bank, actionUrl, hasAmount);
       } else if (status === "filled" && hasAmount) {
         root.innerHTML = `<div class="card success row"><div class="lead">${CHECK}<strong>${t.success}</strong></div>${amount(data.amountMinor, SAR_OK)}</div>`;
-      } else if (["denied","rejected","declined","failed","expired","merchant_unsupported","cart_failed","checkout_form_not_found","amount_mismatch","amount_unavailable","out_of_stock","variant_not_found"].includes(status)) {
+      } else if (["denied","rejected","declined","failed","expired","merchant_unsupported","checkout_required","agent_checkout_unavailable","merchant_integration_required","invalid_merchant","cart_failed","checkout_form_not_found","amount_mismatch","amount_unavailable","out_of_stock","variant_not_found"].includes(status)) {
         const rejected = ["denied","rejected","declined"].includes(status);
         const title = rejected ? t.rejected : t.failed;
         const reason = data.reason || (rejected ? "customer_denied" : status);
@@ -681,7 +699,7 @@ const copy = {
   ar: {
     addBubble: "أضف بطاقتك من الرابط الآمن لإكمال الطلب",
     vault: "خزنة ري باي الآمنة",
-    vaultNote: "لا تُشارك بيانات بطاقتك مع التاجر أو الوكيل",
+    vaultNote: "لا تظهر بيانات بطاقتك لوكيل الذكاء الاصطناعي",
     addCard: "إضافة بطاقة بنكية",
     confirm: "تأكيد عملية الدفع",
     success: "تم الدفع بنجاح",
@@ -701,6 +719,10 @@ const copy = {
       fill_failed: "السبب: تعذر تعبئة بيانات الدفع",
       card_removed: "السبب: حُذفت البطاقة",
       merchant_unsupported: "السبب: تعذر الوصول إلى صفحة المتجر",
+      checkout_required: "السبب: لم يجهّز الوكيل صفحة الدفع بعد",
+      agent_checkout_unavailable: "السبب: جلسة الدفع غير قابلة للنقل",
+      merchant_integration_required: "السبب: تكامل الدفع لدى المتجر غير مفعّل",
+      invalid_merchant: "السبب: تعذر التحقق من نطاق المتجر",
       cart_failed: "السبب: تعذر تجهيز السلة",
       amount_mismatch: "السبب: تغيّر المبلغ النهائي",
       amount_unavailable: "السبب: تعذر التحقق من الإجمالي",
@@ -711,7 +733,7 @@ const copy = {
   en: {
     addBubble: "Add your card securely to complete the payment",
     vault: "RePay Secure Vault",
-    vaultNote: "Your card details are not shared with the merchant or agent",
+    vaultNote: "Your card details are never shown to the AI agent",
     addCard: "Add a payment card",
     confirm: "Confirm payment",
     success: "Payment successful",
@@ -731,6 +753,10 @@ const copy = {
       fill_failed: "Reason: Card details could not be filled",
       card_removed: "Reason: The card was removed",
       merchant_unsupported: "Reason: The merchant page could not be reached",
+      checkout_required: "Reason: The agent has not prepared checkout",
+      agent_checkout_unavailable: "Reason: The checkout session cannot be transferred",
+      merchant_integration_required: "Reason: Merchant payment integration is not enabled",
+      invalid_merchant: "Reason: The merchant domain could not be verified",
       cart_failed: "Reason: The cart could not be prepared",
       amount_mismatch: "Reason: The final amount changed",
       amount_unavailable: "Reason: The checkout total could not be verified",
@@ -790,7 +816,7 @@ function render(){
     root.querySelector("button").onclick = () => openLink(url);
   };
   if (data) {
-    const status = data.status;
+    const status = data.status || data.error;
     const addUrl = safeWalletUrl(data.addCardUrl, "/cards/add/");
     const needsCard = status === "no_saved_card" || (KIND === "add-card" && Array.isArray(data.cards) && data.cards.length === 0);
     const enableUrl = safeWalletUrl(data.cardsUrl, "/cards/");
@@ -809,10 +835,11 @@ function render(){
         card(t.cvv, approvalUrl, true);
       } else if (status === "needs_customer_action" && actionUrl) {
         const merchantAction = /^merchant_/.test(data.reason || "");
-        card(merchantAction ? (locale === "ar" ? "أكمل بيانات المتجر" : "Complete store checkout") : t.bank, actionUrl, !merchantAction && hasAmount);
+        if (merchantAction) root.innerHTML = `<div class="card reject"><div class="row"><div class="lead">${CROSS}<strong>${t.failed}</strong></div></div><p class="reason">${reasonText("checkout_required")}</p></div>`;
+        else card(t.bank, actionUrl, hasAmount);
       } else if (status === "filled" && hasAmount) {
         root.innerHTML = `<div class="card success row"><div class="lead">${CHECK}<strong>${t.success}</strong></div>${amount(data.amountMinor, SAR_OK)}</div>`;
-      } else if (["denied","rejected","declined","failed","expired","merchant_unsupported","cart_failed","checkout_form_not_found","amount_mismatch","amount_unavailable","out_of_stock","variant_not_found"].includes(status)) {
+      } else if (["denied","rejected","declined","failed","expired","merchant_unsupported","checkout_required","agent_checkout_unavailable","merchant_integration_required","invalid_merchant","cart_failed","checkout_form_not_found","amount_mismatch","amount_unavailable","out_of_stock","variant_not_found"].includes(status)) {
         const rejected = ["denied","rejected","declined"].includes(status);
         const title = rejected ? t.rejected : t.failed;
         const reason = data.reason || (rejected ? "customer_denied" : status);

@@ -231,7 +231,7 @@ public static class WalletMcpEndpoints
         payment.Status == "needs_customer_action" ? payment.FallbackUrl : null,
         payment.Status == "needs_customer_action"
             ? payment.FailureReason is "merchant_login_required" or "merchant_signup_required" or "merchant_verification_required" or "merchant_details_required"
-                ? "Send actionUrl to the customer. If the customer needs an account, present merchantSiteUrl (when present) so they register on the selected merchant site, then return to actionUrl. Never collect credentials, verification codes, or personal details in chat. Keep polling."
+                ? "The legacy merchant checkout is incomplete. The agent must prepare a transferable checkout at the verified merchant before requesting payment. Do not collect credentials, OTP, or delivery details through RePay."
                 : "send actionUrl to the customer in the chat so they can complete their bank's verification"
             : payment.FailureReason == "checkout_outcome_unknown" ? "The payment outcome is unknown. Do not initiate another purchase; verify the existing order with the merchant." : null,
         payment.ProductName,
@@ -361,14 +361,14 @@ public static class WalletMcpEndpoints
         {
             "agent_checkout_unavailable" => ("جلسة الدفع غير متاحة لري باي.", "The checkout session cannot be transferred.", "The agent must provide a merchant-authorized transferable checkout. RePay does not create a cart. Never submit again after approval."),
             "variant_required" => ("يلزم اختيار خيار المنتج قبل الدفع.", "A product option must be selected before payment.", "The agent must resolve the option and prepare the checkout before calling RePay."),
-            "merchant_unsupported" => ("تعذر الوصول إلى صفحة المتجر.", "The merchant page could not be accessed.", "Try another accessible product link; do not claim that the merchant is categorically unsupported."),
+            "merchant_unsupported" => ("تعذر الوصول إلى صفحة المتجر.", "The merchant page could not be accessed.", "Ask the agent for an accessible prepared checkout link; do not claim that the merchant is categorically unsupported."),
             "cart_failed" => ("تعذر تجهيز صفحة المتجر أو السلة.", "The store page or cart could not be prepared.", "The agent must prepare an accessible checkout and call with checkoutUrl; never send a product URL."),
             "checkout_form_not_found" => ("لم نجد نموذج دفع بالبطاقة في الصفحة.", "No usable card payment form was found.", "Do not request approval. Try an accessible checkout URL with card payment selected."),
             "amount_unavailable" => ("تعذر التحقق من إجمالي الدفع.", "The checkout total could not be verified.", "Do not request approval until the total is available."),
             "amount_mismatch" => ("المبلغ النهائي لا يطابق المبلغ المطلوب.", "The verified checkout total differs from the requested amount.", "Call repay_pay again with the new total."),
             "out_of_stock" => ("المنتج غير متوفر.", "The product is out of stock.", "Ask the customer for another product."),
             "variant_not_found" => ("الخيار المطلوب غير موجود.", "The requested option was not found.", "Ask the customer to choose an available option."),
-            _ => ("تعذر تجهيز الدفع.", "The payment could not be prepared.", "Try another store link.")
+            _ => ("تعذر تجهيز الدفع.", "The payment could not be prepared.", "Try a verified agent-prepared checkout link.")
         };
         return ToolOk(id, new
         {

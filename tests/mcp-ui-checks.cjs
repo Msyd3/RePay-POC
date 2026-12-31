@@ -42,6 +42,8 @@ check(run(confirm,wrap({status:"no_saved_card",cards:[],addCardUrl})).includes("
 check(run(add,wrap({error:"agent_purchase_disabled",cardsUrl:"https://wallet.repay.sa/cards/"})).includes("Enable agent purchases"),"A disabled card prompts enablement, not add card");
 check(!run(confirm,wrap({status:"cart_failed",reason:"cart_failed"})).includes("Confirm payment"),"Cart failure cannot display confirmation");
 check(!run(confirm,wrap({status:"merchant_unsupported",reason:"merchant_unsupported"})).includes("Confirm payment"),"Merchant failure cannot display confirmation");
+check(run(confirm,wrap({error:"checkout_required"})).includes("agent has not prepared checkout")&&!run(confirm,wrap({error:"checkout_required",approvalUrl,amountMinor:1299,currency:"SAR"})).includes("Confirm payment"),"Missing checkout shows a payment-only error rather than an approval");
+check(run(confirm,wrap({error:"merchant_integration_required"})).includes("integration is not enabled"),"Unintegrated merchant is shown as such");
 const ready={status:"pending",currency:"SAR",amountMinor:1299,approvalUrl};
 check(run(confirm,wrap(ready)).includes("12.99")&&run(confirm,wrap(ready)).includes("Confirm payment"),"Valid pending approval displays amount");
 check(run(confirm,wrap(ready),"ar-SA",true).includes("تأكيد عملية الدفع"),"OpenAI structured result renders Arabic confirmation");
