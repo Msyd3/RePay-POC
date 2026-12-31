@@ -15,3 +15,7 @@ The adapter prepares a single selected offer, follows the locale cart, verifies 
 - Empty/ambiguous/mismatched cart, wrong quantity, unavailable price or payment form: stop before approval.
 - Synthetic transfer/fallback, exact amount, lost session and uncertain submission checks must remain green.
 - Real merchant test, authorized sign-in and checkout quote, then payment integration readiness and approval are separate release gates.
+
+## Session-only privacy
+
+No new checkout imports or exports merchant cookies or persists them to the wallet database. The live merchant authentication handoff has no wallet keyboard input or screencast; sign-in and verification must be performed at the merchant origin. An external sign-in cannot magically transfer into a background Chromium session. A supported merchant continuation (e.g. merchant-owned authorization flow) is required before resuming live checkout. Do not claim that an external login succeeded merely because the customer returned. The synthetic loopback fixture uses hardcoded fake email, mobile and verification values, posts them only to its local merchant page, and exercises the same in-memory browser through payment with a test card. The tests assert a completed payment closes the session and does not permit resubmission. This is not support for real Noon payment or real credential autofill. Existing encrypted legacy session records are not read/written by the new path; removing historical records requires a separately planned migration.

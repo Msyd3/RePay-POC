@@ -26,6 +26,7 @@ public static class WalletHandoffEndpoints
                 expiresAt = session.ExpiresAt,
                 demoStep = session.DemoStep,
                 demoFields = session.DemoFields,
+                merchantOriginAuthRequired = session.MerchantOriginAuthRequired,
                 merchantSiteUrl = session.DemoStep is null ? WalletCardVaultRules.MerchantSiteUrl(payment.MerchantHost) : null,
                 viewport = new { width = 390, height = 844 }
             });
@@ -36,8 +37,10 @@ public static class WalletHandoffEndpoints
             var owner = await OwnerAsync(ctx, options.Value, db, ct, csrf: true);
             if (owner.Result is not null) return owner.Result;
             var session = filler.FindHandoff(id);
-            if (session is null || session.OwnerId != owner.UserId || session.SendInputAsync is null) return Results.NotFound();
+            if (session is null || session.OwnerId != owner.UserId) return Results.NotFound();
+            if (session.MerchantOriginAuthRequired) return Results.Conflict(new { error = "merchant_origin_auth_required" });
             if (session.DemoStep is not null) return Results.BadRequest(new { error = "demo_step_required" });
+            if (session.SendInputAsync is null) return Results.NotFound();
             if (session.CardFillActive) return Results.Conflict(new { error = "card_entry_in_progress" });
             var body = await ctx.Request.ReadFromJsonAsync<JsonElement>(ct);
             await session.SendInputAsync(body.GetRawText());
@@ -71,7 +74,7 @@ public static class WalletHandoffEndpoints
                 var next = filler.FindHandoff(id);
                 if (next is null || payment.ActionUrl is null) return Results.NotFound();
                 await db.SetWalletPaymentHandoffAsync(owner.UserId!, id, prepared.Status, payment.ActionUrl, next.ExpiresAt, ct);
-                return Results.Ok(new { status = "needs_customer_action", reason = prepared.Status, demoStep = next.DemoStep, demoFields = next.DemoFields, merchantSiteUrl = next.DemoStep is null ? WalletCardVaultRules.MerchantSiteUrl(payment.MerchantHost) : null });
+                return Results.Ok(new { status = "needs_customer_action", reason = prepared.Status, demoStep = next.DemoStep, demoFields = next.DemoFields, merchantOriginAuthRequired = next.MerchantOriginAuthRequired, merchantSiteUrl = next.DemoStep is null ? WalletCardVaultRules.MerchantSiteUrl(payment.MerchantHost) : null });
             }
             if (prepared.Status != "ready")
             {
@@ -142,7 +145,7 @@ public static class WalletHandoffEndpoints
                 if (finished != receive) continue;
                 var result = await receive;
                 if (result.MessageType == WebSocketMessageType.Close) break;
-                if (live.CardFillActive || live.SendInputAsync is null) continue;
+                if (live.CardFillActive || live.MerchantOriginAuthRequired || live.SendInputAsync is null) continue;
                 var json = Encoding.UTF8.GetString(buffer, 0, result.Count);
                 await live.SendInputAsync(json);
             }

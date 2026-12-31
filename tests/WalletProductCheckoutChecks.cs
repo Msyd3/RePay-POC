@@ -177,12 +177,16 @@ internal static class WalletProductCheckoutChecks
         var modalId = Guid.NewGuid().ToString("N");
         var modal = await filler.PrepareProductAsync(Prepare(modalId, "/sandbox/modal-product", false), default);
         check(modal.Status == "merchant_login_required" && filler.FindHandoff(modalId) is { DemoStep: null }, "Checkout engine recognises a same-page delayed email/mobile login instead of failing the cart");
-        check(modal.TotalMinor is null, "Login dialog never produces a verified payment total");
+        check(modal.TotalMinor is null && modal.CookiesJson is null, "Login dialog never produces a verified payment total or exports cookies");
+        check(filler.FindHandoff(modalId) is { MerchantOriginAuthRequired: true, LatestFrame: null, SendInputAsync: null },
+            "Merchant-origin login does not expose a frame or accept wallet keyboard input");
         await filler.CloseChallengeAsync(modalId);
 
+        var imported = await filler.PrepareProductAsync(Prepare(Guid.NewGuid().ToString("N"), "/sandbox/product", false) with { CookiesJson = "[]" }, default);
+        check(imported.Status == "invalid_session_data", "Checkout rejects imported merchant cookie data");
         var preparedId = Guid.NewGuid().ToString("N");
         var prepared = await filler.PrepareProductAsync(Prepare(preparedId, "/sandbox/agent-handoff/" + store.Ticket, true), default);
-        check(prepared.Status == "ready" && prepared.TotalMinor == 9950 && store.SandboxCartAdds == 0,
+        check(prepared.Status == "ready" && prepared.TotalMinor == 9950 && prepared.CookiesJson is null && store.SandboxCartAdds == 0,
             "Agent checkout: transferable synthetic session needs no repeated cart step");
         var approvedId = Guid.NewGuid().ToString("N");
         ProductCheckoutBrowser.Bind(preparedId, approvedId);
@@ -233,7 +237,11 @@ internal static class WalletProductCheckoutChecks
             && filler.FindHandoff(demo)?.DemoStep == "delivery" && filler.FindHandoff(demo)?.DemoFields.SequenceEqual(new[] { "street", "city", "postal_code" }) == true, "Demo verification progresses to delivery without a stored OTP");
         check(await ProductCheckoutBrowser.AdvanceDemoAsync(demo, "delivery", default)
             && (await ProductCheckoutBrowser.ResumeAsync(demo, default)).Status == "ready", "Fixed fake delivery data reaches the checkout without persisting personal data");
-        await filler.CloseChallengeAsync(demo);
+        var completeDemo = await filler.FillAndSubmitAsync(Fill(demo), default);
+        check(completeDemo.Completed && store.SandboxSubmits == 3 && filler.FindHandoff(demo) is null,
+            "Full isolated checkout: fake merchant sign-in, verification, delivery, approved test payment, and closed browser session");
+        check(!((await filler.FillAndSubmitAsync(Fill(demo), default)).Completed) && store.SandboxSubmits == 3,
+            "Completed full-flow payment cannot be submitted a second time");
         var phoneDemo = Guid.NewGuid().ToString("N");
         check((await filler.PrepareProductAsync(Prepare(phoneDemo, "/sandbox/handoff/login?phone=1", false), default)).Status == "merchant_login_required"
             && filler.FindHandoff(phoneDemo)?.DemoFields.SequenceEqual(new[] { "phone" }) == true, "A second merchant schema requests phone instead of email");
@@ -350,14 +358,24 @@ internal static class WalletProductCheckoutChecks
         });
         fixture.App.MapGet("/sandbox/handoff/login", (HttpContext ctx) => Results.Content(
             ctx.Request.Query.ContainsKey("phone")
-            ? """<form data-repay-demo-step="sign_in" method="post" action="/sandbox/handoff/login"><span data-repay-demo-field="phone">Demo phone</span><button type="submit">Use test sign-in</button></form>"""
-            : """<form data-repay-demo-step="sign_in" method="post" action="/sandbox/handoff/login"><span data-repay-demo-field="email">Demo email</span><button type="submit">Use test sign-in</button></form>""", "text/html"));
-        fixture.App.MapPost("/sandbox/handoff/login", () => Results.Redirect("/sandbox/handoff/verify"));
+            ? """<form data-repay-demo-step="sign_in" method="post" action="/sandbox/handoff/login"><input name="phone" data-repay-demo-field="phone" required /><button type="submit">Use test sign-in</button></form>"""
+            : """<form data-repay-demo-step="sign_in" method="post" action="/sandbox/handoff/login"><input name="email" data-repay-demo-field="email" required /><button type="submit">Use test sign-in</button></form>""", "text/html"));
+        fixture.App.MapPost("/sandbox/handoff/login", async (HttpContext ctx) =>
+        {
+            var form = await ctx.Request.ReadFormAsync();
+            if (form["email"] != "demo-buyer@example.test" && form["phone"] != "0500000000") return Results.BadRequest();
+            return Results.Redirect("/sandbox/handoff/verify");
+        });
         fixture.App.MapGet("/sandbox/handoff/verify", () => Results.Content("""
-            <p>One-time verification (test)</p><form data-repay-demo-step="verify" method="post" action="/sandbox/handoff/verify"><span data-repay-demo-field="verification">Demo verification</span>
+            <p>One-time verification (test)</p><form data-repay-demo-step="verify" method="post" action="/sandbox/handoff/verify"><input name="verification" data-repay-demo-field="verification" required />
             <button type="submit">Verify demo</button></form>
             """, "text/html"));
-        fixture.App.MapPost("/sandbox/handoff/verify", () => Results.Redirect("/sandbox/handoff/checkout"));
+        fixture.App.MapPost("/sandbox/handoff/verify", async (HttpContext ctx) =>
+        {
+            var form = await ctx.Request.ReadFormAsync();
+            if (form["verification"] != "123456") return Results.BadRequest();
+            return Results.Redirect("/sandbox/handoff/checkout");
+        });
         fixture.App.MapGet("/sandbox/handoff/checkout", () => Results.Content("""
             <p>Shipping address</p><form data-repay-demo-step="delivery" method="post" action="/sandbox/handoff/checkout">
             <input name="street" data-repay-demo-field="street" required /><input name="city" data-repay-demo-field="city" required /><input name="postal_code" data-repay-demo-field="postal_code" required /><button type="submit">Continue</button></form>

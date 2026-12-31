@@ -230,14 +230,14 @@ public static class WalletMcpEndpoints
         var notes = args.TryGetProperty("notes", out var notesEl) ? notesEl.GetString() : null;
         var filler = ctx.RequestServices.GetService<ICheckoutFiller>();
         if (filler is null) return ToolError(id, "payment_not_created");
-        var key = VaultCardCrypto.ParseKey(cfg.WalletCardVaultKey);
-        var cookies = key is null ? null : await db.ReadWalletMerchantSessionAsync(ownerId, host, key, ct);
+        // The merchant session belongs to this purchase only. Do not read
+        // or persist browser authentication cookies in the wallet database.
         var prepareId = Guid.NewGuid().ToString("N");
         var preparedOnly = sandboxAuto && !string.IsNullOrWhiteSpace(explicitCheckoutUrl);
         var checkoutMode = preparedOnly ? "agent_checkout" : "repay_checkout";
         var prepared = await filler.PrepareProductAsync(new CheckoutPrepareRequest(
             prepareId, ownerId, checkout, host, quantity, variant, notes, amount,
-            preparedOnly ? 0 : cfg.WalletCheckoutOverageCapMinor, preparedOnly || sandboxAuto ? null : cookies, preparedOnly, sandboxAuto), ct);
+            preparedOnly ? 0 : cfg.WalletCheckoutOverageCapMinor, null, preparedOnly, sandboxAuto), ct);
         // Switch only when the transferable session could not be prepared, before
         // any payment/approval was created. A changed total requires a fresh quote.
         if (preparedOnly && (prepared.Status is "agent_checkout_unavailable" or "cart_failed" or "merchant_unsupported" or "checkout_form_not_found")
@@ -250,8 +250,6 @@ public static class WalletMcpEndpoints
             prepared = await filler.PrepareProductAsync(new CheckoutPrepareRequest(
                 prepareId, ownerId, checkout, host, quantity, variant, notes, amount, cfg.WalletCheckoutOverageCapMinor, null, SandboxOnly: true), ct);
         }
-        if (!sandboxAuto && prepared.CookiesJson is not null && key is not null)
-            await db.SaveWalletMerchantSessionAsync(ownerId, host, key, prepared.CookiesJson, DateTimeOffset.UtcNow, ct);
         var handoff = prepared.Status is "merchant_login_required" or "merchant_signup_required" or "merchant_verification_required" or "merchant_details_required";
         if (!handoff && prepared.Status != "ready")
         {
@@ -297,7 +295,7 @@ public static class WalletMcpEndpoints
         payment.Status == "needs_customer_action" ? payment.FallbackUrl : null,
         payment.Status == "needs_customer_action"
             ? payment.FailureReason is "merchant_login_required" or "merchant_signup_required" or "merchant_verification_required" or "merchant_details_required"
-                ? "Send actionUrl to the customer. If the customer needs an account, present merchantSiteUrl (when present) so they register on the selected merchant site, then return to actionUrl. Never collect credentials, verification codes, or personal details in chat. Keep polling."
+                ? "Send actionUrl to the customer. Sign-in, verification, and account creation must happen on the merchant's verified origin; present merchantSiteUrl when available. Do not claim the external login transferred into this checkout unless the merchant confirms it. Never collect credentials, verification codes, or personal details in chat. Keep polling until status changes."
                 : "send actionUrl to the customer in the chat so they can complete their bank's verification"
             : payment.FailureReason == "checkout_outcome_unknown" ? "The payment outcome is unknown. Do not initiate another purchase; verify the existing order with the merchant." : null,
         payment.ProductName,

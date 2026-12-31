@@ -80,6 +80,7 @@ public sealed class ProductHandoffSession
     public string[] DemoFields { get; init; } = [];
     public string? LatestFrame { get; set; }
     public bool CardFillActive { get; set; }
+    public bool MerchantOriginAuthRequired { get; init; }
     public Func<string, Task>? SendInputAsync { get; init; }
 }
 
