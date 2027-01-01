@@ -34,7 +34,7 @@ internal static class WalletProductCheckoutChecks
         check(MerchantCheckoutAdapters.DetectPlatform("https://zid.example/product/mug", zid) == "zid", "Zid product pages are detected");
         check(MerchantCheckoutAdapters.LooksOutOfStock(zid), "An out-of-stock product page is detected");
         check(MerchantCheckoutAdapters.ReadTotalMinor(shopify) == 12000, "Checkout total is read in halalas");
-        check(MerchantCheckoutAdapters.AmountAllowed(10000, 12000, 7500) && !MerchantCheckoutAdapters.AmountAllowed(10000, 18000, 7500), "Amount guard allows shipping within the cap and rejects a higher total");
+        check(MerchantCheckoutAdapters.AmountAllowed(10000, 10000, 0) && !MerchantCheckoutAdapters.AmountAllowed(10000, 10001, 0), "Amount guard refuses a checkout total above the approved amount");
         check(!MerchantCheckoutAdapters.HostAllowed("https://evil.example/login", "shop.example"), "Handoff navigation is limited to the merchant host");
         check(MerchantCheckoutAdapters.HostAllowed("https://checkout.shop.example/pay", "shop.example"), "Handoff allows the merchant host and its subdomains");
         check(MerchantCheckoutAdapters.NeedsUnfilledCheckoutDetails("<form><input name=\"street\" /><input name=\"city\" value=\"\" /></form>"), "Empty store checkout details require the customer handoff");

@@ -223,19 +223,22 @@ internal static class WalletCardVaultChecks
             var body = await productOnly.Content.ReadAsStringAsync();
             check(body.Contains("checkout_required") && !body.Contains("/approval/"), "Payment-only MCP refuses a product URL before making a cart or approval");
         }
-        using (var untrusted = await McpCall(client, grant, "repay_pay", new { checkoutUrl = "https://checkout.example.com/pay", merchantHost = "checkout.example.com", amountMinor = 100, currency = "SAR" }))
+        using (var insecure = await McpCall(client, grant, "repay_pay", new { checkoutUrl = "http://checkout.merchant-shop.com/pay", merchantHost = "checkout.merchant-shop.com", amountMinor = 100, currency = "SAR" }))
         {
-            var body = await untrusted.Content.ReadAsStringAsync();
-            check(body.Contains("merchant_integration_required") && !body.Contains("/approval/"), "Unconfigured live merchant fails before any network or payment action");
+            var body = await insecure.Content.ReadAsStringAsync();
+            check(body.Contains("invalid_checkout") && !body.Contains("/approval/") && !body.Contains("merchant_integration_required"), "A non-HTTPS checkout URL is rejected before any payment action");
         }
-        using (var spoof = await McpCall(client, grant, "repay_pay", new { checkoutUrl = "https://checkout.example.com/pay", merchantHost = "other.example.com", amountMinor = 100, currency = "SAR" }))
+        using (var spoof = await McpCall(client, grant, "repay_pay", new { checkoutUrl = "https://checkout.merchant-shop.com/pay", merchantHost = "other.merchant-shop.com", amountMinor = 100, currency = "SAR" }))
             check((await spoof.Content.ReadAsStringAsync()).Contains("invalid_merchant"), "Checkout host cannot be substituted by the agent");
         using (var search = await McpCall(client, grant, "search_products", new { query = "test" }))
             check((await search.Content.ReadAsStringAsync()).Contains("unknown_tool"), "Product search is no longer a callable MCP capability");
-        check(WalletCardVaultRules.IsTrustedPaymentCheckout("https://checkout.example.com/pay", "checkout.example.com", ["checkout.example.com"])
-            && !WalletCardVaultRules.IsTrustedPaymentCheckout("https://checkout.example.com:8443/pay", "checkout.example.com", ["checkout.example.com"])
-            && !WalletCardVaultRules.IsTrustedPaymentCheckout("https://sub.checkout.example.com/pay", "checkout.example.com", ["checkout.example.com"])
-            && !WalletCardVaultRules.IsTrustedPaymentHostShape("127.0.0.1"), "Only exact configured HTTPS checkout origins can enter live payment verification");
+        check(WalletCardVaultRules.IsTrustedPaymentCheckout("https://checkout.merchant-shop.com/pay", "checkout.merchant-shop.com", [])
+            && WalletCardVaultRules.IsTrustedPaymentCheckout("https://checkout.merchant-shop.com/pay", "checkout.merchant-shop.com", ["checkout.merchant-shop.com"])
+            && !WalletCardVaultRules.IsTrustedPaymentCheckout("https://other.merchant-shop.com/pay", "other.merchant-shop.com", ["checkout.merchant-shop.com"])
+            && !WalletCardVaultRules.IsTrustedPaymentCheckout("https://checkout.merchant-shop.com:8443/pay", "checkout.merchant-shop.com", [])
+            && !WalletCardVaultRules.IsTrustedPaymentCheckout("https://sub.checkout.merchant-shop.com/pay", "checkout.merchant-shop.com", [])
+            && !WalletCardVaultRules.IsTrustedPaymentCheckout("http://checkout.merchant-shop.com/pay", "checkout.merchant-shop.com", [])
+            && !WalletCardVaultRules.IsTrustedPaymentHostShape("127.0.0.1"), "An empty checkout host list allows any public HTTPS merchant, and a configured list still restricts exact hosts");
 
         using (var resources = await Mcp(client, grant, "resources/list", new { }))
         {

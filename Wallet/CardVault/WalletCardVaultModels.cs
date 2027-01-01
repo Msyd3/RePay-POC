@@ -150,8 +150,9 @@ public static class WalletCardVaultRules
         return TryCheckoutUrl("https://" + host + "/", host, false, out var url) ? url : null;
     }
 
-    // Only explicitly onboarded checkout origins are considered. DNS/network
-    // isolation must still be enforced by the deployment before live use.
+    // Live checkout hosts must be public DNS names. An empty or unset
+    // WalletPaymentCheckoutHosts list allows every such host. A non-empty list
+    // still restricts payment to those exact hosts.
     public static bool IsTrustedPaymentHostShape(string? host) =>
         host is { Length: > 0 and <= 120 } && Uri.CheckHostName(host) == UriHostNameType.Dns
         && host.Equals(host.Trim().ToLowerInvariant(), StringComparison.Ordinal)
@@ -159,7 +160,8 @@ public static class WalletCardVaultRules
         && !new[] { ".test", ".local", ".localhost", ".internal", ".invalid", ".example", ".onion" }.Any(suffix => host.EndsWith(suffix, StringComparison.Ordinal));
 
     public static bool IsTrustedPaymentCheckout(string url, string host, IReadOnlyList<string> trustedHosts) =>
-        IsTrustedPaymentHostShape(host) && trustedHosts.Contains(host, StringComparer.Ordinal)
+        IsTrustedPaymentHostShape(host)
+        && (trustedHosts.Count == 0 || trustedHosts.Contains(host, StringComparer.Ordinal))
         && Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps
         && uri.Port == 443 && uri.UserInfo.Length == 0 && uri.IdnHost.Equals(host, StringComparison.Ordinal);
 

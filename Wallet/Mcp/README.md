@@ -14,7 +14,7 @@ No MCP server is started by this change; no DNS or authorization endpoint is act
 
 ## Direct payment without MCP (candidate)
 
-The payment-only MCP remains the source of truth for preparation, card selection and approval. The opt-in `RePay__WalletDirectPaymentsEnabled=true` adds a REST resource and a signed-in browser endpoint with the exact same merchant allowlist, final-total verification and one-time wallet approval. Existing MCP behavior is not changed by the flag.
+The payment-only MCP remains the source of truth for preparation, card selection and approval. The opt-in `RePay__WalletDirectPaymentsEnabled=true` adds a REST resource and a signed-in browser endpoint with the same HTTPS checkout checks, final-total verification and one-time wallet approval. Existing MCP behavior is not changed by the flag.
 
 - OAuth code + PKCE, scope `wallet.pay`, resource `<issuer>/api/agent/payments`. Metadata: `/.well-known/oauth-protected-resource/api/agent/payments`.
 - `POST /api/agent/payments`: JSON example (placeholder): `{"checkoutUrl":"https://reviewed-merchant.example/checkouts/fixture","amountMinor":5400,"currency":"SAR"}`.
@@ -22,6 +22,6 @@ The payment-only MCP remains the source of truth for preparation, card selection
 - `POST /api/wallet/payments/prepare`: signed-in wallet session, exact Origin and CSRF header, identical request body. No plugin needed. A separate wallet frontend page can call this endpoint.
 - Only use `approvalUrl` from a verified pending response. The user approves on the existing wallet UI. Never retry an uncertain payment; poll/reconcile.
 - Neither route accepts card details, merchant credentials, or cookies. Durable prepared payments store the merchant origin, not the transferable checkout URL.
-- The exact merchant allowlist defaults to empty; cross-origin hosted fields, private session-dependent checkout, and live payment must have a reviewed merchant/processor handoff. The flag remains off until the build, fixture tests, staging and production security/payment-provider review pass.
+- Any public HTTPS merchant checkout can be paid. `RePay__WalletPaymentCheckoutHosts` defaults to empty, which allows every such merchant. Cross-origin hosted fields and private session-dependent checkout still need a transferable checkout URL. The direct-payment flag remains off until the build, fixture tests, staging and production security/payment-provider review pass.
 
 An ordinary chat without a plugin, direct API connector, or browser capability cannot autonomously invoke RePay. REST-capable agents can integrate independently of ChatGPT or MCP.
