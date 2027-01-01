@@ -92,7 +92,7 @@ public sealed class WalletVaultPaymentService(ConversationStore db, ICheckoutFil
         {
             var fill = await filler.FillAndSubmitAsync(new CheckoutFillRequest(
                 payment.Id, payment.CheckoutUrl, payment.MerchantHost, payment.AmountMinor, payment.Currency,
-                opened.Value.Pan, opened.Value.Month, opened.Value.Year, opened.Value.Name, secret, options.Value.WalletCheckoutOverageCapMinor, payment.RequiresPreparedSession), ct);
+                opened.Value.Pan, opened.Value.Month, opened.Value.Year, opened.Value.Name, secret, 0, payment.RequiresPreparedSession), ct);
             return await ApplyFillAsync(ownerId, payment.Id, fill, ct);
         }
         finally

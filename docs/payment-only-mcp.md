@@ -10,7 +10,8 @@ The engine opens the prepared checkout without modifying the cart or filling for
 
 ## Activation boundaries
 
-- Live destinations require an explicitly vetted exact HTTPS host in `RePay__WalletPaymentCheckoutHosts__0` (additional indexed values as needed). It defaults to empty and is **not enabled by this change**. An allowlist entry is not evidence of PCI compliance or regulatory/merchant approval. Before activation, verify authorized checkout/session contract, managed keys, network egress/private address isolation, actual merchant payment tests, and payment processor agreement. Real transactions are not proven by loopback tests.
+- Any public merchant checkout can be paid. The checkout URL must be HTTPS, except loopback HTTP in tests. The filled page host must match the merchant host. `RePay__WalletPaymentCheckoutHosts` is optional: empty or unset allows every public HTTPS merchant checkout. A non-empty list still restricts payment to those exact hosts. No new environment variable is required.
+- The customer approves the final checkout total. Approval shows that amount. Before fill, RePay refuses if the page total exceeds the approved amount. There is no overage above the approved total. Face ID/passkey approval and CVV at approval stay mandatory. The agent never receives card data.
 - Cross-origin payment iframes or an authenticated cart not transferable to RePay need a dedicated authorized merchant/processor integration. RePay must not receive login or checkout session cookies from the agent. The browser does not import/export cookies across prepared checkouts; direct merchant credentials are not collected.
 - `sandbox_auto` remains a legacy test selector for only the isolated loopback fixture. There is no fallback to product-page browsing. A separate direct loopback fixture exists solely for CVV/bank/approval regressions. Neither can activate with a durable production configuration.
 

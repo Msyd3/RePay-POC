@@ -31,8 +31,9 @@ public sealed class RePayOptions
     public string WalletOAuthIssuer { get; init; } = "https://repay-whatsapp-gateway-xtnyng.tarout.app";
     // Test-only: allow HTTP loopback checkout URLs for the local filler.
     public bool WalletCheckoutAllowLoopback { get; init; }
-    // Exact, vetted merchant/processor checkout origins. Empty by default.
-    // A configured host is not a license or a PCI/merchant authorization.
+    // Optional exact checkout host restriction. Empty or unset allows any
+    // public HTTPS merchant checkout. A configured host is not a license
+    // or a PCI/merchant authorization.
     public string[] WalletPaymentCheckoutHosts { get; init; } = [];
     // REST and first-party browser preparation are opt-in until reviewed.
     public bool WalletDirectPaymentsEnabled { get; init; }

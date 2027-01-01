@@ -81,7 +81,7 @@ When a store asks the customer to sign in, create an account, finish a captcha, 
 
 Handoff requires the owner session. Another account gets `404`. Navigation stays on the merchant host. Card fields are not shown.
 
-Product search uses `RePay__WalletProductSearchProvider=brave` and `RePay__WalletProductSearchApiKey` when a search API is configured. Otherwise it reads `RePay__WalletProductSearchStores`, a comma-separated list of store origins. `RePay__WalletCheckoutOverageCapMinor` defaults to `7500`.
+Product search uses `RePay__WalletProductSearchProvider=brave` and `RePay__WalletProductSearchApiKey` when a search API is configured. Otherwise it reads `RePay__WalletProductSearchStores`, a comma-separated list of store origins. Payment fill refuses a checkout total above the approved amount.
 
 ## MCP
 
