@@ -192,7 +192,7 @@ internal static class WalletOAuthChecks
         using (var listed = await Mcp(client, access, "tools/list", new { }))
         {
             var body = await listed.Content.ReadAsStringAsync();
-            check(body.Contains("list_saved_cards") && body.Contains("checkoutUrl") && !body.Contains("search_products") && !body.Contains("productUrl"), "Payment-only MCP advertises prepared checkout, not product search or cart construction");
+            check(body.Contains("list_saved_cards") && body.Contains("checkoutUrl") && body.Contains("productUrl") && !body.Contains("search_products"), "MCP advertises checkout URLs and the product-URL cart fallback, not product search");
         }
         using (var wrongAudience = new HttpRequestMessage(HttpMethod.Post, "/api/agent/payments"))
         {

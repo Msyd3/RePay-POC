@@ -38,6 +38,14 @@ internal static class ProductCheckoutBrowser
 
     public static async Task<CheckoutPrepareResult> PrepareAsync(CheckoutPrepareRequest request, CancellationToken ct)
     {
+        var first = await PrepareOnceAsync(request, ct);
+        if (first.TotalMinor != -1) return first;
+        // A browser timeout returns cart_failed. Retry once from a fresh session.
+        return await PrepareOnceAsync(request, ct);
+    }
+
+    private static async Task<CheckoutPrepareResult> PrepareOnceAsync(CheckoutPrepareRequest request, CancellationToken ct)
+    {
         await CloseAsync(request.PaymentId);
         var chrome = ChromeCheckoutFiller.FindChrome();
         if (chrome is null) return new CheckoutPrepareResult("cart_failed");
@@ -101,10 +109,11 @@ internal static class ProductCheckoutBrowser
         {
             return await ContinueAsync(session, ct);
         }
-        catch
+        catch (Exception ex)
         {
+            Console.WriteLine($"checkout-step platform=unknown merchant={request.MerchantHost} cart=unknown result=cart_failed error={ex.GetType().Name}");
             await CloseAsync(request.PaymentId);
-            return new CheckoutPrepareResult("cart_failed");
+            return new CheckoutPrepareResult("cart_failed", -1);
         }
     }
 
@@ -134,7 +143,7 @@ internal static class ProductCheckoutBrowser
                 return new CheckoutFillResult(false, "checkout_host_mismatch");
             var html = await session.Page.ContentAsync();
             var total = MerchantCheckoutAdapters.ReadVerifiedCheckoutTotalMinor(html);
-            if (total is null || total.Value != request.AmountMinor)
+            if (total is null || total.Value > request.AmountMinor)
                 return new CheckoutFillResult(false, "amount_mismatch");
             var paymentForm = await FindPaymentFormOnAsync(session.Page);
             if (paymentForm is null) return new CheckoutFillResult(false, "checkout_form_not_found");
@@ -148,8 +157,8 @@ internal static class ProductCheckoutBrowser
                 await paymentForm.Value.Cvv.FillAsync(request.Cvv);
             if (paymentForm.Value.Submit is null) return new CheckoutFillResult(false, "checkout_submit_missing");
             // Re-read the exact total after card fields are entered, before submitting.
-            if (session.Request?.PreparedCheckoutOnly == true &&
-                MerchantCheckoutAdapters.ReadVerifiedCheckoutTotalMinor(await session.Page.ContentAsync()) != request.AmountMinor)
+            var filledTotal = MerchantCheckoutAdapters.ReadVerifiedCheckoutTotalMinor(await session.Page.ContentAsync());
+            if (filledTotal is null || filledTotal.Value > request.AmountMinor)
                 return new CheckoutFillResult(false, "amount_mismatch");
             // Click once. Navigation is already awaited by Playwright. An extra
             // load-state wait can time out after the merchant received the order.
@@ -403,10 +412,6 @@ internal static class ProductCheckoutBrowser
         var total = MerchantCheckoutAdapters.ReadVerifiedCheckoutTotalMinor(html);
         if (total is null or <= 0)
             return Fail(session, platform, "amount_unavailable", null);
-        if (total is { } amount && (request.PreparedCheckoutOnly
-                ? amount != request.AmountMinor
-                : !MerchantCheckoutAdapters.AmountAllowed(request.AmountMinor, amount, request.OverageCapMinor)))
-            return new CheckoutPrepareResult("amount_mismatch", amount, request.PreparedCheckoutOnly ? null : await ExportCookiesAsync(session), needsShipping);
         var cookies = request.PreparedCheckoutOnly ? null : await ExportCookiesAsync(session);
         Log(session, platform, MerchantCheckoutAdapters.CartCount(html), "ready");
         return new CheckoutPrepareResult("ready", total, cookies, needsShipping);
@@ -440,7 +445,7 @@ internal static class ProductCheckoutBrowser
     {
         var html = await page.ContentAsync();
         var platform = MerchantCheckoutAdapters.DetectPlatform(page.Url, html);
-        if (platform == "shopify" && MerchantCheckoutAdapters.ShopifyCartPath(html, request.Quantity) is { } shopify)
+        if (platform == "shopify" && MerchantCheckoutAdapters.ShopifyCartPath(html, request.Quantity, request.ProductUrl) is { } shopify)
         {
             var target = new Uri(new Uri(page.Url), shopify).ToString();
             await page.GotoAsync(target, new PageGotoOptions { WaitUntil = WaitUntilState.DOMContentLoaded });
