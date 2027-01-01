@@ -38,6 +38,14 @@ internal static class ProductCheckoutBrowser
 
     public static async Task<CheckoutPrepareResult> PrepareAsync(CheckoutPrepareRequest request, CancellationToken ct)
     {
+        var first = await PrepareOnceAsync(request, ct);
+        if (first.TotalMinor != -1) return first;
+        // A browser timeout returns cart_failed. Retry once from a fresh session.
+        return await PrepareOnceAsync(request, ct);
+    }
+
+    private static async Task<CheckoutPrepareResult> PrepareOnceAsync(CheckoutPrepareRequest request, CancellationToken ct)
+    {
         await CloseAsync(request.PaymentId);
         var chrome = ChromeCheckoutFiller.FindChrome();
         if (chrome is null) return new CheckoutPrepareResult("cart_failed");
@@ -101,10 +109,11 @@ internal static class ProductCheckoutBrowser
         {
             return await ContinueAsync(session, ct);
         }
-        catch
+        catch (Exception ex)
         {
+            Console.WriteLine($"checkout-step platform=unknown merchant={request.MerchantHost} cart=unknown result=cart_failed error={ex.GetType().Name}");
             await CloseAsync(request.PaymentId);
-            return new CheckoutPrepareResult("cart_failed");
+            return new CheckoutPrepareResult("cart_failed", -1);
         }
     }
 
