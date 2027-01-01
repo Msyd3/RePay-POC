@@ -10,7 +10,8 @@ public sealed record WalletVaultPayment(
     string Brand, string Last4, string? PaymentReference, string? ActionUrl = null, bool? RequiresCvv = null,
     DateTimeOffset? ChallengeExpiresAt = null, string? FallbackUrl = null, string? AgentName = null, string? ProductName = null,
     string? FailureReason = null, bool AgentVerified = false, string? AgentKey = null,
-    DateTimeOffset? CreatedAt = null, DateTimeOffset? UpdatedAt = null, bool RequiresPreparedSession = false);
+    DateTimeOffset? CreatedAt = null, DateTimeOffset? UpdatedAt = null, bool RequiresPreparedSession = false,
+    long? RequestedAmountMinor = null);
 
 public static class WalletPaymentReasons
 {
@@ -58,7 +59,8 @@ public static class WalletCardSelection
 public sealed record AgentPaymentView(
     string RequestId, string Status, string? ApprovalUrl, string ApprovalId, string MerchantName,
     long AmountMinor, string Currency, string? Brand, string? Last4, string? PaymentReference, string? ActionUrl, string? FallbackUrl, string? CustomerInstruction,
-    string? ProductName, string? Reason, string? CheckoutMode = null, bool TestMode = false, string? MerchantSiteUrl = null);
+    string? ProductName, string? Reason, string? CheckoutMode = null, bool TestMode = false, string? MerchantSiteUrl = null,
+    long? NewAmountMinor = null);
 
 public sealed record CheckoutFillRequest(string PaymentId, string CheckoutUrl, string MerchantHost, long AmountMinor, string Currency,
     string Pan, int ExpiryMonth, int ExpiryYear, string CardholderName, string? Cvv, long OverageCapMinor = 0, bool RequiresPreparedSession = false);

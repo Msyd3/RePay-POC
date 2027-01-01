@@ -78,15 +78,21 @@ public static class WalletHandoffEndpoints
                 await db.MarkWalletVaultPaymentAsync(owner.UserId!, id, "failed", null, DateTimeOffset.UtcNow, ct, reason: prepared.Status);
                 return Results.Ok(new { status = "failed", reason = prepared.Status, newAmountMinor = prepared.TotalMinor });
             }
-            if (prepared.TotalMinor is not > 0 || prepared.TotalMinor.Value != payment.AmountMinor)
+            if (prepared.TotalMinor is not > 0)
             {
-                var reason = prepared.TotalMinor is not > 0 ? "amount_unavailable" : "amount_mismatch";
-                await db.MarkWalletVaultPaymentAsync(owner.UserId!, id, "failed", null, DateTimeOffset.UtcNow, ct, reason: reason);
+                await db.MarkWalletVaultPaymentAsync(owner.UserId!, id, "failed", null, DateTimeOffset.UtcNow, ct, reason: "amount_unavailable");
                 await filler.CloseChallengeAsync(id);
-                return Results.Ok(new { status = "failed", reason, newAmountMinor = prepared.TotalMinor });
+                return Results.Ok(new { status = "failed", reason = "amount_unavailable", newAmountMinor = prepared.TotalMinor });
             }
-            await db.SetWalletPaymentPendingAsync(owner.UserId!, id, ct);
-            return Results.Ok(new { status = "pending", approvalUrl = options.Value.WalletBaseUrl.TrimEnd('/') + "/approval/" + id + "/" });
+            if (!await db.RequoteWalletVaultPaymentAsync(owner.UserId!, id, prepared.TotalMinor.Value, DateTimeOffset.UtcNow, ct))
+                return Results.Conflict(new { error = "requote_failed" });
+            return Results.Ok(new
+            {
+                status = "pending",
+                approvalUrl = options.Value.WalletBaseUrl.TrimEnd('/') + "/approval/" + id + "/",
+                amountMinor = prepared.TotalMinor,
+                newAmountMinor = payment.RequestedAmountMinor is { } requested && requested != prepared.TotalMinor ? prepared.TotalMinor : prepared.TotalMinor
+            });
         }).RequireRateLimiting("wallet-auth");
 
         app.MapGet("/api/wallet/handoff/{id}/events", async (string id, HttpContext ctx, IOptions<RePayOptions> options, ConversationStore db, ICheckoutFiller filler, CancellationToken ct) =>

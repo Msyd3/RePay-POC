@@ -19,13 +19,36 @@ public static class MerchantCheckoutAdapters
         return "generic";
     }
 
-    public static string? ShopifyCartPath(string html, int quantity)
+    public static string? ShopifyCartPath(string html, int quantity, string? productUrl = null)
     {
-        var variant = Regex.Match(html, "name=[\"']id[\"'][^>]*value=[\"'](\\d+)[\"']|\"variantId\"\\s*:\\s*(\\d+)|variant=(\\d+)", RegexOptions.IgnoreCase);
-        var id = variant.Groups.Cast<Group>().Skip(1).Select(g => g.Value).FirstOrDefault(v => v.Length > 0);
+        var id = QueryVariant(productUrl) ?? HtmlVariant(html) ?? FirstAvailableVariant(html);
         if (id is null) return null;
         var qty = quantity < 1 ? 1 : quantity;
         return "/cart/" + id + ":" + qty;
+    }
+
+    private static string? QueryVariant(string? productUrl)
+    {
+        if (!Uri.TryCreate(productUrl, UriKind.Absolute, out var uri)) return null;
+        var match = Regex.Match(uri.Query, "[?&]variant=(\\d+)", RegexOptions.IgnoreCase);
+        return match.Success ? match.Groups[1].Value : null;
+    }
+
+    private static string? HtmlVariant(string html)
+    {
+        var variant = Regex.Match(html, "name=[\"']id[\"'][^>]*value=[\"'](\\d+)[\"']|\"variantId\"\\s*:\\s*(\\d+)", RegexOptions.IgnoreCase);
+        return variant.Groups.Cast<Group>().Skip(1).Select(g => g.Value).FirstOrDefault(v => v.Length > 0);
+    }
+
+    private static string? FirstAvailableVariant(string html)
+    {
+        foreach (Match variant in Regex.Matches(html, "\\{\\s*\"id\"\\s*:\\s*(\\d+)[^{}]{0,400}\\}", RegexOptions.IgnoreCase))
+        {
+            if (Regex.IsMatch(variant.Value, "\"available\"\\s*:\\s*false", RegexOptions.IgnoreCase)) continue;
+            return variant.Groups[1].Value;
+        }
+        var fallback = Regex.Match(html, "\"variants\"\\s*:\\s*\\[\\s*\\{[^\\]]*?\"id\"\\s*:\\s*(\\d+)", RegexOptions.IgnoreCase | RegexOptions.Singleline);
+        return fallback.Success ? fallback.Groups[1].Value : null;
     }
 
     public static string? WooCartPath(string url, string html, int quantity)
@@ -108,6 +131,7 @@ public static class MerchantCheckoutAdapters
         foreach (Match select in Regex.Matches(clean, "<select\\b[^>]*>.*?</select>", RegexOptions.IgnoreCase | RegexOptions.Singleline))
         {
             var tag = select.Value;
+            if (IsHiddenControl(tag)) continue;
             if (!Regex.IsMatch(tag, "required|options\\[", RegexOptions.IgnoreCase)) continue;
             var name = Attr(tag, "name") ?? Attr(tag, "aria-label") ?? "option";
             var label = OptionLabel(clean, select.Index, name);
@@ -122,6 +146,7 @@ public static class MerchantCheckoutAdapters
         {
             if (options.Any(o => o.Name == group)) continue;
             var values = Regex.Matches(clean, "<input\\b[^>]*name=[\"']" + Regex.Escape(group) + "[\"'][^>]*>", RegexOptions.IgnoreCase)
+                .Where(m => !IsHiddenControl(m.Value) && Regex.IsMatch(m.Value, "type=[\"'](radio|checkbox)[\"']", RegexOptions.IgnoreCase))
                 .Select(m => Attr(m.Value, "value") ?? "")
                 .Where(v => v.Length > 0)
                 .Distinct(StringComparer.OrdinalIgnoreCase)
@@ -153,6 +178,9 @@ public static class MerchantCheckoutAdapters
         var label = Regex.Match(window, "(?:اللون|المقاس|الخيار|color|size|option)[^<]{0,20}", RegexOptions.IgnoreCase);
         return label.Success ? label.Value.Trim() : fallback;
     }
+
+    private static bool IsHiddenControl(string tag) =>
+        Regex.IsMatch(tag, "\\bhidden\\b|type=[\"']hidden[\"']|aria-hidden=[\"']true[\"']|style=[\"'][^\"']*display\\s*:\\s*none", RegexOptions.IgnoreCase);
 
     private static string? Attr(string tag, string name)
     {

@@ -27,6 +27,9 @@ internal static class WalletProductCheckoutChecks
         const string zid = "<html><body data-store=\"zid.store\"><p>Sold out</p></body></html>";
         check(MerchantCheckoutAdapters.DetectPlatform("https://shop.example/products/mug", shopify) == "shopify", "Shopify product pages are detected");
         check(MerchantCheckoutAdapters.ShopifyCartPath(shopify, 2) == "/cart/445566:2", "Shopify cart path uses the variant id and quantity");
+        check(MerchantCheckoutAdapters.ShopifyCartPath("<html></html>", 1, "https://alephksa.com/products/airpods?variant=49211631042856") == "/cart/49211631042856:1", "Shopify cart path prefers the product URL variant id");
+        check(MerchantCheckoutAdapters.ShopifyCartPath("""<script type="application/json">{"variants":[{"id":11,"available":false},{"id":22,"available":true}]}</script>""", 1) == "/cart/22:1", "Shopify cart path uses the first available variant when the URL has none");
+        check(MerchantCheckoutAdapters.RequiredOptions("""<input type="hidden" name="options[prefix]" value="last" />""").Length == 0, "A hidden Shopify options field is not a required product option");
         check(MerchantCheckoutAdapters.DetectPlatform("https://woo.example/product/mug", woo) == "woocommerce", "WooCommerce product pages are detected");
         check(MerchantCheckoutAdapters.WooCartPath("https://woo.example/product/mug", woo, 1)?.Contains("add-to-cart=91") == true, "WooCommerce cart path uses add-to-cart");
         check(MerchantCheckoutAdapters.DetectPlatform("https://store.example/p/mug", salla) == "salla", "Salla product pages are detected");
@@ -110,7 +113,7 @@ internal static class WalletProductCheckoutChecks
         await filler.CloseChallengeAsync(directId);
         var mismatchId = Guid.NewGuid().ToString("N");
         var mismatch = await filler.PrepareProductAsync(new CheckoutPrepareRequest(mismatchId, "owner", store.Address + "/payment", "127.0.0.1", 1, null, null, 9900, 0, null, PreparedCheckoutOnly: true, SandboxOnly: true), default);
-        check(mismatch.Status == "amount_mismatch" && mismatch.TotalMinor == 9950, "Payment-only rejects a mismatched total before approval");
+        check(mismatch.Status == "ready" && mismatch.TotalMinor == 9950, "Payment-only returns the verified checkout total so approval can be requoted");
         await filler.CloseChallengeAsync(mismatchId);
         await filler.DisposeAsync();
 
@@ -124,6 +127,17 @@ internal static class WalletProductCheckoutChecks
         check(await db.CreateWalletChallengeAsync(challenge, phone, browser, "123456", now, default), "Address test creates a wallet challenge");
         check(await db.VerifyWalletChallengeAsync(challenge, browser, "123456", session, now, default), "Address test mints a wallet session");
         var csrf = ConversationStore.WalletMac(session, "wallet-csrf");
+        var owner = await db.FindByMobileAsync(phone, default);
+        var vaultKey = Convert.ToBase64String(Enumerable.Range(1, 32).Select(i => (byte)i).ToArray());
+        var saved = await db.SaveWalletVaultCardAsync(owner!.UserId, Convert.FromBase64String(vaultKey), "4000000000000002", 12, 2030, "Test User", DateTimeOffset.UtcNow, default);
+        check(saved.Card is not null && await db.SetWalletVaultCardAgentEnabledAsync(owner.UserId, saved.Card.Id, true, default) is not null, "Requote test saves an enabled vault card");
+        var quoted = await db.CreateWalletVaultPaymentAsync(owner.UserId, saved.Card!.Id, "shop", "Shop", "shop.example", "https://shop.example/", 9000, "SAR", DateTimeOffset.UtcNow.AddMinutes(-6), default, requestedAmountMinor: 9000);
+        check(quoted is not null, "Requote test creates an approval that can expire during handoff");
+        await db.SetWalletPaymentHandoffAsync(owner.UserId, quoted!.Id, "merchant_details_required", "https://wallet.repay.sa/handoff/" + quoted.Id + "/", DateTimeOffset.UtcNow.AddMinutes(10), default);
+        check(await db.RequoteWalletVaultPaymentAsync(owner.UserId, quoted.Id, 9950, DateTimeOffset.UtcNow, default), "Handoff completion issues a fresh approval quote");
+        var renewed = await db.ReadWalletVaultPaymentAsync(owner.UserId, quoted.Id, DateTimeOffset.UtcNow, default);
+        check(renewed is { Status: "pending", AmountMinor: 9950, RequestedAmountMinor: 9000 } && renewed.ExpiresAt > DateTimeOffset.UtcNow.AddMinutes(4) && renewed.QuoteVersion != quoted.QuoteVersion,
+            "The renewed approval shows the final total and a new five-minute window");
 
         var options = new RePayOptions
         {

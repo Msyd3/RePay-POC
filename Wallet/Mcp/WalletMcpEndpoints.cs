@@ -72,7 +72,7 @@ public static partial class WalletMcpEndpoints
                         }
                     },
                     serverInfo = new { name = "repay-wallet", version = "1.0.0" },
-                    instructions = "RePay is a payment-only wallet. The agent searches, selects the product, signs in if needed through the merchant's own interface, prepares the cart and checkout, and verifies final items and payable total including shipping and taxes. Then call repay_pay with the merchant's transferable checkoutUrl and exact total and currency. Do not send a product URL as checkout, or ask RePay to search, sign in, or prepare a cart. No passwords, OTP, delivery data or card details belong in MCP. Select the enabled primary card automatically; only request a new card for no_saved_card. Present approvalUrl only for pending or needs_cvv. For needs_customer_action present the secure actionUrl. If checkout is unavailable or merchant integration is required, explain this precisely; never replay or duplicate an uncertain payment."
+                    instructions = "RePay pays from the customer's vault. The agent searches and selects the product. Pass checkoutUrl when that URL already carries the cart, for example a Shopify checkout. If the store keeps the cart in the browser session, pass productUrl with quantity, variant, and notes instead; RePay builds the cart and uses the wallet handoff page when the store needs login or checkout details. amountMinor is the agent's estimate; the customer approves the final checkout total. No passwords, OTP, delivery data or card details belong in MCP. Select the enabled primary card automatically; only request a new card for no_saved_card. Present approvalUrl only for pending or needs_cvv. For needs_customer_action present the secure actionUrl. Never replay or duplicate an uncertain payment."
                 });
             }
             if (method is "notifications/initialized" or "initialized")
@@ -112,9 +112,9 @@ public static partial class WalletMcpEndpoints
     [
         Tool("list_saved_cards", "Optional: get masked cards when the customer asks to change cards. Do not call before every payment. defaultCardId is the enabled primary card or the only enabled card. Never show the card list or ask to add a card unless the customer requests it or no_saved_card is returned.", WalletMcpUi.AddCardUri,
             new { type = "object", properties = new { }, additionalProperties = false }),
-        Tool("repay_pay", "Payment only. Pass the already prepared, transferable HTTPS merchant checkout URL and verified final payable total in minor units (SAR halalas). Any merchant checkout page can be paid; RePay does not require a merchant allowlist. The agent, not RePay, must prepare the complete checkout. RePay verifies the checkout without creating a cart, requests customer approval of that final total on the secure wallet page, and fills the card only when the page host matches the merchant and the page total does not exceed the approved amount. If the checkout requires further preparation, RePay stops. Never pass credentials, OTP, delivery details or card data. The optional sandbox_auto mode is for a prepared isolated loopback checkout fixture only, with no product fallback. Poll get_payment_status for the authoritative outcome.", WalletMcpUi.ConfirmUri,
-            new { type = "object", required = new[] { "checkoutUrl", "amountMinor", "currency" }, properties = new { checkoutMode = new { type = "string", @enum = new[] { "sandbox_auto" }, description = "Prepared loopback checkout fixture only." }, merchantId = new { type = "string" }, merchantName = new { type = "string" }, merchantHost = new { type = "string" }, checkoutUrl = new { type = "string" }, amountMinor = new { type = "integer", minimum = 1 }, currency = new { type = "string", @enum = new[] { "SAR" } }, cardId = new { type = "string" }, productName = new { type = "string", maxLength = 200 } }, additionalProperties = false }),
-        Tool("get_payment_status", "Read payment status, reason, masked card metadata, payment reference, actionUrl, and fallbackUrl. status stays pending, filled, failed, denied, expired, needs_cvv, or needs_customer_action. denied means the customer rejected the approval. reason is customer_rejected, expired, merchant_error, fill_failed, or card_removed when the payment did not complete. If status is needs_customer_action, send actionUrl to the customer in the chat so they can complete their bank's verification. Never returns card data or challenge codes.", WalletMcpUi.StatusUri,
+        Tool("repay_pay", "Pay a prepared merchant checkout from the customer's vault. Pass checkoutUrl when it already carries the cart, for example a Shopify checkout. If the store keeps the cart in the browser session, pass productUrl instead, plus optional quantity, variant, and notes; RePay then builds the cart. When both are given, checkoutUrl is used only if it loads a non-empty checkout with payment fields; otherwise RePay falls back to productUrl. amountMinor is the estimated SAR total in halalas. The customer approves the final checkout total, including shipping. If that total differs, status includes newAmountMinor. Never pass credentials, OTP, delivery details or card data. The optional sandbox_auto mode is for a prepared isolated loopback checkout fixture only. Poll get_payment_status for the authoritative outcome.", WalletMcpUi.ConfirmUri,
+            new { type = "object", required = new[] { "amountMinor", "currency" }, properties = new { checkoutMode = new { type = "string", @enum = new[] { "sandbox_auto" }, description = "Prepared loopback checkout fixture only." }, merchantId = new { type = "string" }, merchantName = new { type = "string" }, merchantHost = new { type = "string" }, checkoutUrl = new { type = "string" }, productUrl = new { type = "string" }, quantity = new { type = "integer", minimum = 1 }, variant = new { type = "string" }, notes = new { type = "string" }, amountMinor = new { type = "integer", minimum = 1 }, currency = new { type = "string", @enum = new[] { "SAR" } }, cardId = new { type = "string" }, productName = new { type = "string", maxLength = 200 } }, additionalProperties = false }),
+        Tool("get_payment_status", "Read payment status, reason, masked card metadata, payment reference, actionUrl, fallbackUrl, and newAmountMinor when the final checkout total differs from the agent's amount. status stays pending, filled, failed, denied, expired, needs_cvv, or needs_customer_action. denied means the customer rejected the approval. reason is customer_rejected, expired, merchant_error, fill_failed, or card_removed when the payment did not complete. If status is needs_customer_action, send actionUrl to the customer in the chat so they can complete the store step or their bank's verification. Never returns card data or challenge codes.", WalletMcpUi.StatusUri,
             new { type = "object", required = new[] { "requestId" }, properties = new { requestId = new { type = "string" } }, additionalProperties = false })
     ];
 
@@ -159,20 +159,32 @@ public static partial class WalletMcpEndpoints
             : PrepareFailure(id, prepared);
         if (args.ValueKind != JsonValueKind.Object) return ReplyError("invalid_params");
         var checkoutUrl = args.TryGetProperty("checkoutUrl", out var urlEl) && urlEl.ValueKind == JsonValueKind.String ? urlEl.GetString() : null;
-        if (string.IsNullOrWhiteSpace(checkoutUrl) || args.TryGetProperty("productUrl", out _))
-            return ReplyError("checkout_required", new { error = "checkout_required", message = "The agent must prepare a transferable checkout with the final total before requesting RePay payment. Product URLs and cart preparation are not accepted.", messageAr = "جهّز جلسة الدفع والإجمالي النهائي لدى المتجر أولًا؛ ري باي للدفع فقط." });
-        if (!Uri.TryCreate(checkoutUrl, UriKind.Absolute, out var checkoutUri)) return ReplyError("invalid_checkout");
+        var productUrl = !directApi && args.TryGetProperty("productUrl", out var productUrlEl) && productUrlEl.ValueKind == JsonValueKind.String ? productUrlEl.GetString() : null;
+        if (string.IsNullOrWhiteSpace(checkoutUrl) && string.IsNullOrWhiteSpace(productUrl))
+            return ReplyError("checkout_required", new { error = "checkout_required", message = "Pass checkoutUrl when it carries the cart, otherwise pass productUrl.", messageAr = "أرسل رابط الدفع إذا كانت السلة محفوظة فيه، وإلا أرسل رابط المنتج." });
+        var primaryUrl = string.IsNullOrWhiteSpace(checkoutUrl) ? productUrl : checkoutUrl;
+        if (!Uri.TryCreate(primaryUrl, UriKind.Absolute, out var checkoutUri)) return ReplyError("invalid_checkout");
         var merchantHost = args.TryGetProperty("merchantHost", out var hostEl) && hostEl.ValueKind == JsonValueKind.String ? hostEl.GetString() : checkoutUri.IdnHost;
         var host = WalletCardVaultRules.NormalizeHost(merchantHost);
         if (host is null || !host.Equals(checkoutUri.IdnHost, StringComparison.Ordinal)) return ReplyError("invalid_merchant");
+        if (!string.IsNullOrWhiteSpace(productUrl) && (!Uri.TryCreate(productUrl, UriKind.Absolute, out var productUri) || !host.Equals(productUri.IdnHost, StringComparison.Ordinal)))
+            return ReplyError("invalid_merchant");
         var mode = args.TryGetProperty("checkoutMode", out var modeEl) && modeEl.ValueKind == JsonValueKind.String ? modeEl.GetString() : null;
         var sandboxAuto = mode == "sandbox_auto" || directApi;
         if (mode is not null && mode != "sandbox_auto") return ReplyError("invalid_checkout_mode");
         var synthetic = cfg.WalletCheckoutAllowLoopback && !cfg.RequireDurableDatabase && checkoutUri.Scheme == Uri.UriSchemeHttp && checkoutUri.IdnHost == "127.0.0.1";
         if (mode == "sandbox_auto" && !synthetic) return ReplyError("sandbox_only");
-        if (!WalletCardVaultRules.TryCheckoutUrl(checkoutUrl, host, synthetic, out var checkout)) return ReplyError("invalid_checkout");
+        if (!WalletCardVaultRules.TryCheckoutUrl(primaryUrl, host, synthetic || cfg.WalletCheckoutAllowLoopback && checkoutUri.IsLoopback, out var checkout)) return ReplyError("invalid_checkout");
         if (!synthetic && !WalletCardVaultRules.IsTrustedPaymentCheckout(checkout, host, cfg.WalletPaymentCheckoutHosts))
             return ReplyError("invalid_checkout", new { error = "invalid_checkout", message = "The checkout URL must be HTTPS on the merchant host.", messageAr = "رابط الدفع يجب أن يكون HTTPS وعلى نطاق المتجر." });
+        string? productCheckout = null;
+        if (!string.IsNullOrWhiteSpace(productUrl))
+        {
+            var productSynthetic = cfg.WalletCheckoutAllowLoopback && !cfg.RequireDurableDatabase && Uri.TryCreate(productUrl, UriKind.Absolute, out var loop) && loop.Scheme == Uri.UriSchemeHttp && loop.IdnHost == "127.0.0.1";
+            if (!WalletCardVaultRules.TryCheckoutUrl(productUrl, host, productSynthetic, out productCheckout)) return ReplyError("invalid_checkout");
+            if (!productSynthetic && !WalletCardVaultRules.IsTrustedPaymentCheckout(productCheckout, host, cfg.WalletPaymentCheckoutHosts))
+                return ReplyError("invalid_checkout", new { error = "invalid_checkout", message = "The product URL must be HTTPS on the merchant host.", messageAr = "رابط المنتج يجب أن يكون HTTPS وعلى نطاق المتجر." });
+        }
         var currency = args.TryGetProperty("currency", out var curEl) && curEl.ValueKind == JsonValueKind.String ? curEl.GetString() : null;
         if (currency != "SAR" || !args.TryGetProperty("amountMinor", out var amountEl) || !amountEl.TryGetInt64(out var amount) || amount <= 0)
             return ReplyError("invalid_amount");
@@ -204,27 +216,54 @@ public static partial class WalletMcpEndpoints
         }
         var filler = ctx.RequestServices.GetService<ICheckoutFiller>();
         if (filler is null) return ReplyError("payment_not_created");
+        var quantity = args.TryGetProperty("quantity", out var qtyEl) && qtyEl.TryGetInt32(out var qty) && qty > 0 ? qty : 1;
+        var variant = args.TryGetProperty("variant", out var variantEl) && variantEl.ValueKind == JsonValueKind.String ? variantEl.GetString() : null;
+        var notes = args.TryGetProperty("notes", out var notesEl) && notesEl.ValueKind == JsonValueKind.String ? notesEl.GetString() : null;
         var prepareId = Guid.NewGuid().ToString("N");
-        // Verify the prepared checkout in an isolated, transaction-scoped browser.
-        // No customer login, cart creation, shipping changes, cookie import or export.
         var bound = false;
         try
         {
-            var prepared = await filler.PrepareProductAsync(new CheckoutPrepareRequest(
-                prepareId, ownerId, checkout, host, 1, null, null, amount, 0, null, PreparedCheckoutOnly: true, SandboxOnly: synthetic), ct);
-            if (prepared.Status != "ready" || prepared.TotalMinor != amount)
+            CheckoutPrepareResult? prepared = null;
+            var preparedOnly = false;
+            if (!string.IsNullOrWhiteSpace(checkoutUrl))
             {
-                return ReplyPrepareFailure(prepared.Status == "ready" ? new CheckoutPrepareResult("amount_mismatch", prepared.TotalMinor) : prepared);
+                prepared = await filler.PrepareProductAsync(new CheckoutPrepareRequest(
+                    prepareId, ownerId, checkout, host, 1, null, null, amount, 0, null, PreparedCheckoutOnly: true, SandboxOnly: synthetic), ct);
+                preparedOnly = prepared.Status == "ready" && prepared.TotalMinor is > 0;
+                if (!preparedOnly && productCheckout is not null)
+                {
+                    await filler.CloseChallengeAsync(prepareId);
+                    prepareId = Guid.NewGuid().ToString("N");
+                    prepared = null;
+                }
             }
-            var storedOrigin = new Uri(checkout).GetLeftPart(UriPartial.Authority) + "/";
-            var payment = await db.CreateWalletVaultPaymentAsync(ownerId, cardId, merchantId, merchantName, host, storedOrigin, amount, currency, DateTimeOffset.UtcNow, ct, agentName, productName, agentVerified, agentKey, requiresPreparedSession: true);
-            if (payment is null)
+            if (prepared is null && productCheckout is not null)
             {
-                return ReplyError("payment_not_created");
+                var key = VaultCardCrypto.ParseKey(cfg.WalletCardVaultKey);
+                var cookies = key is null ? null : await db.ReadWalletMerchantSessionAsync(ownerId, host, key, ct);
+                prepared = await filler.PrepareProductAsync(new CheckoutPrepareRequest(
+                    prepareId, ownerId, productCheckout, host, quantity, variant, notes, amount, 0, cookies, PreparedCheckoutOnly: false, SandboxOnly: synthetic), ct);
+                if (prepared.CookiesJson is not null && key is not null)
+                    await db.SaveWalletMerchantSessionAsync(ownerId, host, key, prepared.CookiesJson, DateTimeOffset.UtcNow, ct);
             }
+            if (prepared is null) return ReplyError("checkout_required");
+            var handoff = prepared.Status is "merchant_login_required" or "merchant_signup_required" or "merchant_verification_required" or "merchant_details_required";
+            if (!handoff && (prepared.Status != "ready" || prepared.TotalMinor is not > 0))
+                return ReplyPrepareFailure(prepared.Status == "ready" ? new CheckoutPrepareResult("amount_unavailable", prepared.TotalMinor) : prepared);
+            var quoteAmount = handoff ? amount : prepared.TotalMinor!.Value;
+            var storedUrl = preparedOnly ? new Uri(checkout).GetLeftPart(UriPartial.Authority) + "/" : productCheckout ?? checkout;
+            var payment = await db.CreateWalletVaultPaymentAsync(ownerId, cardId, merchantId, merchantName, host, storedUrl, quoteAmount, currency, DateTimeOffset.UtcNow, ct, agentName, productName, agentVerified, agentKey, requiresPreparedSession: true, requestedAmountMinor: amount);
+            if (payment is null) return ReplyError("payment_not_created");
             ProductCheckoutBrowser.Bind(prepareId, payment.Id);
             bound = true;
-            return ReplyOk(View(cfg, payment) with { CheckoutMode = "agent_checkout", TestMode = synthetic });
+            await db.SaveWalletPaymentProductAsync(ownerId, payment.Id, productCheckout ?? checkout, quantity, variant, prepared.TotalMinor, ct);
+            if (handoff)
+            {
+                var handoffUrl = cfg.WalletBaseUrl.TrimEnd('/') + "/handoff/" + payment.Id + "/";
+                await db.SetWalletPaymentHandoffAsync(ownerId, payment.Id, prepared.Status, handoffUrl, DateTimeOffset.UtcNow.AddMinutes(10), ct);
+                payment = await db.ReadWalletVaultPaymentAsync(ownerId, payment.Id, DateTimeOffset.UtcNow, ct) ?? payment;
+            }
+            return ReplyOk(View(cfg, payment) with { CheckoutMode = preparedOnly ? "agent_checkout" : "product_checkout", TestMode = synthetic });
         }
         finally
         {
@@ -247,14 +286,15 @@ public static partial class WalletMcpEndpoints
         payment.Status == "needs_customer_action" ? payment.FallbackUrl : null,
         payment.Status == "needs_customer_action"
             ? payment.FailureReason is "merchant_login_required" or "merchant_signup_required" or "merchant_verification_required" or "merchant_details_required"
-                ? "The legacy merchant checkout is incomplete. The agent must prepare a transferable checkout at the verified merchant before requesting payment. Do not collect credentials, OTP, or delivery details through RePay."
+                ? "send actionUrl to the customer so they can sign in or enter the store checkout details, then keep polling"
                 : "send actionUrl to the customer in the chat so they can complete their bank's verification"
             : payment.FailureReason == "checkout_outcome_unknown" ? "The payment outcome is unknown. Do not initiate another purchase; verify the existing order with the merchant." : null,
         payment.ProductName,
         payment.FailureReason ?? (payment.Status == "denied" ? "customer_denied" : payment.Status == "expired" ? "expired" : payment.Status == "failed" ? "fill_error" : null),
         TestMode: cfg.WalletCheckoutAllowLoopback && !cfg.RequireDurableDatabase && payment.MerchantHost == "127.0.0.1",
         MerchantSiteUrl: payment.Status == "needs_customer_action" && (payment.FailureReason is "merchant_login_required" or "merchant_signup_required")
-            ? WalletCardVaultRules.MerchantSiteUrl(payment.MerchantHost) : null);
+            ? WalletCardVaultRules.MerchantSiteUrl(payment.MerchantHost) : null,
+        NewAmountMinor: payment.RequestedAmountMinor is { } requested && requested != payment.AmountMinor ? payment.AmountMinor : null);
 
     private static string? ReadClientName(JsonElement root)
     {

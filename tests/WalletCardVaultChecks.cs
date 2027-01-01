@@ -204,7 +204,7 @@ internal static class WalletCardVaultChecks
         using (var listed = await Mcp(client, grant, "tools/list", new { }))
         {
             var body = await listed.Content.ReadAsStringAsync();
-            check(listed.IsSuccessStatusCode && body.Contains("repay_pay") && body.Contains("list_saved_cards") && body.Contains("get_payment_status") && !body.Contains("search_products") && body.Contains("Payment only"), "MCP registers payment-only tools, not product search");
+            check(listed.IsSuccessStatusCode && body.Contains("repay_pay") && body.Contains("list_saved_cards") && body.Contains("get_payment_status") && !body.Contains("search_products") && body.Contains("productUrl") && body.Contains("checkoutUrl"), "MCP registers checkout and product-URL payment tools, not product search");
             var tools = JsonDocument.Parse(body).RootElement.GetProperty("result").GetProperty("tools");
             foreach (var tool in tools.EnumerateArray())
             {
@@ -221,7 +221,7 @@ internal static class WalletCardVaultChecks
         using (var productOnly = await McpCall(client, grant, "repay_pay", new { productUrl = merchantAddress + "/product", amountMinor = 100, currency = "SAR" }))
         {
             var body = await productOnly.Content.ReadAsStringAsync();
-            check(body.Contains("checkout_required") && !body.Contains("/approval/"), "Payment-only MCP refuses a product URL before making a cart or approval");
+            check(!body.Contains("checkout_required") && !body.Contains(Pan), "MCP accepts a product URL as the cart-building fallback");
         }
         using (var insecure = await McpCall(client, grant, "repay_pay", new { checkoutUrl = "http://checkout.merchant-shop.com/pay", merchantHost = "checkout.merchant-shop.com", amountMinor = 100, currency = "SAR" }))
         {

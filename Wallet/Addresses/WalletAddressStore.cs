@@ -106,4 +106,33 @@ public sealed partial class ConversationStore
         Add(cmd, "now", WalletTime(DateTimeOffset.UtcNow)); Add(cmd, "id", id); Add(cmd, "owner", ownerId);
         await cmd.ExecuteNonQueryAsync(ct);
     }
+
+    public async Task<bool> RequoteWalletVaultPaymentAsync(string ownerId, string id, long amountMinor, DateTimeOffset now, CancellationToken ct)
+    {
+        if (amountMinor is <= 0 or > 9007199254740991L) return false;
+        var version = Guid.NewGuid().ToString("N");
+        var expires = now + WalletCardVaultRules.ApprovalLifetime;
+        await using var db = CreateConnection(); await db.OpenAsync(ct); await using var tx = await db.BeginTransactionAsync(ct);
+        await using var cmd = db.CreateCommand(); cmd.Transaction = tx;
+        cmd.CommandText = $"""
+            UPDATE {SchemaPrefix}repay_wallet_payment_approvals
+            SET amount_minor=@amount, quote_version=@version, expires_at=@expires, status='pending'
+            WHERE id=@id AND owner_id=@owner AND status='pending'
+            """;
+        Add(cmd, "id", id); Add(cmd, "owner", ownerId); Add(cmd, "version", version);
+        Add(cmd, "expires", WalletTime(expires));
+        var amount = cmd.CreateParameter(); amount.ParameterName = "amount"; amount.Value = amountMinor; cmd.Parameters.Add(amount);
+        if (await cmd.ExecuteNonQueryAsync(ct) != 1) { await tx.RollbackAsync(ct); return false; }
+        cmd.Parameters.Clear();
+        cmd.CommandText = $"""
+            UPDATE {SchemaPrefix}repay_wallet_vault_payments
+            SET status='pending', failure_reason=NULL, action_url=NULL, challenge_expires_at=NULL, checkout_total_minor=@amount, updated_at=@now
+            WHERE id=@id AND owner_id=@owner AND status IN ('pending','needs_customer_action')
+            """;
+        Add(cmd, "id", id); Add(cmd, "owner", ownerId); Add(cmd, "now", WalletTime(now));
+        var total = cmd.CreateParameter(); total.ParameterName = "amount"; total.Value = amountMinor; cmd.Parameters.Add(total);
+        if (await cmd.ExecuteNonQueryAsync(ct) != 1) { await tx.RollbackAsync(ct); return false; }
+        await tx.CommitAsync(ct);
+        return true;
+    }
 }
