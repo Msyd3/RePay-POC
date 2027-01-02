@@ -128,22 +128,28 @@ internal static class WalletProductCheckoutChecks
             && !AgentCheckoutDelivery.TryParse(otp.RootElement, out _)
             && !AgentCheckoutDelivery.TryParse(duplicate.RootElement, out _),
             "Delivery rejects missing permission, OTPs and duplicate fields");
-        check(agentDelivery is not null && !agentDelivery.IsSyntheticFixture("https://merchant.com/sandbox/delivery-checkout")
+        check(agentDelivery is not null && !agentDelivery.IsSyntheticFixture("https://merchant.invalid/sandbox/delivery-checkout")
             && !agentDelivery.IsSyntheticFixture(store.Address + "/sandbox/delivery-checkout?extra=1")
             && !agentDelivery.ToString().Contains("buyer@example.test"),
             "Delivery cannot be directed to a live merchant and its diagnostic representation is redacted");
         var liveDelivery = await filler.PrepareProductAsync(new CheckoutPrepareRequest(Guid.NewGuid().ToString("N"), "owner",
-            "https://merchant.com/sandbox/delivery-checkout", "merchant.com", 1, null, null, 9950, 0, null,
+            "https://merchant.com/sandbox/delivery-checkout", "merchant.invalid", 1, null, null, 9950, 0, null,
             PreparedCheckoutOnly: true, Delivery: agentDelivery), default);
         check(liveDelivery.Status == "delivery_integration_required", "Delivery browser refuses live destinations before navigation");
         var deliveryId = Guid.NewGuid().ToString("N");
         var deliveryResult = await filler.PrepareProductAsync(new CheckoutPrepareRequest(deliveryId, "owner",
             store.Address + "/sandbox/delivery-product", "127.0.0.1", 2, "Black", null, 9000, 0, null,
             SandboxOnly: true, Delivery: agentDelivery), default);
-        check(deliveryResult.Status == "ready" && deliveryResult.TotalMinor == 9950 && deliveryResult.CookiesJson is null
-            && store.AgentDeliverySubmits == 1 && store.AgentDeliveryQuantity == 2 && store.AgentDeliveryVariant == "Black"
-            && store.SandboxSubmits == 0 && filler.FindHandoff(deliveryId) is null,
-            "Agent product, variant, quantity and delivery are prepared without a customer browser, cookies or charge; final total is requoted");
+        check(deliveryResult.Status == "ready" && deliveryResult.TotalMinor == 9950,
+            "Agent delivery prepares the independently verified final total");
+        check(store.AgentDeliverySubmits == 1 && store.AgentDeliveryQuantity == 2 && store.AgentDeliveryVariant == "Black",
+            "The fixture receives the selected product quantity, variant and synthetic shipping once");
+        check(deliveryResult.CookiesJson is null && store.SandboxSubmits == 0 && filler.FindHandoff(deliveryId) is null,
+            "Agent delivery requires no customer browser, exported cookies or charge before approval");
+        var staleApproval = await filler.FillAndSubmitAsync(new CheckoutFillRequest(deliveryId, store.Address + "/sandbox/delivery-product",
+            "127.0.0.1", 9000, "SAR", "4242424242424242", 12, 2030, "Test Customer", "123", RequiresPreparedSession: true), default);
+        check(!staleApproval.Completed && staleApproval.Status == "amount_mismatch" && store.SandboxSubmits == 0,
+            "A stale approval cannot submit the agent delivery checkout");
         await filler.CloseChallengeAsync(deliveryId);
 
         await filler.DisposeAsync();
@@ -415,7 +421,7 @@ internal static class WalletProductCheckoutChecks
             if (!int.TryParse(form["quantity"].ToString(), out var quantity) || quantity != 2 || form["variant"] != "Black")
                 return Results.BadRequest();
             fixture.AgentDeliveryQuantity = quantity;
-            fixture.AgentDeliveryVariant = form["options[color]"].ToString();
+            fixture.AgentDeliveryVariant = form["variant"].ToString();
             return Results.Redirect("/sandbox/delivery-checkout");
         });
         fixture.App.MapGet("/sandbox/delivery-checkout", () => Results.Content("""
