@@ -232,13 +232,40 @@ internal static class WalletCardVaultChecks
             check((await spoof.Content.ReadAsStringAsync()).Contains("invalid_merchant"), "Checkout host cannot be substituted by the agent");
         using (var search = await McpCall(client, grant, "search_products", new { query = "test" }))
             check((await search.Content.ReadAsStringAsync()).Contains("unknown_tool"), "Product search is no longer a callable MCP capability");
-        check(WalletCardVaultRules.IsTrustedPaymentCheckout("https://checkout.merchant-shop.com/pay", "checkout.merchant-shop.com", [])
+        check(!WalletCardVaultRules.IsTrustedPaymentCheckout("https://checkout.merchant-shop.com/pay", "checkout.merchant-shop.com", [])
             && WalletCardVaultRules.IsTrustedPaymentCheckout("https://checkout.merchant-shop.com/pay", "checkout.merchant-shop.com", ["checkout.merchant-shop.com"])
             && !WalletCardVaultRules.IsTrustedPaymentCheckout("https://other.merchant-shop.com/pay", "other.merchant-shop.com", ["checkout.merchant-shop.com"])
             && !WalletCardVaultRules.IsTrustedPaymentCheckout("https://checkout.merchant-shop.com:8443/pay", "checkout.merchant-shop.com", [])
             && !WalletCardVaultRules.IsTrustedPaymentCheckout("https://sub.checkout.merchant-shop.com/pay", "checkout.merchant-shop.com", [])
             && !WalletCardVaultRules.IsTrustedPaymentCheckout("http://checkout.merchant-shop.com/pay", "checkout.merchant-shop.com", [])
-            && !WalletCardVaultRules.IsTrustedPaymentHostShape("127.0.0.1"), "An empty checkout host list allows any public HTTPS merchant, and a configured list still restricts exact hosts");
+            && !WalletCardVaultRules.IsTrustedPaymentHostShape("127.0.0.1"), "An empty checkout host list disables live payment; configured exact merchant hosts are required");
+
+        using (var unreviewed = await McpCall(client, grant, "repay_pay", new { checkoutUrl = "https://merchant-shop.com/pay", amountMinor = 100, currency = "SAR" }))
+        {
+            var body = await unreviewed.Content.ReadAsStringAsync();
+            check(body.Contains("merchant_integration_required") && !body.Contains("/approval/"), "An unreviewed real checkout never creates a payment approval");
+        }
+        var requestJson = JsonSerializer.Serialize(new
+        {
+            messageType = "CReq", messageVersion = "2.2.0", threeDSServerTransID = "a51430f1-5a23-4d4a-8345-fd38d278ec1a",
+            acsTransID = "ea7bbc3d-2f37-4c89-8a11-a4162c028071", challengeWindowSize = "05"
+        });
+        var creq = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(requestJson)).TrimEnd('=').Replace('+', '-').Replace('/', '_');
+        var acsFields = new Dictionary<string, string> { ["creq"] = creq };
+        var issuer = "acs.bank-example.com";
+        var validLaunch = new BankChallengeLaunch("POST", "https://" + issuer + "/challenge", acsFields);
+        check(LiveCheckoutPolicy.IsApprovedBankLaunch(validLaunch, [issuer])
+            && !LiveCheckoutPolicy.IsApprovedBankLaunch(validLaunch, [])
+            && !LiveCheckoutPolicy.IsApprovedBankLaunch(validLaunch with { Method = "GET" }, [issuer])
+            && !LiveCheckoutPolicy.IsApprovedBankLaunch(validLaunch with { Url = "https://evil.example.com/challenge" }, [issuer])
+            && !LiveCheckoutPolicy.IsApprovedBankLaunch(validLaunch with { Fields = new Dictionary<string, string> { ["creq"] = creq, ["otp"] = "000000" } }, [issuer]),
+            "Live bank launcher accepts only the configured exact issuer and understood 3DS request protocol fields");
+        const string paidReceipt = """{"orderId":"order-test-1","paymentStatus":"paid","amountMinor":9950,"currency":"SAR"}""";
+        check(LiveCheckoutPolicy.IsVerifiedReceipt(paidReceipt, 9950, "SAR")
+            && !LiveCheckoutPolicy.IsVerifiedReceipt(paidReceipt, 9000, "SAR")
+            && !LiveCheckoutPolicy.IsVerifiedReceipt(paidReceipt.Replace("paid", "authorized"), 9950, "SAR")
+            && !LiveCheckoutPolicy.IsVerifiedReceipt("<h1>Thank you</h1>", 9950, "SAR"),
+            "Live receipt requires a paid order with the exact authorized amount and currency; thank-you text alone is not success");
 
         using (var resources = await Mcp(client, grant, "resources/list", new { }))
         {
@@ -999,6 +1026,30 @@ internal static class WalletCardVaultChecks
                 check(directApproved.IsSuccessStatusCode && directApprovedBody.Contains("filled") && !directApprovedBody.Contains(Pan)
                     && fixture.SandboxSubmits == beforeDirect + 1 && fixture.SandboxCartAdds == 0,
                     "Browser-only approval opens stored vault card and submits exactly once to the isolated test merchant");
+            }
+            var submissionsBeforeProduct = fixture.SandboxSubmits;
+            using (var directProduct = WalletPost("/api/wallet/payments/prepare", session, csrf, new
+            {
+                productUrl = fixture.Address + "/sandbox/product", quantity = 1, amountMinor = 9000, currency = "SAR"
+            }))
+            using (var response = await client.SendAsync(directProduct))
+            {
+                var body = await response.Content.ReadAsStringAsync();
+                var payment = JsonDocument.Parse(body).RootElement;
+                check(response.StatusCode == HttpStatusCode.Created && payment.GetProperty("status").GetString() == "pending"
+                    && payment.GetProperty("amountMinor").GetInt64() == 9950 && fixture.SandboxCartAdds == 1 && fixture.SandboxSubmits == submissionsBeforeProduct,
+                    "Direct REST accepts the product fallback, creates a fresh exact quote, and never pays before user approval");
+                var id = payment.GetProperty("requestId").GetString()!;
+                using var quoteRequest = WalletGet("/api/wallet/approvals/" + id, session);
+                using var quoteResponse = await client.SendAsync(quoteRequest);
+                var q = JsonDocument.Parse(await quoteResponse.Content.ReadAsStringAsync()).RootElement;
+                using var deny = WalletPost("/api/wallet/approvals/" + id + "/decision", session, csrf, new
+                {
+                    merchantId = q.GetProperty("merchantId").GetString(), amountMinor = 9950,
+                    currency = "SAR", quoteVersion = q.GetProperty("quoteVersion").GetString(), decision = "deny"
+                });
+                using var deniedProduct = await client.SendAsync(deny);
+                check(deniedProduct.IsSuccessStatusCode && fixture.SandboxSubmits == submissionsBeforeProduct, "Denying the direct cart fallback does not charge");
             }
         }
 

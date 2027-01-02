@@ -77,8 +77,8 @@ public static partial class WalletMcpEndpoints
             }
             else if (ContainsCardArgument(args) || ContainsPersonalArgument(args))
                 return Results.BadRequest(new { status = "sensitive_data_rejected" });
-            var fields = new HashSet<string>(StringComparer.Ordinal) { "checkoutUrl", "amountMinor", "currency", "merchantHost", "productName", "cardId" };
-            if (delivery is not null) fields.UnionWith(new[] { "delivery", "productUrl", "quantity", "variant" });
+            var fields = new HashSet<string>(StringComparer.Ordinal) { "checkoutUrl", "productUrl", "quantity", "variant", "amountMinor", "currency", "merchantHost", "productName", "cardId" };
+            if (delivery is not null) fields.Add("delivery");
             var seen = new HashSet<string>(StringComparer.Ordinal);
             foreach (var property in args.EnumerateObject())
             {

@@ -105,7 +105,8 @@ public interface ICheckoutFiller
     Task<CheckoutChallengeView?> ReadChallengeAsync(string paymentId, CancellationToken ct);
     Task<CheckoutFillResult> ContinueChallengeAsync(string paymentId, string? code, IReadOnlyDictionary<string, string>? fields, CancellationToken ct);
     Task CloseChallengeAsync(string paymentId);
-    Task<BankChallengeLaunch?> TakeBankLaunchAsync(string paymentId);
+    Task<BankChallengeLaunch?> TakeBankLaunchAsync(string paymentId, string? token);
+    string? AuthorizeBankBrowserLaunch(string paymentId);
     Task<CheckoutFillResult?> PollChallengeAsync(string paymentId, CancellationToken ct);
     bool LaunchTokenMatches(string paymentId, string? token);
 }
@@ -152,9 +153,8 @@ public static class WalletCardVaultRules
         return TryCheckoutUrl("https://" + host + "/", host, false, out var url) ? url : null;
     }
 
-    // Live checkout hosts must be public DNS names. An empty or unset
-    // WalletPaymentCheckoutHosts list allows every such host. A non-empty list
-    // still restricts payment to those exact hosts.
+    // Live checkout hosts must be exact, explicitly reviewed public DNS names.
+    // No live checkout or issuer is authorized by an empty list.
     public static bool IsTrustedPaymentHostShape(string? host) =>
         host is { Length: > 0 and <= 120 } && Uri.CheckHostName(host) == UriHostNameType.Dns
         && host.Equals(host.Trim().ToLowerInvariant(), StringComparison.Ordinal)
@@ -163,9 +163,14 @@ public static class WalletCardVaultRules
 
     public static bool IsTrustedPaymentCheckout(string url, string host, IReadOnlyList<string> trustedHosts) =>
         IsTrustedPaymentHostShape(host)
-        && (trustedHosts.Count == 0 || trustedHosts.Contains(host, StringComparer.Ordinal))
+        && trustedHosts.Contains(host, StringComparer.Ordinal)
         && Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps
         && uri.Port == 443 && uri.UserInfo.Length == 0 && uri.IdnHost.Equals(host, StringComparison.Ordinal);
+
+    public static bool IsIsolatedTestCheckout(string? url, string host, RePayOptions cfg) =>
+        cfg.WalletCheckoutAllowLoopback && !cfg.RequireDurableDatabase && host == "127.0.0.1"
+        && Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttp
+        && uri.IdnHost == "127.0.0.1" && uri.UserInfo.Length == 0;
 
     public static bool TryCheckoutUrl(string? raw, string merchantHost, bool allowLoopback, out string url)
     {
