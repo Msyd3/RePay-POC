@@ -22,8 +22,8 @@ public static class LiveCheckoutPolicy
             || !launch.Fields.TryGetValue("creq", out var creq)
             || !Base64Url(creq, 4096)
             || launch.Fields.TryGetValue("threeDSSessionData", out var sessionData)
-                && (sessionData.Length > 1024 || sessionData.Any(char.IsControl))
-            || launch.Fields.Values.Any(VaultCardCrypto.ContainsCardSecret))
+                && (!Base64Url(sessionData, 1024) || sessionData.All(char.IsAsciiDigit)
+                    || System.Text.RegularExpressions.Regex.IsMatch(sessionData, "[0-9]{13,}")))
             return false;
         try
         {

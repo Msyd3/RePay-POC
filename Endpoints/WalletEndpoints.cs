@@ -533,7 +533,12 @@ public static partial class WalletEndpoints
             if(vault is null)return Results.StatusCode(503);
             var launch=await vault.TakeBankLaunchAsync(id,ctx.Request.Query["token"].ToString(),ct);
             if(launch is null)return Results.Conflict();
-            if(VaultCardCrypto.ContainsCardSecret(launch.Url) || launch.Fields.Values.Any(VaultCardCrypto.ContainsCardSecret))return Results.Conflict();
+            // A validated CReq is opaque base64url protocol data, not a PAN.
+            // The old digit-stripping Luhn heuristic produces false positives on
+            // encoded requests. Validate the decoded 3DS structure instead.
+            var isolated=WalletCardVaultRules.IsIsolatedTestCheckout(launch.Url,"127.0.0.1",options.Value);
+            if(isolated ? (VaultCardCrypto.ContainsCardSecret(launch.Url)||launch.Fields.Values.Any(VaultCardCrypto.ContainsCardSecret))
+                : !LiveCheckoutPolicy.IsApprovedBankLaunch(launch,options.Value.WalletBankChallengeHosts))return Results.Conflict();
              if(launch.Method=="GET")return Results.Redirect(launch.Url);
             var origin=Uri.TryCreate(launch.Url,UriKind.Absolute,out var acs)?acs.GetLeftPart(UriPartial.Authority):"'none'";
             ctx.Response.Headers.ContentSecurityPolicy=$"default-src 'none'; script-src 'unsafe-inline'; form-action {origin}; base-uri 'none'; frame-ancestors 'none'";
