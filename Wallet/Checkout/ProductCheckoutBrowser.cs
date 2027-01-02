@@ -18,6 +18,7 @@ internal sealed class PreparedCheckout : IAsyncDisposable
     public CheckoutPrepareRequest? Request { get; set; }
     public string? LatestFrame { get; set; }
     public bool CardFillActive { get; set; }
+    public bool AgentDeliveryUsed { get; init; }
     public string[] DemoFields { get; set; } = [];
     public SemaphoreSlim DemoGate { get; } = new(1, 1);
     public ICDPSession? Cdp { get; set; }
@@ -38,7 +39,14 @@ internal static class ProductCheckoutBrowser
 
     public static async Task<CheckoutPrepareResult> PrepareAsync(CheckoutPrepareRequest request, CancellationToken ct)
     {
+        if (request.Delivery is not null && (!request.SandboxOnly || !request.Delivery.IsSyntheticFixture(request.ProductUrl)))
+            return new CheckoutPrepareResult("delivery_integration_required");
         var first = await PrepareOnceAsync(request, ct);
+        if (request.Delivery is not null)
+        {
+            if (first.Status != "ready") await CloseAsync(request.PaymentId);
+            return first;
+        }
         if (first.TotalMinor != -1) return first;
         // A browser timeout returns cart_failed. Retry once from a fresh session.
         return await PrepareOnceAsync(request, ct);
@@ -84,7 +92,7 @@ internal static class ProductCheckoutBrowser
                 else await route.AbortAsync();
             });
         }
-        if (!request.PreparedCheckoutOnly) await RestoreCookiesAsync(context, request.CookiesJson, request.MerchantHost);
+        if (!request.PreparedCheckoutOnly && request.Delivery is null) await RestoreCookiesAsync(context, request.CookiesJson, request.MerchantHost);
         var page = await context.NewPageAsync();
         page.SetDefaultTimeout(15000);
         var session = new PreparedCheckout
@@ -97,7 +105,8 @@ internal static class ProductCheckoutBrowser
             Browser = browser,
             Context = context,
             Page = page,
-            Request = request
+            Request = request,
+            AgentDeliveryUsed = request.Delivery is not null
         };
         page.Response += (_, response) =>
         {
@@ -119,7 +128,7 @@ internal static class ProductCheckoutBrowser
 
     public static async Task<CheckoutPrepareResult> ResumeAsync(string paymentId, CancellationToken ct)
     {
-        if (!Sessions.TryGetValue(paymentId, out var session) || session.Request is null)
+        if (!Sessions.TryGetValue(paymentId, out var session) || session.Request is null || session.AgentDeliveryUsed)
             return new CheckoutPrepareResult("cart_failed");
         session.ExpiresAt = DateTimeOffset.UtcNow.AddMinutes(10);
         return await ContinueAsync(session, ct);
@@ -143,7 +152,7 @@ internal static class ProductCheckoutBrowser
                 return new CheckoutFillResult(false, "checkout_host_mismatch");
             var html = await session.Page.ContentAsync();
             var total = MerchantCheckoutAdapters.ReadVerifiedCheckoutTotalMinor(html);
-            if (total is null || total.Value > request.AmountMinor)
+            if (total is null || total.Value > request.AmountMinor || session.AgentDeliveryUsed && total.Value != request.AmountMinor)
                 return new CheckoutFillResult(false, "amount_mismatch");
             var paymentForm = await FindPaymentFormOnAsync(session.Page);
             if (paymentForm is null) return new CheckoutFillResult(false, "checkout_form_not_found");
@@ -158,7 +167,7 @@ internal static class ProductCheckoutBrowser
             if (paymentForm.Value.Submit is null) return new CheckoutFillResult(false, "checkout_submit_missing");
             // Re-read the exact total after card fields are entered, before submitting.
             var filledTotal = MerchantCheckoutAdapters.ReadVerifiedCheckoutTotalMinor(await session.Page.ContentAsync());
-            if (filledTotal is null || filledTotal.Value > request.AmountMinor)
+            if (filledTotal is null || filledTotal.Value > request.AmountMinor || session.AgentDeliveryUsed && filledTotal.Value != request.AmountMinor)
                 return new CheckoutFillResult(false, "amount_mismatch");
             // Click once. Navigation is already awaited by Playwright. An extra
             // load-state wait can time out after the merchant received the order.
@@ -179,6 +188,13 @@ internal static class ProductCheckoutBrowser
             }
             if (classified.Status == "checkout_not_confirmed")
                 classified = new CheckoutFillResult(false, "checkout_outcome_unknown");
+            if (classified.Status == "needs_customer_action" && session.AgentDeliveryUsed)
+            {
+                // The fixture has no certified issuer integration. Never relay a
+                // bank code through RePay or the agent; do not retry the order.
+                try { await CloseAsync(request.PaymentId); } catch { }
+                return new CheckoutFillResult(false, "checkout_outcome_unknown");
+            }
             if (classified.Status == "needs_customer_action")
             {
                 var token = ConversationStore.NewWalletToken();
@@ -204,6 +220,7 @@ internal static class ProductCheckoutBrowser
 
     public static async Task<string?> ExportCookiesAsync(PreparedCheckout session)
     {
+        if (session.AgentDeliveryUsed) return null;
         var cookies = await session.Context.CookiesAsync();
         var kept = cookies.Where(c => MerchantCheckoutAdapters.HostAllowed("https://" + c.Domain.TrimStart('.'), session.MerchantHost)
             || c.Domain.TrimStart('.').Equals(session.MerchantHost, StringComparison.OrdinalIgnoreCase)
@@ -225,7 +242,7 @@ internal static class ProductCheckoutBrowser
 
     public static ProductHandoffSession? FindHandoff(string paymentId)
     {
-        if (!Sessions.TryGetValue(paymentId, out var session) || session.ExpiresAt <= DateTimeOffset.UtcNow) return null;
+        if (!Sessions.TryGetValue(paymentId, out var session) || session.AgentDeliveryUsed || session.ExpiresAt <= DateTimeOffset.UtcNow) return null;
         return new ProductHandoffSession
         {
             PaymentId = session.PaymentId,
@@ -350,9 +367,9 @@ internal static class ProductCheckoutBrowser
         if (MerchantCheckoutAdapters.LooksBlocked(session.LastStatus, html))
             return Fail(session, platform, "merchant_unsupported", null);
         var wall = Wall(page.Url, html);
-        if (wall is not null && request.PreparedCheckoutOnly)
+        if (wall is not null && (request.PreparedCheckoutOnly || session.AgentDeliveryUsed))
             return Fail(session, platform, "agent_checkout_unavailable", null);
-        if (wall is not null) return await HandoffAsync(session, wall);
+        if (wall is not null) return session.AgentDeliveryUsed ? Fail(session, platform, wall, null) : await HandoffAsync(session, wall);
         if (request.PreparedCheckoutOnly && (MerchantCheckoutAdapters.IsCartPage(page.Url) || !MerchantCheckoutAdapters.AlreadyInCheckout(page.Url, html)))
             return Fail(session, platform, "agent_checkout_unavailable", null);
         if (!request.PreparedCheckoutOnly && MerchantCheckoutAdapters.IsCartPage(page.Url) && !MerchantCheckoutAdapters.HasCardFields(html))
@@ -362,7 +379,7 @@ internal static class ProductCheckoutBrowser
             await OpenCheckoutAsync(page, request.MerchantHost);
             html = await page.ContentAsync();
             wall = Wall(page.Url, html);
-            if (wall is not null) return await HandoffAsync(session, wall);
+            if (wall is not null) return session.AgentDeliveryUsed ? Fail(session, platform, wall, null) : await HandoffAsync(session, wall);
         }
         else if (!request.PreparedCheckoutOnly && !MerchantCheckoutAdapters.AlreadyInCheckout(page.Url, html))
         {
@@ -391,7 +408,7 @@ internal static class ProductCheckoutBrowser
                 await OpenCheckoutAsync(page, request.MerchantHost);
             html = await page.ContentAsync();
             wall = Wall(page.Url, html);
-            if (wall is not null) return await HandoffAsync(session, wall);
+            if (wall is not null) return session.AgentDeliveryUsed ? Fail(session, platform, wall, null) : await HandoffAsync(session, wall);
         }
         if (!MerchantCheckoutAdapters.HostAllowed(page.Url, request.MerchantHost))
             return Fail(session, platform, "cart_failed", null);
@@ -400,9 +417,17 @@ internal static class ProductCheckoutBrowser
         if (MerchantCheckoutAdapters.LooksEmptyCart(page.Url, html) || !MerchantCheckoutAdapters.AlreadyInCheckout(page.Url, html))
             return Fail(session, platform, "cart_failed", MerchantCheckoutAdapters.CartCount(html));
         var needsShipping = MerchantCheckoutAdapters.NeedsShipping(html);
+        if (request.Delivery is not null)
+        {
+            if (!await FillSyntheticDeliveryAsync(session, request.Delivery))
+                return Fail(session, platform, "delivery_integration_required", null);
+            // The request no longer holds the shipping object while awaiting approval.
+            session.Request = request with { Delivery = null };
+            html = await page.ContentAsync();
+        }
         if (MerchantCheckoutAdapters.NeedsUnfilledCheckoutDetails(html))
         {
-            if (request.PreparedCheckoutOnly) return Fail(session, platform, "agent_checkout_unavailable", null);
+            if (request.PreparedCheckoutOnly || session.AgentDeliveryUsed) return Fail(session, platform, "agent_checkout_unavailable", null);
             return await HandoffAsync(session, "merchant_details_required");
         }
         html = await page.ContentAsync();
@@ -412,9 +437,36 @@ internal static class ProductCheckoutBrowser
         var total = MerchantCheckoutAdapters.ReadVerifiedCheckoutTotalMinor(html);
         if (total is null or <= 0)
             return Fail(session, platform, "amount_unavailable", null);
-        var cookies = request.PreparedCheckoutOnly ? null : await ExportCookiesAsync(session);
+        var cookies = request.PreparedCheckoutOnly || session.AgentDeliveryUsed ? null : await ExportCookiesAsync(session);
         Log(session, platform, MerchantCheckoutAdapters.CartCount(html), "ready");
         return new CheckoutPrepareResult("ready", total, cookies, needsShipping);
+    }
+
+    // Explicit fixture adapter. No arbitrary field discovery, live merchants,
+    // passwords, OTPs, card data or remote browser handoff.
+    private static async Task<bool> FillSyntheticDeliveryAsync(PreparedCheckout session, AgentCheckoutDelivery delivery)
+    {
+        var page = session.Page;
+        if (!session.Request!.SandboxOnly || !delivery.IsSyntheticFixture(page.Url)
+            || new Uri(page.Url).AbsolutePath != "/sandbox/delivery-checkout") return false;
+        var origin = new Uri(page.Url).GetLeftPart(UriPartial.Authority);
+        var form = page.Locator("form[data-repay-delivery-fixture]");
+        if (await form.CountAsync() != 1
+            || await form.GetAttributeAsync("action") != "/sandbox/delivery-submit"
+            || !string.Equals(await form.GetAttributeAsync("method"), "post", StringComparison.OrdinalIgnoreCase))
+            return false;
+        foreach (var key in new[] { "fullName", "email", "phone", "street", "city", "postalCode", "country" })
+        {
+            var input = form.Locator("input[name='" + key + "']");
+            if (await input.CountAsync() != 1 || !await input.IsVisibleAsync() || !await input.IsEditableAsync()) return false;
+            await input.FillAsync(delivery.Fields[key]);
+        }
+        var submit = form.Locator("button[type='submit']");
+        if (await submit.CountAsync() != 1) return false;
+        await submit.ClickAsync();
+        return Uri.TryCreate(page.Url, UriKind.Absolute, out var result)
+            && result.GetLeftPart(UriPartial.Authority) == origin
+            && result.AbsolutePath == "/sandbox/checkout" && result.Query.Length == 0;
     }
 
     private static CheckoutPrepareResult Fail(PreparedCheckout session, string platform, string status, int? cart)
@@ -443,6 +495,20 @@ internal static class ProductCheckoutBrowser
 
     private static async Task<bool> AddToCartAsync(IPage page, CheckoutPrepareRequest request)
     {
+        if (request.Delivery is not null)
+        {
+            if (!request.Delivery.IsSyntheticFixture(page.Url)
+                || new Uri(page.Url).AbsolutePath != "/sandbox/delivery-product" || request.Quantity is < 1 or > 10) return false;
+            var form = page.Locator("form[data-repay-delivery-product]");
+            if (await form.CountAsync() != 1 || await form.GetAttributeAsync("action") != "/sandbox/delivery-cart"
+                || !string.Equals(await form.GetAttributeAsync("method"), "post", StringComparison.OrdinalIgnoreCase)) return false;
+            var count = form.Locator("input[name='quantity']");
+            var button = form.Locator("button[type='submit']");
+            if (await count.CountAsync() != 1 || await button.CountAsync() != 1) return false;
+            await count.FillAsync(request.Quantity.ToString(System.Globalization.CultureInfo.InvariantCulture));
+            await button.ClickAsync();
+            return new Uri(page.Url).AbsolutePath == "/sandbox/delivery-checkout";
+        }
         var html = await page.ContentAsync();
         var platform = MerchantCheckoutAdapters.DetectPlatform(page.Url, html);
         if (platform == "shopify" && MerchantCheckoutAdapters.ShopifyCartPath(html, request.Quantity, request.ProductUrl) is { } shopify)

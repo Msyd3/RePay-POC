@@ -66,7 +66,7 @@ public sealed record CheckoutFillRequest(string PaymentId, string CheckoutUrl, s
     string Pan, int ExpiryMonth, int ExpiryYear, string CardholderName, string? Cvv, long OverageCapMinor = 0, bool RequiresPreparedSession = false);
 
 public sealed record CheckoutPrepareRequest(string PaymentId, string OwnerId, string ProductUrl, string MerchantHost, int Quantity,
-    string? Variant, string? Notes, long AmountMinor, long OverageCapMinor, string? CookiesJson, bool PreparedCheckoutOnly = false, bool SandboxOnly = false);
+    string? Variant, string? Notes, long AmountMinor, long OverageCapMinor, string? CookiesJson, bool PreparedCheckoutOnly = false, bool SandboxOnly = false, AgentCheckoutDelivery? Delivery = null);
 
 public sealed record CheckoutOption(string Name, string[] Values);
 
