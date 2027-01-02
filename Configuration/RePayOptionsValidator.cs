@@ -59,6 +59,8 @@ public sealed class RePayOptionsValidator : IValidateOptions<RePayOptions>
             errors.Add("Loopback checkout URLs are not allowed when a durable database is required.");
         if (options.WalletPaymentCheckoutHosts.Any(h => !WalletCardVaultRules.IsTrustedPaymentHostShape(h)))
             errors.Add("WalletPaymentCheckoutHosts must contain exact public DNS host names, not URLs, wildcards, or IP addresses.");
+        if (options.WalletBankChallengeHosts.Any(h => !WalletCardVaultRules.IsTrustedPaymentHostShape(h)))
+            errors.Add("WalletBankChallengeHosts must contain exact independently verified issuer DNS host names.");
         CheckHttps(options.MetaGraphBaseUrl, nameof(options.MetaGraphBaseUrl), errors);
         CheckHttps(options.GroqBaseUrl, nameof(options.GroqBaseUrl), errors);
         CheckHttps(options.GeminiBaseUrl, nameof(options.GeminiBaseUrl), errors);

@@ -53,23 +53,44 @@ public sealed class WalletVaultPaymentService(ConversationStore db, ICheckoutFil
         }
     }
 
+    // Authenticate the wallet owner before creating a short-lived browser
+    // navigation grant. The agent never receives the issuer form or grant.
+    public async Task<string?> AuthorizeBankBrowserLaunchAsync(string ownerId, string id, CancellationToken ct)
+    {
+        var payment = await ExpireIfNeeded(ownerId, id, ct);
+        var cfg = options.Value;
+        if (payment is null || payment.Status != "needs_customer_action"
+            || !WalletCardVaultRules.IsTrustedPaymentCheckout(payment.CheckoutUrl, payment.MerchantHost, cfg.WalletPaymentCheckoutHosts))
+            return null;
+        var token = filler.AuthorizeBankBrowserLaunch(id);
+        if (token is null) return null;
+        var api = cfg.WalletSplitFrontendEnabled ? cfg.WalletSplitApiBaseUrl : cfg.WalletBaseUrl;
+        return api.TrimEnd('/') + "/api/wallet/approvals/" + id + "/bank-challenge?token=" + Uri.EscapeDataString(token);
+    }
+
     public async Task<BankChallengeLaunch?> TakeBankLaunchAsync(string id, string? token, CancellationToken ct)
     {
         if (!WalletSecurity.IsOpaqueReviewId(id) || !filler.LaunchTokenMatches(id, token)) return null;
-        return await filler.TakeBankLaunchAsync(id);
+        var launch = await filler.TakeBankLaunchAsync(id, token);
+        if (launch is null) return null;
+        var cfg = options.Value;
+        if (WalletCardVaultRules.IsIsolatedTestCheckout(launch.Url, "127.0.0.1", cfg)) return launch;
+        return LiveCheckoutPolicy.IsApprovedBankLaunch(launch, cfg.WalletBankChallengeHosts) ? launch : null;
     }
 
     public async Task<CheckoutChallengeView?> ReadChallengeAsync(string ownerId, string id, CancellationToken ct)
     {
         var payment = await ExpireIfNeeded(ownerId, id, ct);
-        if (payment is null || payment.Status != "needs_customer_action") return null;
+        if (payment is null || payment.Status != "needs_customer_action"
+            || !WalletCardVaultRules.IsIsolatedTestCheckout(payment.CheckoutUrl, payment.MerchantHost, options.Value)) return null;
         return await filler.ReadChallengeAsync(id, ct);
     }
 
     public async Task<WalletVaultPayment?> ContinueChallengeAsync(string ownerId, string id, string? code, IReadOnlyDictionary<string, string>? fields, CancellationToken ct)
     {
         var payment = await ExpireIfNeeded(ownerId, id, ct);
-        if (payment is null || payment.Status != "needs_customer_action") return null;
+        if (payment is null || payment.Status != "needs_customer_action"
+            || !WalletCardVaultRules.IsIsolatedTestCheckout(payment.CheckoutUrl, payment.MerchantHost, options.Value)) return null;
         if (string.IsNullOrWhiteSpace(code) && (fields is null || fields.Count == 0)) return null;
         if (!await db.ConsumeChallengeAsync(ownerId, id, DateTimeOffset.UtcNow, ct)) return null;
         var result = await filler.ContinueChallengeAsync(id, code, fields, ct);
@@ -112,7 +133,11 @@ public sealed class WalletVaultPaymentService(ConversationStore db, ICheckoutFil
         else if (fill.Status == "needs_customer_action")
         {
             var api = options.Value.WalletSplitFrontendEnabled ? options.Value.WalletSplitApiBaseUrl : options.Value.WalletBaseUrl;
-            var action = api.TrimEnd('/') + "/api/wallet/approvals/" + id + "/bank-challenge?token=" + Uri.EscapeDataString(fill.LaunchToken ?? "");
+            var payment = await db.ReadWalletVaultPaymentAsync(ownerId, id, now, ct);
+            var isolated = payment is not null && WalletCardVaultRules.IsIsolatedTestCheckout(payment.CheckoutUrl, payment.MerchantHost, options.Value);
+            var action = isolated
+                ? api.TrimEnd('/') + "/api/wallet/approvals/" + id + "/bank-challenge?token=" + Uri.EscapeDataString(fill.LaunchToken ?? "")
+                : options.Value.WalletBaseUrl.TrimEnd('/') + "/approval/" + id + "/verify/";
             await db.MarkWalletVaultPaymentAsync(ownerId, id, "needs_customer_action", null, now, ct, action, challengeExpiresAt: now + WalletCardVaultRules.ChallengeLifetime);
             _ = WatchChallengeAsync(ownerId, id);
         }
@@ -143,7 +168,7 @@ public sealed class WalletVaultPaymentService(ConversationStore db, ICheckoutFil
                         await db.MarkWalletVaultPaymentAsync(ownerId, id, "failed", null, DateTimeOffset.UtcNow, default, reason: "expired");
                         return;
                     }
-                    if (polled.Status is "filled" or "failed" || polled.Completed)
+                    if (polled.Status is "filled" or "failed" or "checkout_outcome_unknown" || polled.Completed)
                     {
                         await ApplyFillAsync(ownerId, id, polled.Completed ? polled with { Status = "filled" } : polled, default);
                         return;

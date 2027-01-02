@@ -28,7 +28,7 @@ public static partial class WalletMcpEndpoints
         var token = Bearer(ctx);
         var access = token is null ? null : await db.ReadWalletOAuthAccessAsync(token, DateTimeOffset.UtcNow, ct, WalletOAuthEndpoints.DirectResource(cfg));
         if (access is null) return DirectUnauthorized(ctx, cfg);
-        return await ReadAndPrepareAsync(ctx, db, cfg, access.UserId, access.ClientName, access.Verified, access.AgentKey, ct);
+        return await ReadAndPrepareAsync(ctx, db, cfg, access.UserId, access.ClientName, access.Verified, access.AgentKey, ct, acceptAgentDelivery: access.Verified);
     }
     private static async Task<IResult> DirectStatusAsync(string id, HttpContext ctx, IOptions<RePayOptions> options, ConversationStore db, CancellationToken ct)
     {
@@ -56,7 +56,7 @@ public static partial class WalletMcpEndpoints
         if (await db.ReadWalletProfileAsync(owner, ct) is not { RegistrationRequired: false }) return Results.StatusCode(403);
         return await ReadAndPrepareAsync(ctx, db, cfg, owner.UserId, "RePay Wallet", false, null, ct);
     }
-    private static async Task<IResult> ReadAndPrepareAsync(HttpContext ctx, ConversationStore db, RePayOptions cfg, string ownerId, string? agentName, bool verified, string? agentKey, CancellationToken ct)
+    private static async Task<IResult> ReadAndPrepareAsync(HttpContext ctx, ConversationStore db, RePayOptions cfg, string ownerId, string? agentName, bool verified, string? agentKey, CancellationToken ct, bool acceptAgentDelivery = false)
     {
         JsonDocument doc;
         try { doc = await JsonDocument.ParseAsync(ctx.Request.Body, cancellationToken: ct); }
@@ -65,17 +65,39 @@ public static partial class WalletMcpEndpoints
         {
             var args = doc.RootElement;
             if (args.ValueKind != JsonValueKind.Object) return Results.BadRequest(new { status = "invalid_params" });
-            if (ContainsCardArgument(args) || ContainsPersonalArgument(args))
+            AgentCheckoutDelivery? delivery = null;
+            if (args.TryGetProperty("delivery", out var deliveryInput))
+            {
+                // No personal fields from MCP transcripts or ordinary wallet requests.
+                // Only authenticated, verified agents in the isolated pilot.
+                if (!acceptAgentDelivery || !cfg.WalletCheckoutAllowLoopback || cfg.RequireDurableDatabase)
+                    return Results.Json(new { status = "delivery_integration_required" }, statusCode: 422);
+                if (!AgentCheckoutDelivery.TryParse(deliveryInput, out delivery))
+                    return Results.BadRequest(new { status = "invalid_delivery" });
+            }
+            else if (ContainsCardArgument(args) || ContainsPersonalArgument(args))
                 return Results.BadRequest(new { status = "sensitive_data_rejected" });
-            var fields = new HashSet<string>(StringComparer.Ordinal) { "checkoutUrl", "amountMinor", "currency", "merchantHost", "productName", "cardId" };
+            var fields = new HashSet<string>(StringComparer.Ordinal) { "checkoutUrl", "productUrl", "quantity", "variant", "amountMinor", "currency", "merchantHost", "productName", "cardId" };
+            if (delivery is not null) fields.Add("delivery");
             var seen = new HashSet<string>(StringComparer.Ordinal);
             foreach (var property in args.EnumerateObject())
-                if (!fields.Contains(property.Name) || !seen.Add(property.Name) || (property.Name != "amountMinor" && property.Value.ValueKind != JsonValueKind.String))
+            {
+                if (!fields.Contains(property.Name) || !seen.Add(property.Name))
                     return Results.BadRequest(new { status = "invalid_params" });
+                if (property.Name == "delivery") continue;
+                if (property.Name is "amountMinor" or "quantity")
+                {
+                    if (property.Value.ValueKind != JsonValueKind.Number) return Results.BadRequest(new { status = "invalid_params" });
+                    if (property.Name == "quantity" && (!property.Value.TryGetInt32(out var quantity) || quantity is < 1 or > 10))
+                        return Results.BadRequest(new { status = "invalid_params" });
+                }
+                else if (property.Value.ValueKind != JsonValueKind.String)
+                    return Results.BadRequest(new { status = "invalid_params" });
+            }
             if (!args.TryGetProperty("amountMinor", out var amount) || amount.ValueKind != JsonValueKind.Number || !amount.TryGetInt64(out var minor)
                 || minor is <= 0 or > 9007199254740991L)
                 return Results.BadRequest(new { status = "invalid_amount" });
-            return await Pay(null, ctx, db, cfg, ownerId, args, agentName, verified, agentKey, ct, directApi: true);
+            return await Pay(null, ctx, db, cfg, ownerId, args, agentName, verified, agentKey, ct, directApi: true, delivery: delivery);
         }
     }
 }

@@ -16,13 +16,34 @@ public sealed class CompositeCheckoutFiller(IOptions<RePayOptions> options, ILog
 
     public async Task<CheckoutFillResult> FillAndSubmitAsync(CheckoutFillRequest request, CancellationToken ct)
     {
-        if (!WalletCardVaultRules.TryCheckoutUrl(request.CheckoutUrl, request.MerchantHost, options.Value.WalletCheckoutAllowLoopback, out _))
+        var cfg = options.Value;
+        var synthetic = WalletCardVaultRules.IsIsolatedTestCheckout(request.CheckoutUrl, request.MerchantHost, cfg);
+        if (!WalletCardVaultRules.TryCheckoutUrl(request.CheckoutUrl, request.MerchantHost, synthetic, out _)
+            || (!synthetic && !WalletCardVaultRules.IsTrustedPaymentCheckout(request.CheckoutUrl, request.MerchantHost, cfg.WalletPaymentCheckoutHosts)))
             return new CheckoutFillResult(false, "checkout_url_rejected");
+        if (!synthetic && !request.RequiresPreparedSession)
+            return new CheckoutFillResult(false, "checkout_session_expired");
         // A prepared checkout owns the cart and its cookies. Never tear it down
         // before consuming the approved quote, and never reopen a product after
         // a prepared session has been lost (including after process restart).
         if (ProductCheckoutBrowser.Sessions.ContainsKey(request.PaymentId))
-            return await ProductCheckoutBrowser.FillPreparedAsync(request, sessions, ct);
+        {
+            var result = await ProductCheckoutBrowser.FillPreparedAsync(request, sessions, ct);
+            if (!synthetic && result.Status == "needs_customer_action")
+            {
+                if (!sessions.TryGetValue(request.PaymentId, out var challenge)
+                    || !LiveCheckoutPolicy.IsApprovedBankLaunch(challenge.Launch, cfg.WalletBankChallengeHosts))
+                {
+                    await CloseChallengeAsync(request.PaymentId);
+                    return new CheckoutFillResult(false, "checkout_outcome_unknown");
+                }
+                challenge.OfficialOnly = true;
+                challenge.ApprovedMerchantHost = request.MerchantHost;
+                challenge.ApprovedAmountMinor = request.AmountMinor;
+                challenge.ApprovedCurrency = request.Currency;
+            }
+            return result;
+        }
         if (request.RequiresPreparedSession)
             return new CheckoutFillResult(false, "checkout_session_expired");
         await CloseChallengeAsync(request.PaymentId);
@@ -38,8 +59,16 @@ public sealed class CompositeCheckoutFiller(IOptions<RePayOptions> options, ILog
         return await HtmlFormCheckoutFiller.FillAsync(request, options.Value.WalletCheckoutAllowLoopback, sessions, ct);
     }
 
-    public Task<CheckoutPrepareResult> PrepareProductAsync(CheckoutPrepareRequest request, CancellationToken ct) =>
-        ProductCheckoutBrowser.PrepareAsync(request, ct);
+    public Task<CheckoutPrepareResult> PrepareProductAsync(CheckoutPrepareRequest request, CancellationToken ct)
+    {
+        var cfg = options.Value;
+        var synthetic = WalletCardVaultRules.IsIsolatedTestCheckout(request.ProductUrl, request.MerchantHost, cfg);
+        if (request.Delivery is not null && !synthetic)
+            return Task.FromResult(new CheckoutPrepareResult("delivery_integration_required"));
+        if (!synthetic && !WalletCardVaultRules.IsTrustedPaymentCheckout(request.ProductUrl, request.MerchantHost, cfg.WalletPaymentCheckoutHosts))
+            return Task.FromResult(new CheckoutPrepareResult("merchant_integration_required"));
+        return ProductCheckoutBrowser.PrepareAsync(request, ct);
+    }
 
     public async Task<bool> ResumeHandoffAsync(string paymentId, CancellationToken ct)
     {
@@ -52,14 +81,15 @@ public sealed class CompositeCheckoutFiller(IOptions<RePayOptions> options, ILog
     public async Task<CheckoutChallengeView?> ReadChallengeAsync(string paymentId, CancellationToken ct)
     {
         await ExpireAsync(paymentId);
-        if (!sessions.TryGetValue(paymentId, out var session)) return null;
+        if (!sessions.TryGetValue(paymentId, out var session) || session.OfficialOnly) return null;
         return await session.DescribeAsync(ct);
     }
 
     public async Task<CheckoutFillResult> ContinueChallengeAsync(string paymentId, string? code, IReadOnlyDictionary<string, string>? fields, CancellationToken ct)
     {
         await ExpireAsync(paymentId);
-        if (!sessions.TryGetValue(paymentId, out var session)) return new CheckoutFillResult(false, "challenge_expired");
+        if (!sessions.TryGetValue(paymentId, out var session) || session.OfficialOnly)
+            return new CheckoutFillResult(false, "challenge_expired");
         var result = await session.ContinueAsync(code, fields, ct);
         if (result.Status != "needs_customer_action") await CloseChallengeAsync(paymentId);
         return result;
@@ -72,20 +102,23 @@ public sealed class CompositeCheckoutFiller(IOptions<RePayOptions> options, ILog
             await ProductCheckoutBrowser.CloseAsync(paymentId);
     }
 
-    public async Task<BankChallengeLaunch?> TakeBankLaunchAsync(string paymentId)
+    public async Task<BankChallengeLaunch?> TakeBankLaunchAsync(string paymentId, string? token)
     {
         await ExpireAsync(paymentId);
-        if (!sessions.TryGetValue(paymentId, out var session) || session.Launch is null || session.LaunchConsumed)
+        if (!sessions.TryGetValue(paymentId, out var session) || session.Launch is null
+            || (session.OfficialOnly && !LiveCheckoutPolicy.IsApprovedBankLaunch(session.Launch, options.Value.WalletBankChallengeHosts))
+            || !session.TryConsumeLaunch(token))
             return null;
-        session.LaunchConsumed = true;
         return session.Launch;
     }
 
+    public string? AuthorizeBankBrowserLaunch(string paymentId) =>
+        sessions.TryGetValue(paymentId, out var session) && session.OfficialOnly
+        && LiveCheckoutPolicy.IsApprovedBankLaunch(session.Launch, options.Value.WalletBankChallengeHosts)
+            ? session.AuthorizeBrowserLaunch() : null;
+
     public bool LaunchTokenMatches(string paymentId, string? token) =>
-        sessions.TryGetValue(paymentId, out var session)
-        && !string.IsNullOrWhiteSpace(token)
-        && session.ExpiresAt > DateTimeOffset.UtcNow
-        && ConversationStore.WalletEqual(session.LaunchTokenHash, ConversationStore.WalletHash(token));
+        sessions.TryGetValue(paymentId, out var session) && session.TokenMatches(token);
 
     public async Task<CheckoutFillResult?> PollChallengeAsync(string paymentId, CancellationToken ct)
     {
@@ -94,6 +127,16 @@ public sealed class CompositeCheckoutFiller(IOptions<RePayOptions> options, ILog
         if (session.Page is not null)
         {
             var classified = await ChromeCheckoutFiller.ClassifyAsync(session.Page, paymentId, null);
+            if (session.OfficialOnly)
+            {
+                // Observe only. Never replay the merchant form or navigate a
+                // challenge URL in the background after the customer opens it.
+                if (await LiveCheckoutPolicy.VerifyReceiptAsync(session.Page, session.ApprovedMerchantHost,
+                    session.ApprovedAmountMinor, session.ApprovedCurrency))
+                    return new CheckoutFillResult(true, "filled");
+                return classified.Completed || classified.Status == "failed"
+                    ? new CheckoutFillResult(false, "checkout_outcome_unknown") : classified;
+            }
             if (classified.Status == "needs_customer_action" && !string.IsNullOrWhiteSpace(session.Page.Url))
             {
                 try
@@ -142,7 +185,48 @@ internal sealed class LiveChallenge : IAsyncDisposable
     public string? Html { get; set; }
     public BankChallengeLaunch? Launch { get; init; }
     public string LaunchTokenHash { get; init; } = "";
-    public bool LaunchConsumed { get; set; }
+    private readonly object launchGate = new();
+    private bool launchConsumed;
+    private string? browserLaunchHash;
+    private DateTimeOffset browserLaunchExpiresAt;
+    public string? AuthorizeBrowserLaunch()
+    {
+        lock (launchGate)
+        {
+            if (!OfficialOnly || launchConsumed || ExpiresAt <= DateTimeOffset.UtcNow) return null;
+            var token = ConversationStore.NewWalletToken();
+            browserLaunchHash = ConversationStore.WalletHash(token);
+            browserLaunchExpiresAt = DateTimeOffset.UtcNow.AddSeconds(60);
+            return token;
+        }
+    }
+
+    private bool MatchesUnderLock(string? token)
+    {
+        if (launchConsumed || ExpiresAt <= DateTimeOffset.UtcNow || !ConversationStore.ValidWalletToken(token)) return false;
+        // The initial token from the checkout is NOT a browser grant for a live
+        // payment. Only a fresh grant issued after owner authentication works.
+        var hash = OfficialOnly && browserLaunchExpiresAt > DateTimeOffset.UtcNow ? browserLaunchHash : OfficialOnly ? null : LaunchTokenHash;
+        return hash is not null && ConversationStore.WalletEqual(hash, ConversationStore.WalletHash(token!));
+    }
+    public bool TokenMatches(string? token)
+    {
+        lock (launchGate) return MatchesUnderLock(token);
+    }
+    public bool TryConsumeLaunch(string? token)
+    {
+        lock (launchGate)
+        {
+            if (!MatchesUnderLock(token)) return false;
+            launchConsumed = true;
+            browserLaunchHash = null;
+            return true;
+        }
+    }
+    public bool OfficialOnly { get; set; }
+    public string ApprovedMerchantHost { get; set; } = "";
+    public long ApprovedAmountMinor { get; set; }
+    public string ApprovedCurrency { get; set; } = "";
 
     public async Task<CheckoutChallengeView> DescribeAsync(CancellationToken ct)
     {

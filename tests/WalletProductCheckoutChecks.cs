@@ -115,6 +115,43 @@ internal static class WalletProductCheckoutChecks
         var mismatch = await filler.PrepareProductAsync(new CheckoutPrepareRequest(mismatchId, "owner", store.Address + "/payment", "127.0.0.1", 1, null, null, 9900, 0, null, PreparedCheckoutOnly: true, SandboxOnly: true), default);
         check(mismatch.Status == "ready" && mismatch.TotalMinor == 9950, "Payment-only returns the verified checkout total so approval can be requoted");
         await filler.CloseChallengeAsync(mismatchId);
+        const string agentDeliveryJson = """
+            {"fullName":"Test Customer","email":"buyer@example.test","phone":"+966500000000","street":"1 Demo Street","city":"Demo City","postalCode":"00000","country":"SA","consentToShareWithMerchant":true}
+            """;
+        using var deliveryDoc = JsonDocument.Parse(agentDeliveryJson);
+        check(AgentCheckoutDelivery.TryParse(deliveryDoc.RootElement, out var agentDelivery) && agentDelivery is not null,
+            "Agent delivery accepts the typed, consented synthetic checkout context");
+        using var noConsent = JsonDocument.Parse(agentDeliveryJson.Replace("true", "false"));
+        using var otp = JsonDocument.Parse(agentDeliveryJson.Replace("\"country\":", "\"otp\":\"123456\",\"country\":"));
+        using var duplicate = JsonDocument.Parse(agentDeliveryJson.Replace("\"country\":", "\"country\":\"SA\",\"country\":"));
+        check(!AgentCheckoutDelivery.TryParse(noConsent.RootElement, out _)
+            && !AgentCheckoutDelivery.TryParse(otp.RootElement, out _)
+            && !AgentCheckoutDelivery.TryParse(duplicate.RootElement, out _),
+            "Delivery rejects missing permission, OTPs and duplicate fields");
+        check(agentDelivery is not null && !agentDelivery.IsSyntheticFixture("https://merchant.invalid/sandbox/delivery-checkout")
+            && !agentDelivery.IsSyntheticFixture(store.Address + "/sandbox/delivery-checkout?extra=1")
+            && !agentDelivery.ToString().Contains("buyer@example.test"),
+            "Delivery cannot be directed to a live merchant and its diagnostic representation is redacted");
+        var liveDelivery = await filler.PrepareProductAsync(new CheckoutPrepareRequest(Guid.NewGuid().ToString("N"), "owner",
+            "https://merchant.com/sandbox/delivery-checkout", "merchant.invalid", 1, null, null, 9950, 0, null,
+            PreparedCheckoutOnly: true, Delivery: agentDelivery), default);
+        check(liveDelivery.Status == "delivery_integration_required", "Delivery browser refuses live destinations before navigation");
+        var deliveryId = Guid.NewGuid().ToString("N");
+        var deliveryResult = await filler.PrepareProductAsync(new CheckoutPrepareRequest(deliveryId, "owner",
+            store.Address + "/sandbox/delivery-product", "127.0.0.1", 2, "Black", null, 9000, 0, null,
+            SandboxOnly: true, Delivery: agentDelivery), default);
+        check(deliveryResult.Status == "ready" && deliveryResult.TotalMinor == 9950,
+            "Agent delivery prepares the independently verified final total");
+        check(store.AgentDeliverySubmits == 1 && store.AgentDeliveryQuantity == 2 && store.AgentDeliveryVariant == "Black",
+            "The fixture receives the selected product quantity, variant and synthetic shipping once");
+        check(deliveryResult.CookiesJson is null && store.SandboxSubmits == 0 && filler.FindHandoff(deliveryId) is null,
+            "Agent delivery requires no customer browser, exported cookies or charge before approval");
+        var staleApproval = await filler.FillAndSubmitAsync(new CheckoutFillRequest(deliveryId, store.Address + "/sandbox/delivery-product",
+            "127.0.0.1", 9000, "SAR", "4242424242424242", 12, 2030, "Test Customer", "123", RequiresPreparedSession: true), default);
+        check(!staleApproval.Completed && staleApproval.Status == "amount_mismatch" && store.SandboxSubmits == 0,
+            "A stale approval cannot submit the agent delivery checkout");
+        await filler.CloseChallengeAsync(deliveryId);
+
         await filler.DisposeAsync();
 
         var phone = "966500000277";
@@ -373,6 +410,36 @@ internal static class WalletProductCheckoutChecks
             ctx.Response.Cookies.Append("fixture_cart", fixture.Ticket, new CookieOptions { HttpOnly = true, Path = "/sandbox" });
             return Results.Redirect("/sandbox/checkout");
         });
+        fixture.App.MapGet("/sandbox/delivery-product", () => Results.Content("""
+            <html><body><h1>Test mug</h1><form data-repay-delivery-product method="post" action="/sandbox/delivery-cart">
+            <label>Color</label><select name="variant" required><option value="">Choose</option><option value="Black">Black</option><option value="White">White</option></select>
+            <input name="quantity" type="number" min="1" max="10" value="1"/><button type="submit">Add to bag</button></form></body></html>
+            """, "text/html"));
+        fixture.App.MapPost("/sandbox/delivery-cart", async (HttpContext ctx) =>
+        {
+            var form = await ctx.Request.ReadFormAsync();
+            if (!int.TryParse(form["quantity"].ToString(), out var quantity) || quantity != 2 || form["variant"] != "Black")
+                return Results.BadRequest();
+            fixture.AgentDeliveryQuantity = quantity;
+            fixture.AgentDeliveryVariant = form["variant"].ToString();
+            return Results.Redirect("/sandbox/delivery-checkout");
+        });
+        fixture.App.MapGet("/sandbox/delivery-checkout", () => Results.Content("""
+            <html><body><p>Shipping address</p><form data-repay-delivery-fixture method="post" action="/sandbox/delivery-submit">
+            <input name="fullName" required/><input name="email" required/><input name="phone" required/><input name="street" required/>
+            <input name="city" required/><input name="postalCode" required/><input name="country" required/><button type="submit">Continue</button>
+            </form></body></html>
+            """, "text/html"));
+        fixture.App.MapPost("/sandbox/delivery-submit", async (HttpContext ctx) =>
+        {
+            var form = await ctx.Request.ReadFormAsync();
+            if (form["fullName"] != "Test Customer" || form["email"] != "buyer@example.test" || form["phone"] != "+966500000000"
+                || form["street"] != "1 Demo Street" || form["city"] != "Demo City" || form["postalCode"] != "00000" || form["country"] != "SA")
+                return Results.BadRequest();
+            fixture.AgentDeliverySubmits++;
+            ctx.Response.Cookies.Append("fixture_cart", fixture.Ticket, new CookieOptions { HttpOnly = true, Path = "/sandbox" });
+            return Results.Redirect("/sandbox/checkout");
+        });
         fixture.App.MapGet("/sandbox/uncertain", () => Results.Content("""
             <html><body><p>Order total SAR 99.50</p><form method="post" action="/sandbox/unknown">
             <input name="cardnumber" autocomplete="cc-number" /><input name="expiry" autocomplete="cc-exp" />
@@ -398,6 +465,9 @@ internal static class WalletProductCheckoutChecks
         public int SandboxCartAdds { get; set; }
         public int SandboxSubmits { get; set; }
         public int SandboxUncertainSubmits { get; set; }
+        public int AgentDeliverySubmits { get; set; }
+        public int AgentDeliveryQuantity { get; set; }
+        public string? AgentDeliveryVariant { get; set; }
         public async ValueTask DisposeAsync() => await App.StopAsync();
     }
 
